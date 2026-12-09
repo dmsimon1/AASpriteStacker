@@ -69,6 +69,16 @@ export function createSunkenRomanRotunda(params: GeoParams): VolumeAsset {
   const domeProfile: Array<[number, number]> = [
     [0, 50], [34, 50], [34, 53], [32, 55], [29, 63], [23, 71], [14, 77], [0, 79],
   ];
+  const altarProfile: Array<[number, number]> = [
+    [0, 0], [8.0, 0], [7.2, 2.2], [4.6, 4.5], [4.2, 10.5], [6.8, 12.2], [7.2, 13.8], [0, 13.8],
+  ];
+  const TAU = Math.PI * 2;
+  const INV_TAU = 1.0 / TAU;
+  const COS_PI12 = Math.cos(Math.PI / 12);
+  const SIN_PI12 = Math.sin(Math.PI / 12);
+  const _uv: [number, number] = [0, 0];
+  const _fold1: [number, number] = [0, 0];
+  const _fold2: [number, number] = [0, 0];
 
   return compileGeoVolume({
     id: "roman_rotunda",
@@ -83,9 +93,8 @@ export function createSunkenRomanRotunda(params: GeoParams): VolumeAsset {
     evaluate: (x, y, z, out) => {
       const lx = x - cx;
       const ly = y - cy;
-      const rad = Math.hypot(lx, ly);
-      const ang = Math.atan2(ly, lx);
-      const TAU = Math.PI * 2;
+      const rad = Math.sqrt(lx * lx + ly * ly);
+      const angNorm = Math.atan2(ly, lx) * INV_TAU;
       const nWeath = fbm3(x * 0.08, y * 0.08, z * 0.08, 3);
       const erosion = nWeath * (0.32 + weath * 0.62);
 
@@ -94,16 +103,18 @@ export function createSunkenRomanRotunda(params: GeoParams): VolumeAsset {
       const dStep2 = sdCylinderZ(lx, ly, z - 7.0, 37.5, 2.2) + erosion * 0.20;
       const dStep3 = sdCylinderZ(lx, ly, z - 10.5, 34.5, 1.8) + erosion * 0.16;
       const dPlinth = Math.min(dStep1, Math.min(dStep2, dStep3));
-      out.union(dPlinth, MARBLE_WARM, "stone", 0, [(ang / TAU) * 24.0, z / 5.2]);
+      _uv[0] = angNorm * 24.0; _uv[1] = z / 5.2;
+      out.union(dPlinth, MARBLE_WARM, "stone", 0, _uv);
 
       // Sunken circular thermal wading pool carved inside the temple floor!
       const dPoolCut = sdCylinderZ(lx, ly, z - 11.5, 24.0, 3.2);
-      out.subtract(dPoolCut, 0.45, MARBLE_DARK, "stone", 0, [(ang / TAU) * 16.0, z / 4.8]);
+      _uv[0] = angNorm * 16.0; _uv[1] = z / 4.8;
+      out.subtract(dPoolCut, 0.45, MARBLE_DARK, "stone", 0, _uv);
 
       // 2. 12-Fold Polar Fluted Marble Colonnade (classical turned bases, fluted shafts, flaring capitals!)
-      const [fx, fy] = opPolarFold(lx, ly, 12);
-      const colX = fx - 30.2;
-      const colY = fy;
+      opPolarFold(lx, ly, 12, _fold1);
+      const colX = _fold1[0] - 30.2;
+      const colY = _fold1[1];
       const colAng = Math.atan2(colY, colX);
       const flute = Math.cos(colAng * 10.0) * 0.22;
       const dColShaft = sdCylinderZ(colX, colY, z - 28.0, 2.75 - flute, 15.8) + erosion * 0.12;
@@ -111,23 +122,26 @@ export function createSunkenRomanRotunda(params: GeoParams): VolumeAsset {
       const dColCap = sdCappedConeZ(colX, colY, z - 44.2, 2.7, 4.1, 1.6);
       const dColAbacus = sdRoundBox(colX, colY, z - 46.2, 3.9, 3.9, 1.0, 0.35);
       const dColumn = Math.min(Math.min(dColShaft, dColBase), Math.min(dColCap, dColAbacus));
-      out.union(dColumn, MARBLE_HI, "stone", 0, [(colAng / TAU) * 3.0, z / 6.0]);
+      _uv[0] = (colAng * INV_TAU) * 3.0; _uv[1] = z / 6.0;
+      out.union(dColumn, MARBLE_HI, "stone", 0, _uv);
 
       // 3. Classical Ring Entablature + Arched Arcade Drum + Carved Cornice Ring!
       const dDrumOuter = sdCylinderZ(lx, ly, z - 49.5, 34.0, 4.8);
       const dDrumInner = sdCylinderZ(lx, ly, z - 49.5, 26.8, 6.2);
       let dDrum = Math.max(dDrumOuter, -dDrumInner) + erosion * 0.18;
       // Carve 12 sweeping arched niches between the columns right into the lower drum!
-      const [ax, ay] = opPolarFold(
-        lx * Math.cos(Math.PI / 12) - ly * Math.sin(Math.PI / 12),
-        lx * Math.sin(Math.PI / 12) + ly * Math.cos(Math.PI / 12),
+      opPolarFold(
+        lx * COS_PI12 - ly * SIN_PI12,
+        lx * SIN_PI12 + ly * COS_PI12,
         12,
+        _fold2,
       );
-      const dArcadeArch = sdArchY(ay, ax - 30.0, z - 36.0, 5.1, 6.0, 6.5, 0);
+      const dArcadeArch = sdArchY(_fold2[1], _fold2[0] - 30.0, z - 36.0, 5.1, 6.0, 6.5, 0);
       dDrum = Math.max(dDrum, -dArcadeArch);
       const dCornice = sdTorus(lx, ly, z - 53.8, 33.8, 1.8, "z");
       const dFriezeBand = sdTorus(lx, ly, z - 46.8, 32.8, 1.0, "z");
-      out.union(Math.min(dDrum, Math.min(dCornice, dFriezeBand)), MARBLE_HI, "stone", 0, [(ang / TAU) * 22.0, z / 4.6]);
+      _uv[0] = angNorm * 22.0; _uv[1] = z / 4.6;
+      out.union(Math.min(dDrum, Math.min(dCornice, dFriezeBand)), MARBLE_HI, "stone", 0, _uv);
 
       // 4. Hollow Coffered Roman Dome (sdLatheZ + opOnion shell + open oculus + ancient atmospheric breach!)
       const dDomeSolid = sdLatheZ(lx, ly, z, domeProfile);
@@ -140,15 +154,18 @@ export function createSunkenRomanRotunda(params: GeoParams): VolumeAsset {
       dDomeShell = Math.max(dDomeShell, -dBreach);
       // Carved golden-bronze oculus rim ring!
       const dOculusRing = sdTorus(lx, ly, z - 76.6, 10.6, 1.15, "z");
-      const domeArc = Math.hypot(rad - 34.0, z - 51.0);
-      out.union(dDomeShell, MARBLE_WARM, "stone", 0, [(ang / TAU) * 18.0, domeArc / 5.2]);
-      out.union(Math.max(dOculusRing, -dBreach), BRASS_GOLD, "metal", 0, [(ang / TAU) * 10.0, z / 3.0]);
+      const drDome = rad - 34.0;
+      const dzDome = z - 51.0;
+      const domeArc = Math.sqrt(drDome * drDome + dzDome * dzDome);
+      _uv[0] = angNorm * 18.0; _uv[1] = domeArc / 5.2;
+      out.union(dDomeShell, MARBLE_WARM, "stone", 0, _uv);
+      _uv[0] = angNorm * 10.0; _uv[1] = z / 3.0;
+      out.union(Math.max(dOculusRing, -dBreach), BRASS_GOLD, "metal", 0, _uv);
 
       // 5. Central Sunken Marble Altar Pedestal + Glowing Bioluminescent Crystal Heart!
-      const dAltar = sdLatheZ(lx, ly, z - 8.5, [
-        [0, 0], [8.0, 0], [7.2, 2.2], [4.6, 4.5], [4.2, 10.5], [6.8, 12.2], [7.2, 13.8], [0, 13.8],
-      ]);
-      out.union(dAltar, MARBLE_HI, "stone", 0, [(ang / TAU) * 6.0, z / 4.0]);
+      const dAltar = sdLatheZ(lx, ly, z - 8.5, altarProfile);
+      _uv[0] = angNorm * 6.0; _uv[1] = z / 4.0;
+      out.union(dAltar, MARBLE_HI, "stone", 0, _uv);
       const dBrassBasin = sdTorus(lx, ly, z - 22.0, 5.4, 0.9, "z");
       out.union(dBrassBasin, BRASS_GOLD, "metal", 0);
 
@@ -266,6 +283,9 @@ export function createBrassBathysphere(): VolumeAsset {
     { pos: [-10, 14, -13], radius: 1.2 },
   ], 6);
 
+  const TAU = Math.PI * 2;
+  const _uv: [number, number] = [0, 0];
+
   return compileGeoVolume({
     id: "bathysphere_hull",
     name: "Brass Deep-Sea Bathysphere",
@@ -279,15 +299,14 @@ export function createBrassBathysphere(): VolumeAsset {
     evaluate: (x, y, z, out) => {
       const lx = x - cx, ly = y - cy, lz = z - cz;
       const ax = Math.abs(lx);
-      const TAU = Math.PI * 2;
-      const hullU = (Math.atan2(lx, lz) / TAU) * 6.0;
-      const hullV = (Math.atan2(ly - 1.5, Math.hypot(lx, lz)) / Math.PI) * 4.0;
+      _uv[0] = (Math.atan2(lx, lz) / TAU) * 6.0;
+      _uv[1] = (Math.atan2(ly - 1.5, Math.sqrt(lx * lx + lz * lz)) / Math.PI) * 4.0;
 
       // Main brushed-brass pressure sphere + sleek tapered tail fairing (riveted spherical UVs!)
       const dSphere = sdEllipsoid(lx, ly - 1.5, lz, 14.5, 16.5, 14.2);
       const dTailCone = sdCylinderY(lx, ly + 12.5, lz, Math.max(2.5, 11.5 - Math.max(0, -ly - 4) * 0.52), 9.0);
-      out.union(dSphere, BRASS_HI, "metal", 0, [hullU, hullV]);
-      out.smoothUnion(dTailCone, 3.2, COPPER_PATINA, "metal", 0, [hullU, hullV]);
+      out.union(dSphere, BRASS_HI, "metal", 0, _uv);
+      out.smoothUnion(dTailCone, 3.2, COPPER_PATINA, "metal", 0, _uv);
 
       // Equatorial riveted bronze belt & vertical spine strap
       const dBelt = sdTorus(lx, ly - 1.5, lz, 14.6, 1.35, "z");
@@ -333,6 +352,7 @@ export function createBathyspherePropeller(): VolumeAsset {
   const W = 20, L = 12, H = 20;
   const cx = W * 0.5, cy = L * 0.5, cz = H * 0.5;
   const BRASS: RGB = [226, 182, 82];
+  const _fold: [number, number] = [0, 0];
   return compileGeoVolume({
     id: "bathysphere_prop",
     name: "Brass Propeller",
@@ -342,8 +362,8 @@ export function createBathyspherePropeller(): VolumeAsset {
     evaluate: (x, y, z, out) => {
       const lx = x - cx, ly = y - cy, lz = z - cz;
       const dHub = sdCylinderY(lx, ly, lz, 2.2, 2.4);
-      const [fx, fz] = opPolarFold(lx, lz, 4);
-      const dBlade = sdEllipsoid(fx - 5.2, ly + fz * 0.25, fz, 4.2, 0.85, 1.85);
+      opPolarFold(lx, lz, 4, _fold);
+      const dBlade = sdEllipsoid(_fold[0] - 5.2, ly + _fold[1] * 0.25, _fold[1], 4.2, 0.85, 1.85);
       out.union(Math.min(dHub, dBlade), BRASS, "metal", 0);
     },
   });
@@ -419,12 +439,37 @@ export function createCoastalStoneViaduct(params: GeoParams): VolumeAsset {
   const IRON: RGB = [44, 48, 56];
   const LANTERN_GLOW: RGB = [255, 218, 122];
 
+  const arches: ReadonlyArray<readonly [number, number, number, number]> = [
+    [0, 14.5, 15.0, 9.5],
+    [-33.5, 10.5, 11.5, 7.5],
+    [33.5, 10.5, 11.5, 7.5],
+  ];
+  const buttressXs: readonly [number, number] = [-18.5, 18.5];
+  const lanternSpecs: Array<{ px: number; sgn: number; lz0: number; curveY: number }> = [];
+  const lanternSockets: Record<string, { pos: [number, number, number] }> = {};
+  let lIdx = 0;
+  for (const px of buttressXs) {
+    const lz0 = 27.0 + Math.max(0, 1.0 - (px / 52.0) ** 2) * 11.5 + 5.2;
+    const curveY = Math.sin(px * 0.045) * 4.5;
+    for (const sgn of [-1, 1]) {
+      lanternSpecs.push({ px, sgn, lz0, curveY });
+      lanternSockets[`lantern_${lIdx++}`] = {
+        pos: [cx + px, cy + curveY + sgn * 7.8, lz0 + 8.8],
+      };
+    }
+  }
+  const INV_TAU = 1.0 / (Math.PI * 2);
+  const INV_PI = 1.0 / Math.PI;
+  const _uv: [number, number] = [0, 0];
+  const _archUv: [number, number] = [0, 0];
+
   return compileGeoVolume({
     id: "coastal_viaduct",
     name: "Curved Stone Viaduct Bridge",
     w: W, l: L, h: H,
     voxelScale: 0.26,
     pivot: [cx, cy, 0],
+    sockets: lanternSockets,
     evaluate: (x, y, z, out) => {
       const lx = x - cx;
       // Gentle S-curve grace across the water channel (non-grid organic flow!)
@@ -435,67 +480,77 @@ export function createCoastalStoneViaduct(params: GeoParams): VolumeAsset {
       const deckTop = 27.0 + Math.max(0, 1.0 - nx * nx) * 11.5;
       const nW = fbm3(x * 0.11, y * 0.11, z * 0.11, 3);
       const weath = nW * (0.18 + params.weathering * 0.42);
-      // Exact arc-length wrapped running-bond brick UVs along the S-curved stone bridge!
-      const uBridge = (lx * 1.03 + (Math.abs(ly) < 7.8 ? ly * 0.0 : 0.0)) / 6.8;
-      const vBridge = z / 4.2;
+      // Exact arc-length wrapped running-bond brick UVs along S-curved walls + planar flagstone UVs on road deck!
+      const uBridge = (lx * 1.03) / 6.8;
+      const onDeck = z > deckTop - 1.3 && Math.abs(ly) < 7.2;
+      const vBridge = onDeck ? ly / 4.2 : z / 4.2;
 
       // Main stone viaduct mass following the curved path
       const dBody = sdRoundBox(lx, ly, z - deckTop * 0.5, 53.0, 9.2, deckTop * 0.5, 0.55) + weath * 0.35;
-      out.union(dBody, STONE_WARM, "stone", 0, [uBridge, vBridge]);
+      _uv[0] = uBridge; _uv[1] = vBridge;
+      out.union(dBody, STONE_WARM, "stone", 0, _uv);
 
       // Raised low rounded stone parapet walls on both bridge edges + projecting cornice coping!
       const dParapetL = sdRoundBox(lx, ly - 7.8, z - (deckTop + 2.6), 52.5, 1.5, 3.0, 0.45);
       const dParapetR = sdRoundBox(lx, ly + 7.8, z - (deckTop + 2.6), 52.5, 1.5, 3.0, 0.45);
       const dStringCourse = sdRoundBox(lx, ly, z - (deckTop - 0.6), 53.2, 9.9, 1.0, 0.28);
-      out.union(Math.min(Math.min(dParapetL, dParapetR), dStringCourse), STONE_TRIM, "stone", 0, [uBridge, vBridge]);
+      _uv[0] = uBridge; _uv[1] = z / 4.2;
+      out.union(Math.min(Math.min(dParapetL, dParapetR), dStringCourse), STONE_TRIM, "stone", 0, _uv);
 
       // Projecting radial stone archivolt rings with TRUE RADIAL ARCH VOUSSOIR UVs on all 3 arches!
-      const arches: Array<[number, number, number, number]> = [
-        [0, 14.5, 15.0, 9.5],
-        [-33.5, 10.5, 11.5, 7.5],
-        [33.5, 10.5, 11.5, 7.5],
-      ];
       let bestArchCut = 1e6;
-      let archInnerUv: [number, number] = [uBridge, vBridge];
-      for (const [ax0, ar, ah, voussoirPeriods] of arches) {
+      _archUv[0] = uBridge;
+      _archUv[1] = vBridge;
+      for (let ai = 0; ai < arches.length; ai++) {
+        const arch = arches[ai];
+        const ax0 = arch[0], ar = arch[1], ah = arch[2], voussoirPeriods = arch[3];
         const dx = lx - ax0;
+        const dzA = z - ah;
         const dCut = sdArchY(dx, ly, z, ar, ah, 14.0, 0);
-        const rad = Math.hypot(dx, z - ah);
-        const theta = Math.atan2(Math.max(0, z - ah), dx);
-        const uV = (theta / Math.PI) * voussoirPeriods;
+        const rad = Math.sqrt(dx * dx + dzA * dzA);
+        const theta = Math.atan2(dzA > 0 ? dzA : 0, dx);
+        const uV = theta * INV_PI * voussoirPeriods;
         if (dCut < bestArchCut) {
           bestArchCut = dCut;
-          archInnerUv = z >= ah - 0.8 ? [uV, ly / 5.2] : [ly / 5.2, z / 4.2];
+          if (z >= ah - 0.8) {
+            _archUv[0] = uV;
+            _archUv[1] = ly / 5.2;
+          } else {
+            _archUv[0] = ly / 5.2;
+            _archUv[1] = z / 4.2;
+          }
         }
-        // Raised sculpted Roman voussoir ring hugging the front & back bridge faces
-        if (z >= ah - 0.8) {
-          const ringRadial = Math.abs(rad - (ar + 1.45)) - 1.55;
-          const ringDepth = Math.abs(ly) - 9.75;
-          const dRing = Math.max(ringRadial, ringDepth);
-          out.union(dRing, STONE_TRIM, "stone", 0, [uV, (rad - ar) / 6.2]);
-        }
+        // Continuous C0-clamped sculpted Roman voussoir ring (zero SDF step at spring line!)
+        const ringRadial = Math.abs(rad - (ar + 1.45)) - 1.55;
+        const ringDepth = Math.abs(ly) - 9.75;
+        const dRing = Math.max(Math.max(ringRadial, ringDepth), (ah - 0.8) - z);
+        _uv[0] = uV; _uv[1] = (rad - ar) / 6.2;
+        out.union(dRing, STONE_TRIM, "stone", 0, _uv);
       }
 
       // Carve the 3 generous semicircular Roman stone arches cleanly through the viaduct!
-      out.subtract(bestArchCut, 0.35, STONE_SHADE, "stone", 0, archInnerUv);
+      out.subtract(bestArchCut, 0.35, STONE_SHADE, "stone", 0, _archUv);
 
       // Carved stone buttress cutwaters anchoring both central bridge piers!
-      for (const px of [-18.5, 18.5]) {
-        const dButtress = sdCappedConeZ(lx - px, Math.abs(ly) - 9.0, z - 12.0, 4.4, 2.4, 12.5);
-        const bAng = Math.atan2(Math.abs(ly) - 9.0, lx - px);
-        out.smoothUnion(dButtress, 0.9, STONE_TRIM, "stone", 0, [(bAng / (Math.PI * 2)) * 4.0, z / 4.2]);
+      const absLy = Math.abs(ly);
+      for (let bi = 0; bi < 2; bi++) {
+        const px = buttressXs[bi];
+        const dButtress = sdCappedConeZ(lx - px, absLy - 9.0, z - 12.0, 4.4, 2.4, 12.5);
+        const bAng = Math.atan2(absLy - 9.0, lx - px);
+        _uv[0] = bAng * INV_TAU * 4.0; _uv[1] = z / 4.2;
+        out.smoothUnion(dButtress, 0.9, STONE_TRIM, "stone", 0, _uv);
       }
 
       // 4 Wrought-iron glowing coastal bridge lanterns perched on the pier buttresses!
-      for (const px of [-18.5, 18.5]) {
-        for (const sgn of [-1, 1]) {
-          const lz0 = 27.0 + Math.max(0, 1.0 - (px / 52.0) ** 2) * 11.5 + 5.2;
-          const dPost = sdCylinderZ(lx - px, ly - sgn * 7.8, z - (lz0 + 4.2), 0.72, 4.5);
-          const dCap = sdCappedConeZ(lx - px, ly - sgn * 7.8, z - (lz0 + 10.8), 2.1, 0.3, 1.3);
-          const dBulb = sdEllipsoid(lx - px, ly - sgn * 7.8, z - (lz0 + 8.8), 1.55, 1.55, 2.0);
-          out.union(Math.min(dPost, dCap), IRON, "metal", 0);
-          out.union(dBulb, LANTERN_GLOW, "glass", 242);
-        }
+      for (let li = 0; li < lanternSpecs.length; li++) {
+        const ls = lanternSpecs[li];
+        const dlx = lx - ls.px;
+        const dly = ly - ls.sgn * 7.8;
+        const dPost = sdCylinderZ(dlx, dly, z - (ls.lz0 + 4.2), 0.72, 4.5);
+        const dCap = sdCappedConeZ(dlx, dly, z - (ls.lz0 + 10.8), 2.1, 0.3, 1.3);
+        const dBulb = sdEllipsoid(dlx, dly, z - (ls.lz0 + 8.8), 1.55, 1.55, 2.0);
+        out.union(Math.min(dPost, dCap), IRON, "metal", 0);
+        out.union(dBulb, LANTERN_GLOW, "glass", 242);
       }
 
       // Lush trailing Mediterranean ivy draping gracefully over the stone parapets and arches!
@@ -536,6 +591,8 @@ export function createCoastalLookoutTower(params: GeoParams): VolumeAsset {
   const towerProfile: Array<[number, number]> = [
     [0, 0], [16.5, 0], [15.0, 12], [13.6, 48], [15.4, 52], [15.4, 56], [0, 56],
   ];
+  const INV_TAU = 1.0 / (Math.PI * 2);
+  const _uv: [number, number] = [0, 0];
 
   return compileGeoVolume({
     id: "coastal_tower",
@@ -549,43 +606,46 @@ export function createCoastalLookoutTower(params: GeoParams): VolumeAsset {
     },
     evaluate: (x, y, z, out) => {
       const lx = x - cx, ly = y - cy;
-      const TAU = Math.PI * 2;
       const nW = fbm3(x * 0.11, y * 0.11, z * 0.11, 3);
       const weath = nW * (0.12 + params.weathering * 0.32);
 
       // 1. Round limestone coastal tower (sdLatheZ + EXACT 360-deg wrapped cylindrical brick UVs!)
       const tx = lx + 9.0, ty = ly + 3.0;
-      const tAng = Math.atan2(ty, tx);
+      const tAngNorm = Math.atan2(ty, tx) * INV_TAU;
       // 11 integer 2-brick periods = 22 crisp ashlar stones seamlessly wrapping 360 degrees!
-      const towerUv: [number, number] = [(tAng / TAU) * 11.0, z / 4.4];
+      _uv[0] = tAngNorm * 11.0; _uv[1] = z / 4.4;
       const dTower = sdLatheZ(tx, ty, z, towerProfile) + weath * 0.25;
       const dCorbel = sdTorus(tx, ty, z - 51.5, 14.5, 1.4, "z");
-      out.union(Math.min(dTower, dCorbel), z < 13 ? STONE_BASE : STONE_CREAM, "stone", 0, towerUv);
+      out.union(Math.min(dTower, dCorbel), z < 13 ? STONE_BASE : STONE_CREAM, "stone", 0, _uv);
 
       // Smooth steep conical terracotta roof with RADIATING CONICAL BARREL-TILE UVs + brass finial!
       const dConeRoof = sdCappedConeZ(tx, ty, z - 70.5, 18.2, 0.7, 15.8);
       const dFinial = sdCylinderZ(tx, ty, z - 87.5, 0.7, 3.2);
       const dOrb = sdEllipsoid(tx, ty, z - 88.2, 1.5, 1.5, 1.5);
       // 14 integer 2-tile periods = 28 barrel tiles radiating cleanly from finial apex to eaves!
-      out.union(dConeRoof, TERRA_HI, "terracotta", 0, [(tAng / TAU) * 14.0, (z - 54.5) / 5.4]);
+      _uv[0] = tAngNorm * 14.0; _uv[1] = (z - 54.5) / 5.4;
+      out.union(dConeRoof, TERRA_HI, "terracotta", 0, _uv);
       out.union(Math.min(dFinial, dOrb), BRASS, "metal", 0);
 
       // 2. Fused Asymmetric Stone Cottage Wing (tangent-aligned planar masonry UVs!)
       const wx = lx - 13.5, wy = ly - 2.0;
       const dWing = sdRoundBox(wx, wy, z - 15.0, 14.5, 12.5, 15.5, 0.65) + weath * 0.25;
-      const wingU = Math.abs(wx) / 14.5 > Math.abs(wy) / 12.5 ? wy / 6.4 : wx / 6.4;
-      out.smoothUnion(dWing, 1.6, STONE_CREAM, "stone", 0, [wingU, z / 4.4]);
+      _uv[0] = Math.abs(wx) / 14.5 > Math.abs(wy) / 12.5 ? wy / 6.4 : wx / 6.4;
+      _uv[1] = z / 4.4;
+      out.smoothUnion(dWing, 1.6, STONE_CREAM, "stone", 0, _uv);
 
       // Smooth 45-deg pitched terracotta cottage roof (slope-aligned barrel-tile UVs!)
       const dWingRoof = sdPitchedRoofY(wy, wx, z - 29.0, 15.2, 16.5, 14.5);
       const dRidgeBeam = sdCylinderX(wx, wy, z - 43.3, 1.15, 16.8);
-      out.union(Math.min(dWingRoof, dRidgeBeam), TERRA_DEEP, "terracotta", 0, [wx / 4.4, (z - 29.0) / 3.8]);
+      _uv[0] = wx / 4.4; _uv[1] = (z - 29.0) / 3.8;
+      out.union(Math.min(dWingRoof, dRidgeBeam), TERRA_DEEP, "terracotta", 0, _uv);
 
       // Tall sculpted stone cottage chimney with terracotta pot!
       const dChim = sdRoundBox(lx - 22.0, ly + 6.0, z - 36.0, 2.6, 2.6, 12.0, 0.35);
       const dChimCap = sdCylinderZ(lx - 22.0, ly + 6.0, z - 48.5, 1.8, 1.4);
-      const chimU = Math.abs(lx - 22.0) > Math.abs(ly + 6.0) ? (ly + 6.0) / 3.8 : (lx - 22.0) / 3.8;
-      out.union(dChim, STONE_BASE, "stone", 0, [chimU, z / 3.4]);
+      _uv[0] = Math.abs(lx - 22.0) > Math.abs(ly + 6.0) ? (ly + 6.0) / 3.8 : (lx - 22.0) / 3.8;
+      _uv[1] = z / 3.4;
+      out.union(dChim, STONE_BASE, "stone", 0, _uv);
       out.union(dChimCap, TERRA_HI, "terracotta", 0);
 
       // 3. Recessed Arched Glowing Windows + Timber Arched Cottage Door (cleanly clear of cottage roof!)
@@ -827,14 +887,15 @@ export function createAlpineSpruceGeo(id: string, seed: number, snowAmt = 0.58):
   const PINE_MID: RGB = [42, 86, 58];
   const SNOW_WHITE: RGB = [234, 240, 248];
 
-  const tiers: Array<[number, number, number]> = [
-    [15, 15.0, 9.5],
-    [25, 13.0, 9.0],
-    [35, 11.0, 8.5],
-    [45, 8.8, 8.0],
-    [54, 6.4, 7.2],
-    [63, 4.0, 6.5],
+  const tiers: Array<[number, number, number, number, number]> = [
+    [15, 15.0, 9.5, Math.cos(0 * 0.55 + seed), Math.sin(0 * 0.55 + seed)],
+    [25, 13.0, 9.0, Math.cos(1 * 0.55 + seed), Math.sin(1 * 0.55 + seed)],
+    [35, 11.0, 8.5, Math.cos(2 * 0.55 + seed), Math.sin(2 * 0.55 + seed)],
+    [45, 8.8, 8.0, Math.cos(3 * 0.55 + seed), Math.sin(3 * 0.55 + seed)],
+    [54, 6.4, 7.2, Math.cos(4 * 0.55 + seed), Math.sin(4 * 0.55 + seed)],
+    [63, 4.0, 6.5, Math.cos(5 * 0.55 + seed), Math.sin(5 * 0.55 + seed)],
   ];
+  const _fold: [number, number] = [0, 0];
 
   return compileGeoVolume({
     id,
@@ -847,7 +908,7 @@ export function createAlpineSpruceGeo(id: string, seed: number, snowAmt = 0.58):
       const swayY = Math.cos(z * 0.04 + seed * 1.3) * 0.9;
       const lx = x - cx - swayX;
       const ly = y - cy - swayY;
-      const r = Math.hypot(lx, ly);
+      const r = Math.sqrt(lx * lx + ly * ly);
 
       // Sturdy tapering alpine spruce trunk
       const dTrunk = sdCappedConeZ(lx, ly, z - 24.0, 2.4, 0.5, 24.5);
@@ -858,13 +919,12 @@ export function createAlpineSpruceGeo(id: string, seed: number, snowAmt = 0.58):
       let dFoliage = 1e6;
       let snowWeight = 0;
       for (let i = 0; i < tiers.length; i++) {
-        const [tz, rad, th] = tiers[i];
-        const rot = i * 0.55 + seed;
-        const cs = Math.cos(rot), sn = Math.sin(rot);
+        const tier = tiers[i];
+        const tz = tier[0], rad = tier[1], th = tier[2], cs = tier[3], sn = tier[4];
         const rx = lx * cs - ly * sn;
         const ry = lx * sn + ly * cs;
-        const [fx, fy] = opPolarFold(rx, ry, 7);
-        const lobe = Math.cos(Math.atan2(fy, fx) * 7.0) * 0.18;
+        opPolarFold(rx, ry, 7, _fold);
+        const lobe = Math.cos(Math.atan2(_fold[1], _fold[0]) * 7.0) * 0.18;
         const droop = Math.min(1.0, r / Math.max(rad, 1.0)) * 2.6;
         const dTier = sdCappedConeZ(lx, ly, z - tz + droop, rad * (1.0 + lobe), 0.75, th) + n * 1.15;
         if (dTier < dFoliage) {

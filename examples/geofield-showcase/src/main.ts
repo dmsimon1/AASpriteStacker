@@ -13,7 +13,6 @@ import {
   AASpriteRenderer,
   SceneWorld,
   clamp,
-  createVolumeAsset,
   lerp,
   packHorizontalSliceStrip,
   quatFromYawPitchRoll,
@@ -126,21 +125,8 @@ const world = new SceneWorld({
   },
 });
 
-function createLightProxyAsset(): VolumeAsset {
-  return createVolumeAsset({
-    id: "geo_light_proxy",
-    name: "Light Proxy",
-    w: 2, l: 2, h: 2,
-    voxelScale: 0.01,
-    pivot: [1, 1, 1],
-    rgba: new Uint8Array(2 * 2 * 2 * 4),
-    computeSdf: false,
-    provenance: { kind: "geofield", source: "proxy" },
-  });
-}
-
 // ---------------------------------------------------------------------------
-// 1. State, Multifractal Config, Asset Cache & Simulation Zone
+// 1. State, Multifractal Config, Lazy Asset Cache & Simulation Zone
 // ---------------------------------------------------------------------------
 const state = {
   worldId: initWorld as WorldId,
@@ -243,46 +229,83 @@ const particleZone = new SimulationZone<Particle[]>(
   },
 );
 
-const assetCache = new Map<string, VolumeAsset>();
-world.registerAsset(createLightProxyAsset());
-world.registerAsset(createGlowOrbAsset("orb_cyan", [98, 248, 242]));
-world.registerAsset(createGlowOrbAsset("orb_gold", [255, 224, 134]));
-world.registerAsset(createGlowOrbAsset("orb_snow", [235, 246, 255]));
-world.registerAsset(createBathyspherePropeller());
-world.registerAsset(createBrassBathysphere());
-world.registerAsset(createBioCoralCluster("coral_cyan", [56, 242, 236], 11));
-world.registerAsset(createBioCoralCluster("coral_magenta", [244, 86, 178], 29));
-world.registerAsset(createGnarledOliveTree("olive_a", 7));
-world.registerAsset(createGnarledOliveTree("olive_b", 23));
-world.registerAsset(createTuscanCypress("cypress_a", 5));
-world.registerAsset(createTuscanCypress("cypress_b", 19));
-world.registerAsset(createAlpineSpruceGeo("alpine_spruce_a", 11, 0.56));
-world.registerAsset(createAlpineSpruceGeo("alpine_spruce_b", 37, 0.42));
-world.registerAsset(createCoastalSkiff());
+// Lazy per-world static asset loader (avoids compiling all 3 worlds synchronously on page load!)
+const loadedStaticWorlds = new Set<WorldId>();
+function ensureStaticAssets(worldId: WorldId): void {
+  if (loadedStaticWorlds.has(worldId)) return;
+  loadedStaticWorlds.add(worldId);
+  if (worldId === "rotunda") {
+    world.registerAsset(createGlowOrbAsset("orb_cyan", [98, 248, 242]));
+    world.registerAsset(createBathyspherePropeller());
+    world.registerAsset(createBrassBathysphere());
+    world.registerAsset(createBioCoralCluster("coral_cyan", [56, 242, 236], 11));
+    world.registerAsset(createBioCoralCluster("coral_magenta", [244, 86, 178], 29));
+  } else if (worldId === "coastal") {
+    world.registerAsset(createGlowOrbAsset("orb_gold", [255, 224, 134]));
+    world.registerAsset(createGnarledOliveTree("olive_a", 7));
+    world.registerAsset(createGnarledOliveTree("olive_b", 23));
+    world.registerAsset(createTuscanCypress("cypress_a", 5));
+    world.registerAsset(createTuscanCypress("cypress_b", 19));
+    world.registerAsset(createCoastalSkiff());
+  } else {
+    world.registerAsset(createGlowOrbAsset("orb_snow", [235, 246, 255]));
+    world.registerAsset(createAlpineSpruceGeo("alpine_spruce_a", 11, 0.56));
+    world.registerAsset(createAlpineSpruceGeo("alpine_spruce_b", 37, 0.42));
+  }
+}
+
+// Bounded LRU cache for parametric assets (prevents unbounded RAM growth when dragging Ivy/Weathering sliders!)
+const MAX_PARAM_CACHE_ENTRIES = 12;
+const paramAssetCache = new Map<string, VolumeAsset>();
+
+function getOrBuildParamAsset(
+  assetId: string,
+  gp: GeoParams,
+  factory: () => VolumeAsset,
+): VolumeAsset {
+  const key = `${assetId}:${gp.weathering.toFixed(2)}:${gp.drape.toFixed(2)}`;
+  const cached = paramAssetCache.get(key);
+  if (cached) {
+    // Refresh LRU recency
+    paramAssetCache.delete(key);
+    paramAssetCache.set(key, cached);
+    world.registerAsset(cached);
+    return cached;
+  }
+  const built = factory();
+  paramAssetCache.set(key, built);
+  world.registerAsset(built);
+  // Evict oldest unused cached variants to keep JS heap + GPU VRAM bounded
+  while (paramAssetCache.size > MAX_PARAM_CACHE_ENTRIES) {
+    const oldestKey = paramAssetCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = paramAssetCache.get(oldestKey);
+    paramAssetCache.delete(oldestKey);
+    if (evicted && world.getAsset(evicted.id)?.hash !== evicted.hash) {
+      if (!world.doc.entities.some((e) => e.assetId === evicted.id)) {
+        renderer.evictAsset(evicted.id);
+      }
+    }
+  }
+  return built;
+}
 
 function ensureParamAssets(worldId: WorldId): void {
+  ensureStaticAssets(worldId);
   const gp: GeoParams = { weathering: state.weathering, drape: state.drape };
-  const bucket = worldId === "rotunda" ? "rotunda" : "arch_tower";
-  const key = `${bucket}:${gp.weathering.toFixed(2)}:${gp.drape.toFixed(2)}`;
-  if (assetCache.has(key + ":done")) {
-    for (const [k, a] of assetCache.entries()) {
-      if (k.startsWith(key + ":") && a) world.registerAsset(a);
-    }
-    return;
+  if (worldId === "rotunda") {
+    getOrBuildParamAsset("roman_rotunda", gp, () => createSunkenRomanRotunda(gp));
+    getOrBuildParamAsset("volcanic_arch", gp, () => createVolcanicCaveArch(gp));
+  } else if (worldId === "coastal") {
+    getOrBuildParamAsset("coastal_viaduct", gp, () => createCoastalStoneViaduct(gp));
+    getOrBuildParamAsset("coastal_tower", gp, () => createCoastalLookoutTower(gp));
+    getOrBuildParamAsset("cliff_west", gp, () => createCoastalLimestoneCliff("cliff_west", 13, gp));
+    getOrBuildParamAsset("cliff_east", gp, () => createCoastalLimestoneCliff("cliff_east", 41, gp));
+  } else {
+    // World C (Alpine) uses procedural multifractal mountain terrain: skip compiling unused coastal cliffs!
+    getOrBuildParamAsset("coastal_viaduct", gp, () => createCoastalStoneViaduct(gp));
+    getOrBuildParamAsset("coastal_tower", gp, () => createCoastalLookoutTower(gp));
   }
-  const built: VolumeAsset[] = bucket === "rotunda"
-    ? [createSunkenRomanRotunda(gp), createVolcanicCaveArch(gp)]
-    : [
-        createCoastalStoneViaduct(gp),
-        createCoastalLookoutTower(gp),
-        createCoastalLimestoneCliff("cliff_west", 13, gp),
-        createCoastalLimestoneCliff("cliff_east", 41, gp),
-      ];
-  for (const a of built) {
-    assetCache.set(`${key}:${a.id}`, a);
-    world.registerAsset(a);
-  }
-  assetCache.set(key + ":done", built[0]);
 }
 
 function snapAlpineTerrainEntities(): void {
@@ -305,19 +328,6 @@ function snapAlpineTerrainEntities(): void {
 
 function buildWorldEntities(worldId: WorldId): EntityState[] {
   const ents: EntityState[] = [];
-  for (let i = 0; i < 6; i++) {
-    ents.push({
-      id: `water_glow_${i}`,
-      assetId: "geo_light_proxy",
-      pos: [0, 0.1, 0],
-      rot: quatIdentity(),
-      scale: 0.01,
-      outline: false,
-      castShadow: true,
-      visible: true,
-      tag: "proxy",
-    });
-  }
 
   if (worldId === "rotunda") {
     ents.push({
@@ -730,11 +740,6 @@ function stepSimulation(dt: number): void {
     const beamLen = hit && hit.entityId !== "hero_actor" && !hit.entityId.startsWith("orb_") ? hit.distance + 1.2 : tGround;
     state.spotGround = vec3Add(spotOrigin, vec3Scale(beamDir, beamLen));
 
-    const waterSpot = world.getEntity("water_glow_0");
-    if (waterSpot) {
-      waterSpot.pos = [state.spotGround[0], 0.1, state.spotGround[2]];
-      waterSpot.scale = showSlices ? 0.01 : 4.2;
-    }
     if (!showSlices) {
       const bPts: RibbonPoint[] = [];
       for (let i = 0; i <= 8; i++) {
@@ -763,22 +768,15 @@ function stepSimulation(dt: number): void {
     lights.push(
       { pos: [0, 7.2, -2.0], radius: 22.0, color: [255, 206, 112], intensity: 1.55 * pulse },
       { pos: [0, 5.2, -2.0], radius: 26.0, color: [62, 238, 232], intensity: 1.15 },
-      { pos: spotOrigin, radius: 34.0, color: [215, 252, 228], intensity: 2.25, dir: beamDir, spotCos: 0.84, spotSoft: 0.14 },
+      ...(showSlices ? [] : [{ pos: spotOrigin, radius: 36.0, color: [215, 252, 228] as [number, number, number], intensity: 2.35, dir: beamDir, spotCos: 0.84, spotSoft: 0.14 }]),
       { pos: state.bathyPos, radius: 12.0, color: [255, 198, 96], intensity: 0.85 },
       { pos: [-11.5, 2.8, 8.2], radius: 15.0, color: [52, 240, 234], intensity: 1.15 },
       { pos: [12.2, 2.8, 6.4], radius: 15.0, color: [242, 84, 174], intensity: 1.10 },
       { pos: [14.5, 2.8, -9.8], radius: 16.0, color: [52, 240, 234], intensity: 1.10 },
       { pos: [-14.8, 2.8, -8.2], radius: 16.0, color: [242, 84, 174], intensity: 1.05 },
+      { pos: [-4.2, 2.6, 12.6], radius: 13.0, color: [52, 240, 234], intensity: 1.00 },
       { pos: [1.5, 1.5, -1.5], radius: 18.0, color: [88, 222, 236], intensity: 0.80 },
     );
-
-    const coralGlows: Array<[number, number, number]> = [
-      [-11.5, 8.2, 3.6], [12.2, 6.4, 3.4], [14.5, -9.8, 3.8], [-14.8, -8.2, 3.6], [-4.2, 12.6, 2.8],
-    ];
-    coralGlows.forEach(([gx, gz, rad], idx) => {
-      const wg = world.getEntity(`water_glow_${idx + 1}`);
-      if (wg) { wg.pos = [gx, 0.1, gz]; wg.scale = rad; }
-    });
   } else if (state.worldId === "coastal") {
     const hero = world.getEntity("hero_actor")!;
     const showSlices = state.explodeT > 0.015;
@@ -811,15 +809,15 @@ function stepSimulation(dt: number): void {
     }
 
     const lampW = clamp(0.55 + world.doc.lighting.timeOfDay * 1.2, 0.55, 1.75);
-    const lPos: Array<[number, number, number]> = [
-      [-4.8, 12.2, 0.2], [-4.8, 12.2, -3.5], [4.8, 12.2, 0.2], [4.8, 12.2, -3.5],
-      [-14.5, 14.5, -1.5], [5.8, 2.2, 9.6],
-    ];
-    lPos.forEach(([lx, ly, lz], i) => {
-      lights.push({ pos: [lx, ly, lz], radius: 16.0, color: [255, 198, 102], intensity: (i < 4 ? 1.15 : 0.95) * lampW });
-      const wg = world.getEntity(`water_glow_${i}`);
-      if (wg) { wg.pos = [lx, 0.1, lz]; wg.scale = 3.2; }
-    });
+    for (let i = 0; i < 4; i++) {
+      const lp = world.getSocketWorldPos("coastal_viaduct", `lantern_${i}`);
+      if (lp) lights.push({ pos: lp, radius: 18.0, color: [255, 198, 102], intensity: 1.15 * lampW });
+    }
+    const towerLamp = world.getSocketWorldPos("hero_actor", "lantern") ?? ([-14.5, 14.5, -1.5] as Vec3);
+    lights.push(
+      { pos: towerLamp, radius: 16.0, color: [255, 198, 102], intensity: 0.95 * lampW },
+      { pos: [5.8, 2.2, 9.6], radius: 14.0, color: [255, 198, 102], intensity: 0.95 * lampW },
+    );
   } else {
     // WORLD C: ALPINE MULTIFRACTAL GLACIAL VALLEY
     const hero = world.getEntity("hero_actor")!;
@@ -847,15 +845,16 @@ function stepSimulation(dt: number): void {
     }
 
     const lampW = clamp(0.45 + world.doc.lighting.timeOfDay * 1.25, 0.45, 1.85);
-    const lPos: Array<[number, number, number]> = [
-      [-7.6, 18.2, 2.2], [-7.6, 18.2, -3.5], [7.6, 18.2, 2.2], [7.6, 18.2, -3.5],
-      [-23.5, hero.pos[1] + 9.0, -5.5], [0.0, 14.5, 0.0],
-    ];
-    lPos.forEach(([lx, ly, lz], i) => {
-      lights.push({ pos: [lx, ly, lz], radius: 22.0, color: [255, 200, 108], intensity: (i < 4 ? 1.15 : 0.90) * lampW });
-      const wg = world.getEntity(`water_glow_${i}`);
-      if (wg) { wg.pos = [lx, 0.1, lz]; wg.scale = 4.0; }
-    });
+    // Exact S-curve bridge lantern sockets (world-space transform applied automatically at scale 1.58!)
+    for (let i = 0; i < 4; i++) {
+      const lp = world.getSocketWorldPos("alpine_viaduct", `lantern_${i}`);
+      if (lp) lights.push({ pos: lp, radius: 26.0, color: [255, 200, 108], intensity: 1.15 * lampW });
+    }
+    const towerLamp = world.getSocketWorldPos("hero_actor", "lantern") ?? ([-23.5, hero.pos[1] + 9.0, -5.5] as Vec3);
+    lights.push(
+      { pos: towerLamp, radius: 22.0, color: [255, 200, 108], intensity: 0.90 * lampW },
+      { pos: [0.0, 14.5, 0.0], radius: 24.0, color: [255, 200, 108], intensity: 0.72 * lampW },
+    );
   }
 
   const maxOrbs = state.worldId === "rotunda" ? 36 : state.worldId === "alpine" ? 18 : (world.doc.lighting.timeOfDay > 0.6 ? 26 : 14);
@@ -899,10 +898,18 @@ function updateCamera(dt: number, snap = false): void {
     Math.max(2.5, wantTarget[1] + Math.sin(elev) * dist),
     wantTarget[2] + Math.cos(yaw) * Math.cos(elev) * dist,
   ];
+  if (state.worldId === "alpine") {
+    const terrY = sampleMultifractalTerrain(wantPos[0], wantPos[2], currentTerrainCfg()).height;
+    wantPos[1] = Math.max(wantPos[1], terrY + 3.2);
+  }
   const k = snap ? 1 : 1 - Math.exp(-dt * 5.2);
   for (let i = 0; i < 3; i++) {
     state.camPosSmooth[i] = lerp(state.camPosSmooth[i], wantPos[i], k);
     state.camTargetSmooth[i] = lerp(state.camTargetSmooth[i], wantTarget[i], k);
+  }
+  if (state.worldId === "alpine") {
+    const smoothTerrY = sampleMultifractalTerrain(state.camPosSmooth[0], state.camPosSmooth[2], currentTerrainCfg()).height;
+    state.camPosSmooth[1] = Math.max(state.camPosSmooth[1], smoothTerrY + 3.0);
   }
   cam.pos = [...state.camPosSmooth];
   cam.target = [...state.camTargetSmooth];

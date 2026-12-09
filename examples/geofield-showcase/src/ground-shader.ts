@@ -31,6 +31,10 @@ uniform int uLeftLegacy;
 uniform int uRightLegacy;
 uniform int uShadowCount;
 uniform vec4 uShadowCasters[28];
+uniform int uPointLightCount;
+uniform vec4 uPointLights[16];
+uniform vec4 uPointLightCols[16];
+uniform vec4 uPointLightDirs[16];
 
 in vec2 vUv;
 layout(location = 0) out vec4 outColor;
@@ -125,22 +129,24 @@ float musgraveRidged2D(vec2 p) {
   return sum;
 }
 
-// Giliam de Carpentier's Swiss-Turbulence (analytical derivative-damped pseudo-erosion, 6 octaves)
+// Giliam de Carpentier's Swiss-Turbulence (exact chain-rule derivative + rotated octave Jacobian, 1:1 with TS!)
 float swissTurbulence2D(vec2 p, float erosion) {
   float sum = 0.0;
   float amp = 0.52;
   float freq = 1.0;
   vec2 dSum = vec2(0.0);
+  mat2 M = mat2(1.0);
   for (int i = 0; i < 6; i++) {
-    vec3 g = vnoise2Grad(p + 0.28 * dSum);
+    vec3 g = vnoise2Grad(p + 0.28 * (M * dSum));
     float signedV = g.x * 2.0 - 1.0;
     float n = 1.0 - abs(signedV);
-    float sgn = signedV >= 0.0 ? -2.0 : 2.0;
-    vec2 grad = g.yz * sgn;
+    float dScale = (signedV >= 0.0 ? -4.0 : 4.0) * n;
+    vec2 wGrad = transpose(M) * (g.yz * dScale);
     float damp = 1.0 / (1.0 + erosion * 1.65 * dot(dSum, dSum));
     sum += amp * n * n * damp;
-    dSum += amp * grad * freq * 0.36;
+    dSum += amp * wGrad * freq * 0.22;
     p = (OCT_ROT * p) * 2.05 + vec2(23.1, 9.4);
+    M = OCT_ROT * M;
     freq *= 2.05;
     amp *= 0.48;
   }
@@ -189,8 +195,8 @@ float alpineTerrainHeight(vec2 xz) {
   float spurBand = smoothstep(26.0, 8.0, abs(xz.y + 3.0)) *
     smoothstep(13.5, 20.5, dRiver) *
     smoothstep(42.0, 26.0, dRiver);
-  float spurRock = 10.6 + (swiss - 0.45) * 2.2;
-  h = mix(valleyH, spurRock, spurBand * 0.90);
+  float spurRock = 11.8 + (swiss - 0.45) * 2.2;
+  h = mix(valleyH, spurRock, spurBand * 0.92);
 
   float foreMouth = smoothstep(6.0, 38.0, xz.y) * smoothstep(88.0, 20.0, dRiver);
   h = mix(h, min(h, riverBed + smoothstep(12.0, 48.0, dRiver) * 8.5), foreMouth * 0.90);
@@ -275,6 +281,53 @@ float caustic(vec2 p, float t) {
   return smoothstep(0.18, 0.01, d2 - d1);
 }
 
+// Unified real-time 3D Point & Spot Lights on water ripples and matte alpine terrain (uses uPointLights directly!)
+vec3 evalGroundPointLights(
+  vec3 wp, vec3 N, vec3 viewDir, vec3 albedo, bool isWater, float rippleMod, out float outEmis
+) {
+  vec3 total = vec3(0.0);
+  outEmis = 0.0;
+  for (int i = 0; i < 16; i++) {
+    if (i >= uPointLightCount) break;
+    vec4 lp = uPointLights[i];
+    vec4 lc = uPointLightCols[i];
+    vec3 toL = lp.xyz - wp;
+    float dist = length(toL);
+    if (dist >= lp.w || dist < 1e-4) continue;
+    vec3 L = toL / dist;
+    float q = 1.0 - dist / lp.w;
+    float atten = (q * q) / (1.0 + dist * dist * 0.012);
+    float spotMask = 1.0;
+    if (lc.w > -0.5) {
+      vec4 ld = uPointLightDirs[i];
+      float cosA = dot(-L, ld.xyz);
+      spotMask = smoothstep(lc.w - ld.w, lc.w + ld.w, cosA);
+      if (spotMask <= 0.001) continue;
+    }
+    vec3 lightCol = pow(clamp(lc.rgb, 0.0, 2.8), vec3(0.4545));
+    if (isWater) {
+      float ndl = max(0.0, dot(N, L));
+      vec3 H = normalize(L + viewDir);
+      float spec = pow(max(0.0, dot(N, H)), 24.0) * (0.45 + 0.55 * rippleMod);
+      float isSpot = lc.w > -0.5 ? 1.0 : 0.0;
+      // Spotlights project a crisp underwater beam pool; overhead lanterns cast a shimmering vertical water reflection!
+      float poolW = mix(0.42, 1.35, isSpot) * (0.76 + 0.24 * rippleMod);
+      float hDist = length(wp.xz - lp.xz);
+      float elevRefl = (1.0 - isSpot) * smoothstep(4.0, 9.0, lp.y)
+        * exp(-(hDist * hDist) / max(lp.w * lp.w * 0.12, 12.0))
+        * (0.35 + 0.65 * rippleMod) * 0.26;
+      vec3 contrib = lightCol * spotMask * (atten * (poolW * (0.35 + 0.65 * ndl) + spec * 0.95) + elevRefl * (0.45 + spec * 1.4));
+      total += contrib;
+      outEmis = max(outEmis, max(contrib.r, max(contrib.g, contrib.b)) * 0.36);
+    } else {
+      // Strictly matte Lambertian spill on granite/snow abutments (zero plastic specular sheen!)
+      float ndl = max(0.0, dot(N, L));
+      total += albedo * lightCol * atten * spotMask * ndl * 0.85;
+    }
+  }
+  return total;
+}
+
 void main() {
   bool isLegacy = (uSplitX >= 0.0 && (gl_FragCoord.x / uResolution.x) < uSplitX) ? (uLeftLegacy == 1) : (uRightLegacy == 1);
   vec2 fragPx = gl_FragCoord.xy;
@@ -332,15 +385,18 @@ void main() {
   // WORLD C: MODERN HIGH-DETAIL MULTIFRACTAL ALPINE VALLEY (ZERO BRYCE LOOK!)
   // =========================================================================
   if (isAlpine) {
-    float maxTerrY = max(55.0, uMaxHeight * 2.15);
+    // Safe bounding ceiling above max peak (peaks reach ~100 at maxHeight=44, higher at ridgeWeight=1.5)
+    float maxTerrY = max(65.0, uMaxHeight * 2.85 + 8.0);
     float tWater = (ro.y > 0.0 && rd.y < -0.0005) ? (0.0 - ro.y) / rd.y : 1e9;
+    // Clamp terrain march against water intersection so river pixels skip marching underwater to t=560!
+    float tLimit = min(560.0, tWater > 0.1 ? tWater + 0.5 : 560.0);
     float t = (ro.y > maxTerrY && rd.y < -0.001) ? (maxTerrY - ro.y) / rd.y : 0.4;
     float tPrev = t;
     bool hitTerr = false;
     float tHit = 1e9;
 
-    if (!(ro.y > maxTerrY && rd.y >= 0.0)) {
-      for (int i = 0; i < 124; i++) {
+    if (!(ro.y > maxTerrY && rd.y >= 0.0) && t <= tLimit) {
+      for (int i = 0; i < 156; i++) {
         vec3 p = ro + rd * t;
         float h = alpineTerrainHeight(p.xz);
         float diff = p.y - h;
@@ -358,9 +414,11 @@ void main() {
           break;
         }
         tPrev = t;
-        float stepD = clamp(diff * 0.36, 0.20 + t * 0.0045, 11.0) * uStepFactor;
+        // Tighter Lipschitz step factor prevents grazing rays from tunneling through knife-edge alpine arêtes
+        float lipK = diff < 8.0 ? 0.20 : 0.25;
+        float stepD = clamp(diff * lipK, 0.16 + t * 0.0036, 7.5) * uStepFactor;
         t += stepD;
-        if (t > 560.0) break;
+        if (t > tLimit) break;
       }
     }
 
@@ -412,15 +470,10 @@ void main() {
         float bSh = (1.0 - smoothstep(12.0, 18.0, abs(xz.x))) * (1.0 - smoothstep(2.0, 5.0, abs(xz.y)));
         col *= (1.0 - bSh * 0.38);
       }
-      float warmW = clamp(0.22 + sunsetW * 0.55 + nightW * 0.95, 0.0, 1.1);
-      for (int i = 0; i < 6; i++) {
-        if (i >= uShadowCount) break;
-        vec4 l = uShadowCasters[i];
-        if (l.w <= 0.1) continue;
-        float d = length(xz - l.xz);
-        float pool = exp(-(d * d) / max(l.w * l.w * 1.4, 1.0)) * (0.75 + 0.25 * n2);
-        col += vec3(0.96, 0.62, 0.22) * pool * warmW * 0.48;
-        emis = max(emis, pool * warmW * 0.16);
+      if (uPointLightCount > 0) {
+        float pEmis = 0.0;
+        col += evalGroundPointLights(wp, waterN, -rd, col, true, n2, pEmis);
+        emis = max(emis, pEmis);
       }
     } else {
       hitDist = tHit;
@@ -478,9 +531,9 @@ void main() {
       float wetBank = 1.0 - smoothstep(0.0, 2.2, wp.y);
       albedo = mix(albedo, screeCol * 0.62, wetBank * 0.85);
 
-      // Physically-grounded MATTE diffuse + soft analytical mountain shadows (ZERO plastic specular sheen!)
-      float sh = alpineSoftShadow(wp + N * 0.75, sunD);
+      // Physically-grounded MATTE diffuse + soft analytical mountain shadows (skip shadow march on back-facing slopes!)
       float ndl = max(0.0, dot(N, sunD));
+      float sh = ndl > 0.01 ? alpineSoftShadow(wp + N * 0.75, sunD) : 0.12;
       float backBounce = max(0.0, dot(N, normalize(vec3(-sunD.x, 0.25, -sunD.z))));
 
       vec3 sunCol = mix(mix(vec3(1.16, 1.11, 1.02), vec3(1.34, 0.88, 0.60), sunsetW), vec3(0.42, 0.54, 0.80), nightW);
@@ -489,15 +542,10 @@ void main() {
 
       col = albedo * (skyAmb * (0.55 + 0.45 * N.y) * terrAo + bounceCol * backBounce * 0.35 * terrAo + sunCol * ndl * sh);
 
-      // Warm dusk bridge lantern spill onto nearby granite abutments
-      float warmW = clamp(0.22 + sunsetW * 0.55 + nightW * 0.95, 0.0, 1.1);
-      for (int i = 0; i < 6; i++) {
-        if (i >= uShadowCount) break;
-        vec4 l = uShadowCasters[i];
-        if (l.w <= 0.1) continue;
-        float d = length(wp.xz - l.xz);
-        float glow = exp(-(d * d) / max(l.w * l.w * 2.2, 2.0));
-        col += albedo * vec3(1.0, 0.68, 0.28) * glow * warmW * 0.42;
+      // Warm dusk bridge lantern spill onto nearby granite abutments via real uPointLights
+      if (uPointLightCount > 0) {
+        float dummyEmis = 0.0;
+        col += evalGroundPointLights(wp, N, -rd, albedo, false, 0.5, dummyEmis);
       }
     }
 
@@ -563,24 +611,11 @@ void main() {
     col = mix(col, vec3(0.35, 0.78, 0.82), ringFoam * 0.38);
     col = mix(col, reflCol, fres * 0.48);
 
-    if (uShadowCount > 0) {
-      vec4 sp = uShadowCasters[0];
-      if (sp.w > 0.5) {
-        float d = length(xz - sp.xz);
-        float pool = exp(-(d * d) / max(sp.w * sp.w * 1.1, 1.0));
-        col += vec3(0.75, 0.92, 0.68) * pool * 0.78;
-        emis = max(emis, pool * 0.32);
-      }
-    }
-    for (int i = 1; i < 6; i++) {
-      if (i >= uShadowCount) break;
-      vec4 c = uShadowCasters[i];
-      if (c.w <= 0.1) continue;
-      float d = length(xz - c.xz);
-      float pool = exp(-(d * d) / max(c.w * c.w * 0.9, 0.5));
-      vec3 glowCol = (i == 2 || i == 4) ? vec3(0.88, 0.28, 0.56) : vec3(0.16, 0.84, 0.82);
-      col += glowCol * pool * 0.52;
-      emis = max(emis, pool * 0.22);
+    // Live Bathysphere underwater spotlight cone, glowing coral water reflections & rotunda brazier shimmer!
+    if (uPointLightCount > 0) {
+      float pEmis = 0.0;
+      col += evalGroundPointLights(wp, waterN, -rd, col, true, n2, pEmis);
+      emis = max(emis, pEmis);
     }
   } else {
     float dWestCliff = length(xz - vec2(-18.0, -4.0));
@@ -615,15 +650,10 @@ void main() {
       col *= (1.0 - sh * 0.34);
     }
 
-    float warmW = clamp(0.25 + sunsetW * 0.65 + nightW * 0.95, 0.0, 1.1);
-    for (int i = 0; i < 6; i++) {
-      if (i >= uShadowCount) break;
-      vec4 l = uShadowCasters[i];
-      if (l.w <= 0.1) continue;
-      float d = length(xz - l.xz);
-      float pool = exp(-(d * d) / max(l.w * l.w * 1.2, 0.8)) * (0.75 + 0.25 * n2);
-      col += vec3(0.96, 0.62, 0.22) * pool * warmW * 0.55;
-      emis = max(emis, pool * warmW * 0.20);
+    if (uPointLightCount > 0) {
+      float pEmis = 0.0;
+      col += evalGroundPointLights(wp, waterN, -rd, col, true, n2, pEmis);
+      emis = max(emis, pEmis);
     }
   }
 
