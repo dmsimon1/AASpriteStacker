@@ -1,9 +1,7 @@
 /**
- * Dual-Atmosphere Water, Caustics & Sky Ground Shader for the AA-GeoField Non-Legoland Showcase.
- *  - uSeed < 50  -> World A: Bioluminescent Sunken Roman Sea Cave (emerald-teal animated Voronoi
- *                   caustics, subterranean cavern sky dome, warm thermal core & Bathysphere spotlight!)
- *  - uSeed >= 50 -> World B: Sunlit Mediterranean Cove (crystalline shallow turquoise sandbars,
- *                   golden-hour sky, sunlit wave specular glints, bridge shadow & warm lantern spill!)
+ * Dual-Atmosphere Water & Caustic Lagoon Shader for AA-GeoField:
+ *  - uSeed < 50  -> World A: Bioluminescent Sunken Roman Sea Cave (teal Voronoi caustics + live spotlight)
+ *  - uSeed >= 50 -> World B: Sunlit Mediterranean Cove (crystalline turquoise sandbars + surf foam + lantern reflections)
  */
 
 export const GEOFIELD_GROUND_FS = `#version 300 es
@@ -29,6 +27,10 @@ uniform int uLeftLegacy;
 uniform int uRightLegacy;
 uniform int uShadowCount;
 uniform vec4 uShadowCasters[28];
+uniform int uPointLightCount;
+uniform vec4 uPointLights[16];
+uniform vec4 uPointLightCols[16];
+uniform vec4 uPointLightDirs[16];
 
 in vec2 vUv;
 layout(location = 0) out vec4 outColor;
@@ -70,6 +72,46 @@ float caustic(vec2 p, float t) {
   return smoothstep(0.18, 0.01, d2 - d1);
 }
 
+// Unified real-time 3D Point & Spot Lights on water ripples (uses uPointLights directly!)
+vec3 evalWaterPointLights(
+  vec3 wp, vec3 N, vec3 viewDir, float rippleMod, out float outEmis
+) {
+  vec3 total = vec3(0.0);
+  outEmis = 0.0;
+  for (int i = 0; i < 16; i++) {
+    if (i >= uPointLightCount) break;
+    vec4 lp = uPointLights[i];
+    vec4 lc = uPointLightCols[i];
+    vec3 toL = lp.xyz - wp;
+    float dist = length(toL);
+    if (dist >= lp.w || dist < 1e-4) continue;
+    vec3 L = toL / dist;
+    float q = 1.0 - dist / lp.w;
+    float atten = (q * q) / (1.0 + dist * dist * 0.012);
+    float spotMask = 1.0;
+    if (lc.w > -0.5) {
+      vec4 ld = uPointLightDirs[i];
+      float cosA = dot(-L, ld.xyz);
+      spotMask = smoothstep(lc.w - ld.w, lc.w + ld.w, cosA);
+      if (spotMask <= 0.001) continue;
+    }
+    vec3 lightCol = pow(clamp(lc.rgb, 0.0, 2.8), vec3(0.4545));
+    float ndl = max(0.0, dot(N, L));
+    vec3 H = normalize(L + viewDir);
+    float spec = pow(max(0.0, dot(N, H)), 24.0) * (0.45 + 0.55 * rippleMod);
+    float isSpot = lc.w > -0.5 ? 1.0 : 0.0;
+    float poolW = mix(0.42, 1.35, isSpot) * (0.76 + 0.24 * rippleMod);
+    float hDist = length(wp.xz - lp.xz);
+    float elevRefl = (1.0 - isSpot) * smoothstep(4.0, 9.0, lp.y)
+      * exp(-(hDist * hDist) / max(lp.w * lp.w * 0.12, 12.0))
+      * (0.35 + 0.65 * rippleMod) * 0.26;
+    vec3 contrib = lightCol * spotMask * (atten * (poolW * (0.35 + 0.65 * ndl) + spec * 0.95) + elevRefl * (0.45 + spec * 1.4));
+    total += contrib;
+    outEmis = max(outEmis, max(contrib.r, max(contrib.g, contrib.b)) * 0.36);
+  }
+  return total;
+}
+
 void main() {
   bool isLegacy = (uSplitX >= 0.0 && (gl_FragCoord.x / uResolution.x) < uSplitX) ? (uLeftLegacy == 1) : (uRightLegacy == 1);
   vec2 fragPx = gl_FragCoord.xy;
@@ -87,14 +129,13 @@ void main() {
   bool isCove = uSeed >= 50.0;
   float sunsetW = max(0.0, 1.0 - abs(uTimeOfDay - 0.5) * 2.6);
   float nightW  = clamp((uTimeOfDay - 0.46) / 0.54, 0.0, 1.0);
+  vec3 sunD = normalize(uSunDir);
 
   vec3 skyZen, skyHor;
   if (!isCove) {
-    // Subterranean volcanic sea-cave twilight indigo & bioluminescent teal mist
     skyZen = mix(vec3(0.024, 0.055, 0.115), vec3(0.012, 0.025, 0.058), nightW);
     skyHor = mix(vec3(0.068, 0.155, 0.215), vec3(0.032, 0.088, 0.135), nightW);
   } else {
-    // Mediterranean sunlit sky / warm golden hour / romantic coastal twilight
     vec3 dayZen = vec3(0.24, 0.54, 0.86);
     vec3 dayHor = vec3(0.76, 0.88, 0.96);
     vec3 sunZen = vec3(0.22, 0.31, 0.56);
@@ -107,11 +148,10 @@ void main() {
 
   float upT = pow(clamp(rd.y * 1.45, 0.0, 1.0), 0.72);
   vec3 skyCol = mix(skyHor, skyZen, upT);
-  // Subtle warm sun halo on the Mediterranean horizon
   if (isCove) {
-    float sunAmt = max(0.0, dot(rd, normalize(uSunDir)));
-    vec3 sunGlowCol = mix(vec3(1.0, 0.92, 0.72), vec3(1.0, 0.58, 0.28), sunsetW);
-    skyCol += sunGlowCol * pow(sunAmt, 16.0) * (1.0 - nightW * 0.85) * 0.65;
+    float sunAmt = max(0.0, dot(rd, sunD));
+    vec3 sunGlowCol = mix(vec3(1.0, 0.94, 0.82), vec3(1.0, 0.62, 0.34), sunsetW);
+    skyCol += sunGlowCol * pow(sunAmt, 14.0) * (1.0 - nightW * 0.85) * 0.52;
   }
 
   if (rd.y >= -0.001) {
@@ -142,54 +182,31 @@ void main() {
   float emis = 0.0;
 
   if (!isCove) {
-    // WORLD A: Bioluminescent Sunken Roman Lagoon Floor + Caustic Teal-Emerald Water
     float rRot = length(xz - vec2(0.0, -2.0));
     float shallow = smoothstep(26.0, 4.0, rRot);
     float caust = caustic(xz * 0.30, uWaveTime) * 0.65 + caustic(xz * 0.55 + 4.2, -uWaveTime * 0.7) * 0.35;
     vec3 deepCol = vec3(0.015, 0.055, 0.095);
     vec3 shalCol = vec3(0.045, 0.195, 0.245);
     col = mix(deepCol, shalCol, shallow * 0.85);
-    // Crisp underwater marble tile hint beneath shallow center of the sunken Rotunda!
     if (rRot < 15.0) {
       float tile = (fract(xz.x * 0.5) < 0.07 || fract(xz.y * 0.5) < 0.07) ? 0.86 : 1.04;
       col *= mix(1.0, tile, smoothstep(15.0, 9.0, rRot));
     }
-    // Luminous teal-cyan caustics dancing across the sunken floor
     col += vec3(0.10, 0.52, 0.58) * caust * (0.28 + shallow * 0.55);
-    // Warm golden brazier & sunlit oculus shimmer at lagoon center
     col += vec3(0.26, 0.72, 0.66) * exp(-rRot * rRot * 0.0085) * 0.62;
     col += vec3(0.85, 0.55, 0.18) * exp(-rRot * rRot * 0.035) * 0.45;
-    // Soft foam ring right along submerged rotunda plinth & surrounding basalt rocks
     float ringFoam = smoothstep(0.9, 0.0, abs(rRot - 12.2 + (n2 - 0.5) * 1.1));
     col = mix(col, vec3(0.35, 0.78, 0.82), ringFoam * 0.38);
     col = mix(col, reflCol, fres * 0.48);
 
-    // Live Bathysphere underwater golden-cyan spotlight pool (uShadowCasters[0])
-    if (uShadowCount > 0) {
-      vec4 sp = uShadowCasters[0];
-      if (sp.w > 0.5) {
-        float d = length(xz - sp.xz);
-        float pool = exp(-(d * d) / max(sp.w * sp.w * 1.1, 1.0));
-        col += vec3(0.75, 0.92, 0.68) * pool * 0.78;
-        emis = max(emis, pool * 0.32);
-      }
-    }
-    // Live glowing coral & crystal pools (uShadowCasters[1..4])
-    for (int i = 1; i < 6; i++) {
-      if (i >= uShadowCount) break;
-      vec4 c = uShadowCasters[i];
-      if (c.w <= 0.1) continue;
-      float d = length(xz - c.xz);
-      float pool = exp(-(d * d) / max(c.w * c.w * 0.9, 0.5));
-      vec3 glowCol = (i == 2 || i == 4) ? vec3(0.88, 0.28, 0.56) : vec3(0.16, 0.84, 0.82);
-      col += glowCol * pool * 0.52;
-      emis = max(emis, pool * 0.22);
+    if (uPointLightCount > 0) {
+      float pEmis = 0.0;
+      col += evalWaterPointLights(wp, waterN, -rd, n2, pEmis);
+      emis = max(emis, pEmis);
     }
   } else {
-    // WORLD B: Sunlit Mediterranean Turquoise Cove + Warm Sandy Shallows + Gentle Foam!
     float dWestCliff = length(xz - vec2(-18.0, -4.0));
     float dEastCliff = length(xz - vec2(20.0, -6.0));
-    float dChannel = abs(xz.x - sin(xz.y * 0.06) * 4.0);
     float shallow = clamp(
       smoothstep(22.0, 9.0, dWestCliff) +
       smoothstep(22.0, 9.0, dEastCliff) +
@@ -205,37 +222,26 @@ void main() {
     col = mix(col, sandBed, smoothstep(0.68, 1.0, shallow) * 0.42);
     col += vec3(0.28, 0.52, 0.50) * caust * shallow * (1.0 - nightW * 0.72) * 0.38;
 
-    // Gentle organic shoreline surf foam lapping around both limestone headlands & bridge piers!
     float shoreBand = smoothstep(0.66, 0.82, shallow + (n1 - 0.5) * 0.22) * (1.0 - smoothstep(0.84, 0.98, shallow));
     float foamWave = sin(shallow * 28.0 - uWaveTime * 2.4 + n1 * 5.5) * 0.5 + 0.5;
     float foam = shoreBand * smoothstep(0.45, 0.85, foamWave) * 0.42;
     col = mix(col, mix(vec3(0.92, 0.96, 0.99), vec3(0.96, 0.84, 0.70), sunsetW), foam * (1.0 - nightW * 0.65));
 
-    // Specular sunlit wave sparkle + Fresnel sky reflection
-    vec3 H = normalize(normalize(uSunDir) - rd);
+    vec3 H = normalize(sunD - rd);
     float sunGlint = pow(max(0.0, dot(waterN, H)), 64.0) * (1.0 - nightW * 0.85);
     col += mix(vec3(1.0, 0.96, 0.84), vec3(1.0, 0.68, 0.36), sunsetW) * sunGlint * 1.15;
     col = mix(col, reflCol, fres * 0.44);
 
-    // Soft cast shadow directly beneath the curved stone bridge (Z ~ 0, X in [-14..14])
     if (abs(xz.x) < 15.0 && abs(xz.y + 0.5) < 4.5) {
       float sh = (1.0 - smoothstep(11.0, 15.0, abs(xz.x))) * (1.0 - smoothstep(1.8, 4.5, abs(xz.y + 0.5)));
       col *= (1.0 - sh * 0.34);
     }
 
-    // Warm golden reflection of bridge & cottage lanterns shimmering on the cove water!
-    float warmW = clamp(0.25 + sunsetW * 0.65 + nightW * 0.95, 0.0, 1.1);
-    for (int i = 0; i < 6; i++) {
-      if (i >= uShadowCount) break;
-      vec4 l = uShadowCasters[i];
-      if (l.w <= 0.1) continue;
-      float d = length(xz - l.xz);
-      float pool = exp(-(d * d) / max(l.w * l.w * 1.2, 0.8)) * (0.75 + 0.25 * n2);
-      col += vec3(0.96, 0.62, 0.22) * pool * warmW * 0.55;
-      emis = max(emis, pool * warmW * 0.20);
+    if (uPointLightCount > 0) {
+      float pEmis = 0.0;
+      col += evalWaterPointLights(wp, waterN, -rd, n2, pEmis);
+      emis = max(emis, pEmis);
     }
-    // Keep dChannel referenced cleanly
-    col *= (1.0 - smoothstep(0.0, 1.0, -dChannel) * 0.0);
   }
 
   float fogT = uFogDensity <= 0.001

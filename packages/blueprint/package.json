@@ -1,6 +1,6 @@
 {
   "name": "@aastack/blueprint",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Frontier-AI-friendly declarative Voxel + 3D SDF Blueprint DSL for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -24,7 +24,7 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "0.1.0"
+    "@aastack/core": "0.2.0"
   },
   "scripts": {
     "build": "tsc -b"

@@ -1,5 +1,5 @@
 /**
- * @aastack/geofield — Blender Geometry Nodes-inspired Functional Fields,
+ * @aastack/geofield: Blender Geometry Nodes-inspired Functional Fields,
  * Exact Continuous 3D SDF Primitives, Context-Aware Scattering, and Simulation Zones.
  */
 

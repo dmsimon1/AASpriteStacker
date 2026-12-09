@@ -22,6 +22,7 @@ jobs:
       - name: Verify publishable workspace tarballs
         run: |
           npm pack --dry-run --workspace=@aastack/core
+          npm pack --dry-run --workspace=@aastack/geofield
           npm pack --dry-run --workspace=@aastack/blueprint
           npm pack --dry-run --workspace=@aastack/bridge
           npm pack --dry-run --workspace=@aastack/mcp

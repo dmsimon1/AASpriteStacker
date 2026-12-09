@@ -1,6 +1,6 @@
 {
   "name": "@aastack/bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency isomorphic JSON Schemas, 3D geometric linter, vendor-neutral LLM tool dispatcher, and browser dev bridge client for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -44,8 +44,8 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "0.1.0",
-    "@aastack/blueprint": "0.1.0"
+    "@aastack/core": "0.2.0",
+    "@aastack/blueprint": "0.2.0"
   },
   "scripts": {
     "build": "tsc -b"

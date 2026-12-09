@@ -1,6 +1,6 @@
 {
   "name": "aa-sprite-stacker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "AI-first, mobile-friendly, anti-aliased 6-DOF & 2.5D sprite-stacking engine SDK for WebGL2, Godot, Unity, and coding agents.",
   "license": "MIT",

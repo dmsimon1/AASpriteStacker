@@ -388,7 +388,7 @@ export async function startBridgeRelay(opts: BridgeRelayOptions = {}): Promise<B
               },
             });
           }
-          conn.sendJson({ type: "welcome", role: msg.role, sessionId: sid, bridgeVersion: "0.1.0" });
+          conn.sendJson({ type: "welcome", role: msg.role, sessionId: sid, bridgeVersion: "0.2.0" });
         } else if (msg.type === "heartbeat") {
           const entry = browsers.get(msg.sessionId);
           if (entry) {
