@@ -1,6 +1,6 @@
 {
   "name": "@aastack/mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Model Context Protocol (MCP) server & zero-dep localhost WebSocket dev bridge for frontier coding agents building games with AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -30,9 +30,9 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "0.1.0",
-    "@aastack/blueprint": "0.1.0",
-    "@aastack/bridge": "0.1.0"
+    "@aastack/core": "0.2.0",
+    "@aastack/blueprint": "0.2.0",
+    "@aastack/bridge": "0.2.0"
   },
   "scripts": {
     "build": "tsc -b"

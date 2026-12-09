@@ -417,7 +417,7 @@ function runStdioServer(): void {
           result: {
             protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "@aastack/mcp", version: "0.1.0" },
+            serverInfo: { name: "@aastack/mcp", version: "0.2.0" },
           },
         });
       } else if (req.method === "tools/list") {
