@@ -1,27 +1,29 @@
 # AA-GeoField: Next-Gen Procedural SDF + Anti-Aliased Sprite-Stacking Architecture
 
-> **Branch:** `feat/scene-maker`
+> **Release:** `v0.2.0` (`@aastack/geofield` + `@aastack/core`) · **Live Demo:** [AA-GeoField Showcase](/geofield/)
 > **Goal:** Break permanently out of the blocky "Legoland" voxel look (without falling into melted plastic clay), enable prompting and sculpting **literally anything** through Blender Geometry Nodes-inspired proceduralism, and preserve the core superpower of **lightweight 2D sprite stacks** (single-OBB WebGL2 instancing, Exploded-Slice inspection, standard 2D `slices.png` export, and self-contained offline `.html` cartridges).
 
 ---
 
 ## 1. Research Foundation (OSS & Academic State of the Art)
 
-This architecture synthesizes breakthroughs from four converging lines of open-source graphics engineering and SIGGRAPH / CVPR / NeurIPS 2024-2026 research:
+This architecture synthesizes breakthroughs from three converging lines of open-source graphics engineering and SIGGRAPH / CVPR / NeurIPS 2024-2026 research:
 
-1. **Blender Geometry Nodes (OSS Functional Proceduralism):**
-   - **Fields (`Field<T>`):** Lazy, composable functions (`f(pos, normal, curveT, id, time) -> T`) evaluated across domains (curves, points, instances, volume grids) instead of imperative array loops.
-   - **Native SDF Volume Grids (OpenVDB):** Continuous signed distance representation enabling artifact-free sharp and smooth booleans (`min`, `smin`, subtraction, filleting, hollow shells) with zero broken mesh topology.
-   - **Simulation Zones:** Frame-to-frame feedback state (`Frame n -> Frame n+1`) directly inside the procedural graph for living motion (swaying wind, drifting bubbles/embers, growing vines, flowing water caustics, orbiting craft).
-2. **Non-Grid, Non-Polygonal Indie Breakthroughs:**
-   - **Media Molecule's *Dreams* (Alex Evans, SIGGRAPH):** Pure CSG + SDF authoring rendered via painterly micro-detail rather than hard cubic voxels, yielding vast expressive worlds in tiny file sizes.
-   - ***Tiny Glade* (Pounce Light) & *Townscaper* (Oskar Stalberg):** Non-grid spline/curve input paired with context-aware architectural grammars (paths carving arches through walls, roofs merging cleanly) and fast raymarched soft lighting / bounce GI.
-   - **Inigo Quilez Analytic SDFs & Brickmaps:** Exact continuous distance primitives (`sdRoundBox`, `sdCapsule`, `sdBezier`, `sdLathe`, polynomial `smin`), 5-tap multi-scale analytical SDF ambient occlusion, and soft penumbra SDF shadows.
-3. **LLM + Procedural 3D Program Synthesis (2024-2026):**
-   - **The Scene Language (Stanford / Berkeley, CVPR 2025 Highlight):** Executable symbolic scene programs combining hierarchy, loops, semantic words, and continuous parameters.
-   - **GeoCode (SIGGRAPH) & MeshCoder / MegaParts (2025):** Parameterized procedural DAGs / code so high-level edits propagate structurally across complex assemblies.
-   - **LL3M (UChicago, 2025):** Multi-agent procedural code generation backed by an API Cookbook RAG to prevent math/syntax hallucinations.
-   - **BlenderAlchemy (2024-2026), BlenderGym (CVPR), & SceneWeaver (NeurIPS 2025):** Closed-loop **Reason -> Build -> Render -> Visual Self-Critique -> Refine** pipelines that inspect actual rendered frames to elevate silhouette, lighting, and craft automatically.
+### Blender Geometry Nodes (OSS Functional Proceduralism)
+- **Fields (`Field<T>`):** Lazy, composable functions (`f(pos, normal, curveT, id, time) -> T`) evaluated across domains (curves, points, instances, volume grids) instead of imperative array loops.
+- **Native SDF Volume Grids (OpenVDB):** Continuous signed distance representation enabling artifact-free sharp and smooth booleans (`min`, `smin`, subtraction, filleting, hollow shells) with zero broken mesh topology.
+- **Simulation Zones:** Frame-to-frame feedback state (`Frame n -> Frame n+1`) directly inside the procedural graph for living motion (swaying wind, drifting bubbles/embers, growing vines, flowing water caustics, orbiting craft).
+
+### Non-Grid, Non-Polygonal Indie Breakthroughs
+- **Media Molecule's *Dreams* (Alex Evans, SIGGRAPH):** Pure CSG + SDF authoring rendered via painterly micro-detail rather than hard cubic voxels, yielding vast expressive worlds in tiny file sizes.
+- ***Tiny Glade* (Pounce Light) & *Townscaper* (Oskar Stalberg):** Non-grid spline/curve input paired with context-aware architectural grammars (paths carving arches through walls, roofs merging cleanly) and fast raymarched soft lighting / bounce GI.
+- **Inigo Quilez Analytic SDFs & Brickmaps:** Exact continuous distance primitives (`sdRoundBox`, `sdCapsule`, `sdBezier`, `sdLathe`, polynomial `smin`), 5-tap multi-scale analytical SDF ambient occlusion, and soft penumbra SDF shadows.
+
+### LLM + Procedural 3D Program Synthesis (2024-2026)
+- **The Scene Language (Stanford / Berkeley, CVPR 2025 Highlight):** Executable symbolic scene programs combining hierarchy, loops, semantic words, and continuous parameters.
+- **GeoCode (SIGGRAPH) & MeshCoder / MegaParts (2025):** Parameterized procedural DAGs / code so high-level edits propagate structurally across complex assemblies.
+- **LL3M (UChicago, 2025):** Multi-agent procedural code generation backed by an API Cookbook RAG to prevent math/syntax hallucinations.
+- **BlenderAlchemy (2024-2026), BlenderGym (CVPR), & SceneWeaver (NeurIPS 2025):** Closed-loop **Reason -> Build -> Render -> Visual Self-Critique -> Refine** pipelines that inspect actual rendered frames to elevate silhouette, lighting, and craft automatically.
 
 ---
 
