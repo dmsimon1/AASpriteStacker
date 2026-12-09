@@ -42,10 +42,10 @@ const ALIASES = {
 const GLOBAL_NAV_CSS = `<style id="aa-global-nav-css">
   .aa-gnav {
     position: sticky; top: 0; z-index: 90; width: 100%; height: 56px; flex: 0 0 56px;
-    background: rgba(7, 12, 22, 0.92); backdrop-filter: blur(14px);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    background: rgba(8, 13, 26, 0.94); backdrop-filter: blur(14px);
+    border-bottom: 1px solid rgba(148, 178, 224, 0.22);
     font: 600 13.5px/1 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    color: #f1f5f9;
+    color: #ffffff;
   }
   .aa-gnav * { box-sizing: border-box; }
   .aa-gnav-inner {
@@ -55,51 +55,52 @@ const GLOBAL_NAV_CSS = `<style id="aa-global-nav-css">
   .aa-gnav.fullbleed .aa-gnav-inner { max-width: none; padding: 0 14px; }
   .aa-gbrand {
     display: inline-flex; align-items: center; gap: 9px; text-decoration: none;
-    color: #f8fafc; font-weight: 800; font-size: 15px; letter-spacing: -0.02em; white-space: nowrap;
+    color: #ffffff; font-weight: 800; font-size: 15px; letter-spacing: -0.02em; white-space: nowrap;
   }
   .aa-gbrand:hover { text-decoration: none; opacity: 0.95; }
   .aa-gmark {
     width: 26px; height: 26px; border-radius: 7px; flex: none;
-    background: linear-gradient(135deg, #38bdf8, #1d4ed8);
+    background: linear-gradient(135deg, #00d4ff, #2554ff);
     display: grid; place-items: center;
-    box-shadow: 0 0 14px rgba(56, 189, 248, 0.35);
-    font: 800 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #04111f;
+    box-shadow: 0 0 16px rgba(0, 212, 255, 0.45);
+    font: 800 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #041022;
   }
   .aa-gchip {
     font: 700 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     padding: 4px 7px; border-radius: 6px;
-    background: rgba(56, 189, 248, 0.14); color: #67e8f9;
-    border: 1px solid rgba(56, 189, 248, 0.28);
+    background: rgba(0, 212, 255, 0.16); color: #5ce8ff;
+    border: 1px solid rgba(0, 212, 255, 0.36);
   }
   .aa-glinks { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
   .aa-glink {
     display: inline-flex; align-items: center; padding: 7px 10px; border-radius: 8px;
-    color: #94a3b8; text-decoration: none; font-weight: 600; font-size: 13px; white-space: nowrap;
+    color: #b6c8e2; text-decoration: none; font-weight: 600; font-size: 13px; white-space: nowrap;
     transition: color 120ms ease, background-color 120ms ease;
   }
-  .aa-glink:hover { color: #f8fafc; background: rgba(148, 163, 184, 0.12); text-decoration: none; }
+  .aa-glink:hover { color: #ffffff; background: rgba(0, 212, 255, 0.14); text-decoration: none; }
   .aa-glink[aria-current="page"] {
-    color: #67e8f9; background: rgba(56, 189, 248, 0.14);
+    color: #5ce8ff; background: rgba(0, 212, 255, 0.18);
+    box-shadow: 0 0 0 1px rgba(0, 212, 255, 0.34) inset;
   }
   .aa-ggh {
     display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px;
-    color: #e2e8f0; background: rgba(148, 163, 184, 0.10);
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    color: #ffffff; background: rgba(24, 39, 72, 0.85);
+    border: 1px solid rgba(148, 178, 224, 0.30);
     text-decoration: none; font-weight: 700; font-size: 12.5px; white-space: nowrap; margin-left: 2px;
     transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
   }
-  .aa-ggh:hover { color: #ffffff; background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.48); text-decoration: none; }
+  .aa-ggh:hover { color: #ffffff; background: rgba(0, 212, 255, 0.18); border-color: #00d4ff; text-decoration: none; }
   .aa-ggh svg { width: 15px; height: 15px; fill: currentColor; flex: none; }
-  .aa-gstars { font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #67e8f9; display: none; }
+  .aa-gstars { font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #ffd400; display: none; }
   .aa-gstars.loaded { display: inline; }
   .aa-gcta {
     display: inline-flex; align-items: center; padding: 7px 12px; border-radius: 8px;
-    background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #ffffff !important;
-    border: 1px solid rgba(125, 211, 252, 0.48); font-weight: 700; font-size: 12.5px;
+    background: linear-gradient(135deg, #0095ff, #2554ff); color: #ffffff !important;
+    border: 1px solid rgba(92, 232, 255, 0.65); font-weight: 700; font-size: 12.5px;
     text-decoration: none; white-space: nowrap; margin-left: 4px;
-    box-shadow: 0 4px 14px rgba(14, 165, 233, 0.28);
+    box-shadow: 0 4px 16px rgba(0, 149, 255, 0.35);
   }
-  .aa-gcta:hover { background: linear-gradient(135deg, #38bdf8, #3b82f6); text-decoration: none; }
+  .aa-gcta:hover { background: linear-gradient(135deg, #00b8ff, #386bff); text-decoration: none; }
   @media (max-width: 720px) {
     .aa-ghide-sm { display: none !important; }
     .aa-glink { padding: 6px 8px; font-size: 12.5px; }
@@ -144,7 +145,7 @@ function renderGlobalNav(active, fullbleed = false) {
 </nav>${GH_STARS_SCRIPT}`;
 }
 
-const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#04111f" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="800" font-size="28">AA</text></svg>`;
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#00d4ff"/><stop offset="100%" stop-color="#2554ff"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#041022" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="800" font-size="28">AA</text></svg>`;
 const FAVICON_LINK = `<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`;
 writeFileSync(resolve(DIST, "favicon.svg"), FAVICON_SVG, "utf-8");
 
