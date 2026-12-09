@@ -6,4 +6,3 @@
 export * from "./fields.js";
 export * from "./sdf.js";
 export * from "./graph.js";
-export * from "./terrain.js";

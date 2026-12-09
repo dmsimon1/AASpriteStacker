@@ -9,11 +9,9 @@ import {
   SimulationZone,
   compileGeoVolume,
   fbm3,
-  musgraveRidged2D,
   opPolarFold,
   opSmoothMin,
   sampleCatmullRomSpline,
-  sampleMultifractalTerrain,
   scatterOnSdf,
   sdArchY,
   sdBox,
@@ -21,7 +19,6 @@ import {
   sdLatheZ,
   sdPitchedRoofY,
   sdSplineLoft,
-  swissTurbulence2D,
 } from "../packages/geofield/dist/index.js";
 
 test("AA-GeoField continuous SDF primitives, smooth union, lathe, spline loft, and 2D slice export", () => {
@@ -161,36 +158,6 @@ test("AA-GeoField seam-free periodic wrapped UVs (uvPhaseU8) preserve wrap conti
   const airIdx = 0;
   assert.equal(tower.uvPhaseU8[airIdx], 128);
   assert.equal(tower.uvPhaseU8[airIdx + 1], 128);
-});
-
-test("Musgrave ridged multifractal + Swiss-Turbulence Alpine Gorge terrain engine", () => {
-  const r0 = musgraveRidged2D(0.5, 0.8, 5);
-  const s0 = swissTurbulence2D(0.5, 0.8, 5, 1.0);
-  assert.ok(Number.isFinite(r0) && r0 > 0, "musgraveRidged2D must produce positive ridge height");
-  assert.ok(Number.isFinite(s0) && s0 > 0, "swissTurbulence2D must produce positive eroded height");
-
-  const river = sampleMultifractalTerrain(0, 0);
-  const westBench = sampleMultifractalTerrain(-23, 0);
-  const eastBench = sampleMultifractalTerrain(23, 0);
-  const highPeak = sampleMultifractalTerrain(65, -165);
-
-  assert.ok(river.height < 0, `gorge center must carve below river level, got ${river.height}`);
-  assert.ok(river.riverMask > 0.9, "gorge center must have strong riverMask");
-  assert.ok(westBench.height > 7 && westBench.height < 18, `west bridge bench expected ~10-14, got ${westBench.height}`);
-  assert.ok(eastBench.height > 7 && eastBench.height < 18, `east bridge bench expected ~10-14, got ${eastBench.height}`);
-  assert.ok(highPeak.height > westBench.height + 10, "background alpine massif must tower above valley bench");
-
-  for (const s of [river, westBench, eastBench, highPeak]) {
-    const nLen = Math.hypot(s.normal[0], s.normal[1], s.normal[2]);
-    assert.ok(Math.abs(nLen - 1.0) < 1e-4, "analytical terrain normal must be unit length");
-    assert.ok(s.normal[1] > 0, "terrain normal must point upward");
-    assert.ok(s.slope >= 0 && s.slope <= 1, "slope must be normalized in [0,1]");
-    assert.ok(s.snowMask >= 0 && s.snowMask <= 1, "snowMask must be normalized in [0,1]");
-  }
-  // Swiss-Turbulence derivative erosion must damp peaks monotonically
-  const sNoErode = swissTurbulence2D(1.3, -0.7, 6, 0.0);
-  const sHighErode = swissTurbulence2D(1.3, -0.7, 6, 1.5);
-  assert.ok(sHighErode < sNoErode, `higher erosion (${sHighErode}) must damp swissTurbulence (${sNoErode})`);
 });
 
 function decodeFloat16(h) {

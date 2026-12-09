@@ -87,9 +87,9 @@ Artistic and architectural style belongs in the **generated 3D geometry and mate
 
 ---
 
-## 4. `@aastack/geofield` Procedural Node-Graph & Multifractal Terrain Package
+## 4. `@aastack/geofield` Procedural Node-Graph Package
 
-New zero-dependency TypeScript workspace package (`packages/geofield/`) implementing Blender Geometry Nodes-inspired proceduralism and contemporary multifractal terrain synthesis:
+New zero-dependency TypeScript workspace package (`packages/geofield/`) implementing Blender Geometry Nodes-inspired proceduralism:
 
 ### 4.1 Functional Fields (`Field<T>`)
 - `fbm3`, `voronoi3`, `ridge3`, `vnoise3`, `hash31`, `smoothstep`, `mix`, `fract`.
@@ -97,16 +97,9 @@ New zero-dependency TypeScript workspace package (`packages/geofield/`) implemen
 
 ### 4.2 Exact Continuous SDF Primitives, Operators & Wrapped UVs
 - **Primitives:** `sdBox`, `sdRoundBox`, `sdCylinderX/Y/Z`, `sdCappedConeZ`, `sdEllipsoid`, `sdTorus`, `sdCapsule`, `sdPitchedRoofY`, `sdArchY`, `sdLatheZ` (2D-profile revolution for domes, fluted columns, round towers, urns), `sdSplineLoft` (3D Catmull-Rom spline sweep with variable radius for arches, tree limbs, coral, and skids).
-- **Operators:** `GeoFieldState.union`, `smoothUnion`, `subtract`, `paint`, `setUv` (emitting seam-free `uvPhaseU8` automatically when any surface assigns intrinsic `(u, v)` coordinates), `opSmoothMin`, `opSmoothSubtract`, `opOnion`, `opPolarFold`.
+- **Operators:** `GeoFieldState.union`, `smoothUnion`, `subtract`, `paint`, `setUv` (emitting seam-free `uvPhaseU8` automatically when any surface assigns intrinsic `(u, v)` coordinates), `opSmoothMin`, `opSmoothMinD`, `opSmoothSubtract`, `opOnion`, `opPolarFold`.
 
-### 4.3 Contemporary Multifractal Terrain Engine (`packages/geofield/src/terrain.ts`)
-Combines classic and contemporary analytical multifractal techniques with exact **1:1 CPU/GPU parity** (identical sin-free Dave Hoskins 2D hash and quintic Hermite derivatives in TypeScript and WebGL2 GLSL ES 3.00):
-- **Domain-Warped Ken Musgrave Ridged Multifractal (`musgraveRidged2D`):** 6 octaves of folded squared ridges weighted by preceding octave signal (`weight = clamp(signal * gain, 0, 1)`) with rotated octaves (`mat2(0.8, 0.6, -0.6, 0.8)`) for jagged tectonic arêtes and mountain skylines.
-- **Giliam de Carpentier Swiss-Turbulence / Analytical Derivative Erosion (`swissTurbulence2D`):** 6 octaves accumulating exact chain-rule analytical derivatives (`2 * n * dn`) transformed back into world `(x, z)` coordinates via the inverse cumulative octave rotation Jacobian `M^T`, warping higher octaves down-slope and damping amplitude by `1 / (1 + erosion * dot(dSum, dSum))` to form incised gullies alongside rocky valley benches.
-- **Dual-LOD 10-Octave Faceted Rock Detail & Matte Geological Shading:** Pass 0 raymarches the 6-octave macro terrain (`156` Lipschitz-safe steps clamped against water intersection + `5` bisection refinements) and evaluates 4 extra high-frequency ridged octaves plus angular Worley/Voronoi granite cleavage (`F2 - F1`) strictly at the shading hit. Combined with analytical terrain concavity AO, back-face-culled 18-step soft mountain shadows, crisp wind-drifted snowpack pockets, zero plastic specular gloss on rock/snow, and Rayleigh/Mie aerial perspective.
-- **Seamless 3D Asset-to-Terrain Fusion (`sampleMultifractalTerrain`):** CPU scene composition queries `sampleMultifractalTerrain(x, z, cfg)` to snap bridge abutments, alpine watchtowers, snow-dusted conifers, and camera collision heights onto exact terrain elevation, re-snapping live as `Ridge` and `Erosion` parameters change.
-
-### 4.4 Declarative `GeoGraph` Narrow-Band Compiler + 2D Slice-Strip Exporter
+### 4.3 Declarative `GeoGraph` Narrow-Band Compiler + 2D Slice-Strip Exporter
 - `compileGeoVolume(opts)` accelerates baking with a `4x4x4` coarse-to-fine narrow-band SDF grid (exact per-voxel evaluation across the `|d| <= 2.2` surface band, conservative trilinear interpolation in deep empty air and deep uniform interiors), skips destructive RGB edge dilation (`skipEdgeDilation: true`) so narrow-band material seams stay razor-clean, and allocates `uvPhaseU8` lazily only when wrapped UVs are emitted.
 - `packHorizontalSliceStrip(asset)` exports any `VolumeAsset` into a lightweight RGBA horizontal 2D sprite-stack image (`(W * H) x L`) ready to save as `slices.png`.
 - `scatterOnSdf(opts)` performs slope-filtered Poisson-spaced surface scattering, and `SimulationZone` encapsulates frame-to-frame procedural animation feedback.

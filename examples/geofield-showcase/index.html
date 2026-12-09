@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>AA-GeoField Wrapped UVs &amp; Multifractal Terrain Showcase | AASpriteStacker</title>
+<title>AA-GeoField Wrapped Surface UVs &amp; Continuous SDF | AASpriteStacker</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23081624'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%2338e8d8' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%23fbbf24'/%3E%3C/svg%3E">
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #071320; }
@@ -50,18 +50,12 @@
   .row button:hover { background: rgba(56, 232, 216, 0.20); border-color: rgba(56, 232, 216, 0.65); }
   .row button[aria-pressed="true"] { background: #2dd4bf; color: #042022; border-color: #99f6e4; }
   .row button.warm[aria-pressed="true"] { background: #fbbf24; color: #1f1302; border-color: #fde68a; }
-  .row button.alpine[aria-pressed="true"] { background: #7dd3fc; color: #062133; border-color: #e0f2fe; }
-  .row-lbl {
-    font: 700 10px/1 ui-monospace, monospace; letter-spacing: 0.06em;
-    color: rgba(148, 163, 184, 0.85); text-transform: uppercase; padding: 0 3px;
-  }
   .slider-group {
     display: flex; align-items: center; gap: 5px; padding: 1px 4px;
     font: 600 10.5px/1.2 ui-monospace, monospace; color: #e2e8f0;
   }
   .slider-group input[type="range"] { width: 82px; accent-color: #2dd4bf; cursor: pointer; }
   .slider-group span.val { color: #5eead4; min-width: 32px; text-align: right; }
-  #terrainSliders { display: none; }
   #splitBar {
     position: fixed; top: 0; bottom: 0; left: 50%; width: 16px; margin-left: -8px;
     cursor: ew-resize; z-index: 9; display: none; pointer-events: auto;
@@ -102,7 +96,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="wait">evaluating AA-GeoField wrapped UVs, R16F SDF &amp; multifractal terrain...</div>
+<div id="wait">evaluating AA-GeoField wrapped UVs &amp; continuous R16F SDF...</div>
 <div id="splitBar" title="Drag to compare Classic Blocky Voxels vs AA-GeoField Continuous SDF"></div>
 <div id="splitLabels">
   <span>LEFT: Blocky Voxel DDA (Legoland Cubes)</span>
@@ -110,14 +104,13 @@
 </div>
 <div id="hud">
   <div id="panel">
-    <h1>AA-GEOFIELD <span>Wrapped Surface UVs &amp; Multifractal</span></h1>
+    <h1>AA-GEOFIELD <span>Wrapped Surface UVs &amp; Continuous SDF</span></h1>
     <pre id="stats"></pre>
   </div>
   <div id="controls">
     <div class="row">
       <button id="btnWorld_rotunda" aria-pressed="true" type="button">A: Roman Rotunda</button>
       <button id="btnWorld_coastal" class="warm" aria-pressed="false" type="button">B: Coastal Tower</button>
-      <button id="btnWorld_alpine" class="alpine" aria-pressed="false" type="button">C: Alpine Gorge</button>
       <button id="btnSplit" aria-pressed="false" type="button">Split (E)</button>
       <button id="btnExploded" aria-pressed="false" type="button">Slices (X)</button>
       <button id="btnExportSlices" type="button">Export PNG</button>
@@ -141,22 +134,9 @@
       <button id="btnQual_balanced" aria-pressed="false" type="button">4x</button>
       <button id="btnQual_ultra" aria-pressed="true" type="button">8x</button>
     </div>
-    <div id="terrainSliders" class="row">
-      <span class="row-lbl">Multifractal</span>
-      <div class="slider-group">
-        <label for="rngRidge">Ridge</label>
-        <input id="rngRidge" type="range" min="20" max="150" value="100" />
-        <span id="valRidge" class="val">1.0</span>
-      </div>
-      <div class="slider-group">
-        <label for="rngErosion">Erosion</label>
-        <input id="rngErosion" type="range" min="0" max="150" value="100" />
-        <span id="valErosion" class="val">1.0</span>
-      </div>
-    </div>
   </div>
   <div id="keys">
-    <span><b>W</b>Switch World (A/B/C)</span>
+    <span><b>W</b>Switch World (A/B)</span>
     <span><b>E</b>A/B Split vs Lego</span>
     <span><b>X</b>Exploded 2D Slices</span>
     <span><b>Drag / Wheel</b>Orbit &amp; Zoom</span>

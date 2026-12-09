@@ -4,8 +4,7 @@
  *  - Crisp Anti-Oversmoothed R16F Continuous SDF (matte stone/wood/foliage, zero plastic gloss)
  *  - Seam-Free Periodic Wrapped Surface UVs (360-deg cylindrical bricks, radiating barrel roof tiles,
  *    and radial wedge voussoirs fanning cleanly around curved Roman bridge arches)
- *  - Contemporary High-Detail Multifractal Terrain (Ken Musgrave Ridged Multifractal + Giliam de
- *    Carpentier Swiss-Turbulence analytical erosion + 10-octave fractured rock detail normals)
+ *  - Amortized 1x Continuous SDF Shading + Pass-0 Unified Live 3D Water & Spotlight Illumination
  *  - Lightweight 2D Sprite-Stack Parity (1-Draw-Call Exploded Slices + slices.png Export)
  */
 
@@ -28,14 +27,9 @@ import {
   type Vec3,
   type VolumeAsset,
 } from "@aastack/core";
-import {
-  SimulationZone,
-  sampleMultifractalTerrain,
-  type MultifractalTerrainConfig,
-} from "@aastack/geofield";
+import { SimulationZone } from "@aastack/geofield";
 import { GEOFIELD_GROUND_FS } from "./ground-shader.js";
 import {
-  createAlpineSpruceGeo,
   createBathyspherePropeller,
   createBioCoralCluster,
   createBrassBathysphere,
@@ -51,7 +45,7 @@ import {
   type GeoParams,
 } from "./worlds.js";
 
-type WorldId = "rotunda" | "coastal" | "alpine";
+type WorldId = "rotunda" | "coastal";
 type TodMode = "auto" | "day" | "golden" | "twilight" | "night";
 
 const EXPLODE_SLICES = 46;
@@ -62,13 +56,10 @@ const holdLoop = params.get("hold") === "1";
 if (noHud) document.body.classList.add("nohud");
 
 const initQuality = (params.get("quality") as AAQuality | null) ?? "ultra";
-const rawW = params.get("world");
-const initWorld: WorldId = rawW === "coastal" ? "coastal" : rawW === "alpine" ? "alpine" : "rotunda";
+const initWorld: WorldId = params.get("world") === "coastal" ? "coastal" : "rotunda";
 
 function worldSeed(w: WorldId): number {
-  if (w === "alpine") return 137;
-  if (w === "coastal") return 75;
-  return 25;
+  return w === "coastal" ? 75 : 25;
 }
 
 const canvas = document.getElementById("c") as HTMLCanvasElement;
@@ -126,7 +117,7 @@ const world = new SceneWorld({
 });
 
 // ---------------------------------------------------------------------------
-// 1. State, Multifractal Config, Lazy Asset Cache & Simulation Zone
+// 1. State, Lazy Asset Cache & Simulation Zone
 // ---------------------------------------------------------------------------
 const state = {
   worldId: initWorld as WorldId,
@@ -135,9 +126,6 @@ const state = {
   microRelief: clamp(Number(params.get("relief") ?? 0.88) || 0.88, 0, 1),
   weathering: 0.45,
   drape: 0.72,
-  ridgeWeight: clamp(Number(params.get("ridge") ?? 1.0) || 1.0, 0.2, 1.5),
-  erosion: clamp(Number(params.get("erosion") ?? 1.0) || 1.0, 0.0, 1.5),
-  maxHeight: 44.0,
   splitEnabled: params.get("split") === "1",
   splitX: clamp(Number(params.get("splitX") ?? 0.5) || 0.5, 0.08, 0.92),
   exploded: params.get("exploded") === "1",
@@ -157,39 +145,6 @@ const state = {
   propAng: 0,
   spotGround: [2.0, 0.1, -1.0] as Vec3,
 };
-
-function currentTerrainCfg(): MultifractalTerrainConfig {
-  return {
-    seed: 137,
-    maxHeight: state.maxHeight,
-    ridgeWeight: state.ridgeWeight,
-    erosion: state.erosion,
-    snowline: 22.0,
-    gorgeEnabled: true,
-  };
-}
-
-// Deterministic Alpine Spruce scatter coordinates snapped live via sampleMultifractalTerrain
-const ALPINE_SPRUCE_SLOTS: Array<{ id: string; assetId: string; x: number; z: number; yaw: number; scale: number }> = [
-  { id: "spruce_0", assetId: "alpine_spruce_a", x: -34.0, z: -4.0, yaw: 0.4, scale: 1.08 },
-  { id: "spruce_1", assetId: "alpine_spruce_b", x: -30.5, z: -18.5, yaw: 1.8, scale: 1.22 },
-  { id: "spruce_2", assetId: "alpine_spruce_a", x: -38.5, z: -13.0, yaw: 3.1, scale: 1.15 },
-  { id: "spruce_3", assetId: "alpine_spruce_b", x: -23.5, z: -21.0, yaw: 0.9, scale: 0.95 },
-  { id: "spruce_4", assetId: "alpine_spruce_a", x: -29.5, z: 11.5, yaw: 2.4, scale: 1.05 },
-  { id: "spruce_5", assetId: "alpine_spruce_b", x: -37.0, z: 16.0, yaw: 4.5, scale: 0.96 },
-  { id: "spruce_6", assetId: "alpine_spruce_a", x: -21.0, z: 16.0, yaw: 1.2, scale: 0.86 },
-  { id: "spruce_7", assetId: "alpine_spruce_b", x: 25.0, z: -10.5, yaw: 2.1, scale: 1.18 },
-  { id: "spruce_8", assetId: "alpine_spruce_a", x: 31.5, z: -5.5, yaw: 0.7, scale: 1.05 },
-  { id: "spruce_9", assetId: "alpine_spruce_b", x: 29.0, z: -20.5, yaw: 3.7, scale: 1.26 },
-  { id: "spruce_10", assetId: "alpine_spruce_a", x: 37.5, z: -16.5, yaw: 5.0, scale: 1.10 },
-  { id: "spruce_11", assetId: "alpine_spruce_b", x: 27.0, z: 10.5, yaw: 1.5, scale: 1.02 },
-  { id: "spruce_12", assetId: "alpine_spruce_a", x: 34.5, z: 5.5, yaw: 2.9, scale: 0.98 },
-  { id: "spruce_13", assetId: "alpine_spruce_b", x: 23.0, z: 17.5, yaw: 4.1, scale: 0.88 },
-  { id: "spruce_14", assetId: "alpine_spruce_a", x: -24.0, z: -34.0, yaw: 0.2, scale: 1.25 },
-  { id: "spruce_15", assetId: "alpine_spruce_b", x: 24.5, z: -35.0, yaw: 2.6, scale: 1.20 },
-  { id: "spruce_16", assetId: "alpine_spruce_a", x: -42.0, z: -28.0, yaw: 1.1, scale: 1.30 },
-  { id: "spruce_17", assetId: "alpine_spruce_b", x: 43.0, z: -27.0, yaw: 3.4, scale: 1.28 },
-];
 
 interface Particle {
   id: string;
@@ -229,7 +184,7 @@ const particleZone = new SimulationZone<Particle[]>(
   },
 );
 
-// Lazy per-world static asset loader (avoids compiling all 3 worlds synchronously on page load!)
+// Lazy per-world static asset loader (avoids compiling both worlds synchronously on page load!)
 const loadedStaticWorlds = new Set<WorldId>();
 function ensureStaticAssets(worldId: WorldId): void {
   if (loadedStaticWorlds.has(worldId)) return;
@@ -240,17 +195,13 @@ function ensureStaticAssets(worldId: WorldId): void {
     world.registerAsset(createBrassBathysphere());
     world.registerAsset(createBioCoralCluster("coral_cyan", [56, 242, 236], 11));
     world.registerAsset(createBioCoralCluster("coral_magenta", [244, 86, 178], 29));
-  } else if (worldId === "coastal") {
+  } else {
     world.registerAsset(createGlowOrbAsset("orb_gold", [255, 224, 134]));
     world.registerAsset(createGnarledOliveTree("olive_a", 7));
     world.registerAsset(createGnarledOliveTree("olive_b", 23));
     world.registerAsset(createTuscanCypress("cypress_a", 5));
     world.registerAsset(createTuscanCypress("cypress_b", 19));
     world.registerAsset(createCoastalSkiff());
-  } else {
-    world.registerAsset(createGlowOrbAsset("orb_snow", [235, 246, 255]));
-    world.registerAsset(createAlpineSpruceGeo("alpine_spruce_a", 11, 0.56));
-    world.registerAsset(createAlpineSpruceGeo("alpine_spruce_b", 37, 0.42));
   }
 }
 
@@ -296,33 +247,11 @@ function ensureParamAssets(worldId: WorldId): void {
   if (worldId === "rotunda") {
     getOrBuildParamAsset("roman_rotunda", gp, () => createSunkenRomanRotunda(gp));
     getOrBuildParamAsset("volcanic_arch", gp, () => createVolcanicCaveArch(gp));
-  } else if (worldId === "coastal") {
+  } else {
     getOrBuildParamAsset("coastal_viaduct", gp, () => createCoastalStoneViaduct(gp));
     getOrBuildParamAsset("coastal_tower", gp, () => createCoastalLookoutTower(gp));
     getOrBuildParamAsset("cliff_west", gp, () => createCoastalLimestoneCliff("cliff_west", 13, gp));
     getOrBuildParamAsset("cliff_east", gp, () => createCoastalLimestoneCliff("cliff_east", 41, gp));
-  } else {
-    // World C (Alpine) uses procedural multifractal mountain terrain: skip compiling unused coastal cliffs!
-    getOrBuildParamAsset("coastal_viaduct", gp, () => createCoastalStoneViaduct(gp));
-    getOrBuildParamAsset("coastal_tower", gp, () => createCoastalLookoutTower(gp));
-  }
-}
-
-function snapAlpineTerrainEntities(): void {
-  if (state.worldId !== "alpine") return;
-  const cfg = currentTerrainCfg();
-  const tower = world.getEntity("hero_actor");
-  if (tower) {
-    const tSamp = sampleMultifractalTerrain(-25.5, -7.5, cfg);
-    tower.pos = [-25.5, tSamp.height - 1.35, -7.5];
-  }
-  for (const s of ALPINE_SPRUCE_SLOTS) {
-    const ent = world.getEntity(s.id);
-    if (!ent) continue;
-    const samp = sampleMultifractalTerrain(s.x, s.z, cfg);
-    const valid = samp.height > 1.8 && samp.height < 26.0 && samp.slope < 0.46;
-    ent.visible = valid;
-    ent.pos = [s.x, samp.height - 0.85, s.z];
   }
 }
 
@@ -514,65 +443,9 @@ function buildWorldEntities(worldId: WorldId): EntityState[] {
       emissiveBoost: 1.5,
       tag: "boat",
     });
-  } else {
-    // WORLD C: ALPINE MULTIFRACTAL GLACIAL VALLEY & CURVED STONE VIADUCT
-    ents.push({
-      id: "alpine_viaduct",
-      assetId: "coastal_viaduct",
-      pos: [0, -0.35, 0.0],
-      rot: quatIdentity(),
-      scale: 1.58,
-      aaPriority: "hero",
-      outline: false,
-      emissiveBoost: 1.45,
-      tag: "landmark",
-    });
-    const cfg = currentTerrainCfg();
-    const towerY = sampleMultifractalTerrain(-25.5, -7.5, cfg).height - 1.35;
-    ents.push({
-      id: "hero_actor",
-      assetId: "coastal_tower",
-      pos: [-25.5, towerY, -7.5],
-      rot: quatFromYawPitchRoll(0.55, 0, 0),
-      scale: 0.96,
-      aaPriority: "hero",
-      outline: false,
-      emissiveBoost: 1.35,
-      tag: "hero",
-    });
-    for (let z = 0; z < EXPLODE_SLICES; z++) {
-      ents.push({
-        id: `explode_s${z}`,
-        assetId: "coastal_tower",
-        pos: [0, 0, 0],
-        rot: quatIdentity(),
-        scale: 1.0,
-        parentId: "hero_actor",
-        aaPriority: "hero",
-        outline: false,
-        emissiveBoost: 1.35,
-        sliceClip: [z / EXPLODE_SLICES, (z + 1) / EXPLODE_SLICES],
-        visible: false,
-        tag: "explode_slice",
-      });
-    }
-    for (const s of ALPINE_SPRUCE_SLOTS) {
-      const samp = sampleMultifractalTerrain(s.x, s.z, cfg);
-      ents.push({
-        id: s.id,
-        assetId: s.assetId,
-        pos: [s.x, samp.height - 0.85, s.z],
-        rot: quatFromYawPitchRoll(s.yaw, 0, 0),
-        scale: s.scale,
-        aaPriority: "hero",
-        outline: false,
-        visible: samp.height > 1.8 && samp.height < 26.0 && samp.slope < 0.46,
-        tag: "tree",
-      });
-    }
   }
 
-  const orbAsset = worldId === "rotunda" ? "orb_cyan" : worldId === "alpine" ? "orb_snow" : "orb_gold";
+  const orbAsset = worldId === "rotunda" ? "orb_cyan" : "orb_gold";
   for (const p of particleZone.state) {
     ents.push({
       id: p.id,
@@ -595,17 +468,11 @@ function applyLighting(): void {
       world.doc.lighting.sunAzimuthDeg = 32;
       world.doc.lighting.sunElevationDeg = 54;
       world.doc.lighting.fogDensity = 0.24;
-    } else if (state.worldId === "coastal") {
+    } else {
       world.doc.lighting.timeOfDay = 0.42;
       world.doc.lighting.sunAzimuthDeg = -34;
       world.doc.lighting.sunElevationDeg = 32;
       world.doc.lighting.fogDensity = 0.15;
-    } else {
-      // Crisp sunlit alpine morning with dramatic East-Southeast raking cross-light across jagged peaks!
-      world.doc.lighting.timeOfDay = 0.20;
-      world.doc.lighting.sunAzimuthDeg = 42;
-      world.doc.lighting.sunElevationDeg = 28;
-      world.doc.lighting.fogDensity = 0.18;
     }
   } else if (state.tod === "day") {
     world.doc.lighting.timeOfDay = 0.08;
@@ -632,9 +499,6 @@ function applyLighting(): void {
   world.doc.lighting.microRelief = state.microRelief;
   world.doc.lighting.styleDial = 0.0;
   world.doc.lighting.outlineWidth = 0.0;
-  world.doc.terrain.maxHeight = state.maxHeight;
-  world.doc.terrain.scale = state.ridgeWeight;
-  world.doc.terrain.terraceSteps = state.erosion;
 }
 
 function loadWorld(worldId: WorldId, resetCam = true): void {
@@ -651,17 +515,11 @@ function loadWorld(worldId: WorldId, resetCam = true): void {
       state.orbitPitch = 0.32;
       state.zoomDist = 50;
       state.camTarget = [-0.5, 9.0, -3.0];
-    } else if (worldId === "coastal") {
+    } else {
       state.orbitYaw = 0.22;
       state.orbitPitch = 0.27;
       state.zoomDist = 56;
       state.camTarget = [-1.5, 9.2, -2.5];
-    } else {
-      // Sweeping open glacial valley vista: viaduct + watchtower framed against snow-capped alpine skyline
-      state.orbitYaw = 0.16;
-      state.orbitPitch = 0.12;
-      state.zoomDist = 76;
-      state.camTarget = [-2.5, 20.0, -14.0];
     }
   }
   applySplit();
@@ -818,47 +676,10 @@ function stepSimulation(dt: number): void {
       { pos: towerLamp, radius: 16.0, color: [255, 198, 102], intensity: 0.95 * lampW },
       { pos: [5.8, 2.2, 9.6], radius: 14.0, color: [255, 198, 102], intensity: 0.95 * lampW },
     );
-  } else {
-    // WORLD C: ALPINE MULTIFRACTAL GLACIAL VALLEY
-    const hero = world.getEntity("hero_actor")!;
-    const showSlices = state.explodeT > 0.015;
-    hero.visible = !showSlices;
-    for (let z = 0; z < EXPLODE_SLICES; z++) {
-      const sl = world.getEntity(`explode_s${z}`);
-      if (!sl) continue;
-      sl.visible = showSlices;
-      if (showSlices) sl.pos[1] = (z - (EXPLODE_SLICES - 1) * 0.5) * 0.24 * state.explodeT;
-    }
-
-    const chimPos = world.getSocketWorldPos("hero_actor", "chimney");
-    if (chimPos && !showSlices) {
-      const pts: RibbonPoint[] = [];
-      for (let i = 0; i <= 7; i++) {
-        const u = i / 7;
-        pts.push({
-          pos: [chimPos[0] + u * 2.6 + Math.sin(state.simTime + u * 3) * 0.5 * u, chimPos[1] + u * 6.8, chimPos[2] - u * 1.2],
-          age: 0.12 + u * 0.85,
-          width: 0.45 + u * 1.65,
-        });
-      }
-      ribbons.push({ id: "alpine_smoke", points: pts, color: [236, 232, 226], alpha: 0.30, emissive: false });
-    }
-
-    const lampW = clamp(0.45 + world.doc.lighting.timeOfDay * 1.25, 0.45, 1.85);
-    // Exact S-curve bridge lantern sockets (world-space transform applied automatically at scale 1.58!)
-    for (let i = 0; i < 4; i++) {
-      const lp = world.getSocketWorldPos("alpine_viaduct", `lantern_${i}`);
-      if (lp) lights.push({ pos: lp, radius: 26.0, color: [255, 200, 108], intensity: 1.15 * lampW });
-    }
-    const towerLamp = world.getSocketWorldPos("hero_actor", "lantern") ?? ([-23.5, hero.pos[1] + 9.0, -5.5] as Vec3);
-    lights.push(
-      { pos: towerLamp, radius: 22.0, color: [255, 200, 108], intensity: 0.90 * lampW },
-      { pos: [0.0, 14.5, 0.0], radius: 24.0, color: [255, 200, 108], intensity: 0.72 * lampW },
-    );
   }
 
-  const maxOrbs = state.worldId === "rotunda" ? 36 : state.worldId === "alpine" ? 18 : (world.doc.lighting.timeOfDay > 0.6 ? 26 : 14);
-  const showOrbs = state.worldId === "rotunda" || state.worldId === "alpine" || world.doc.lighting.timeOfDay > 0.38;
+  const maxOrbs = state.worldId === "rotunda" ? 36 : (world.doc.lighting.timeOfDay > 0.6 ? 26 : 14);
+  const showOrbs = state.worldId === "rotunda" || world.doc.lighting.timeOfDay > 0.38;
   for (let i = 0; i < particleZone.state.length; i++) {
     const p = particleZone.state[i];
     const ent = world.getEntity(p.id);
@@ -867,7 +688,7 @@ function stepSimulation(dt: number): void {
     ent.visible = active;
     if (!active) continue;
     ent.pos[0] = p.x0 + Math.sin(state.simTime * 0.9 + p.phase) * p.amp;
-    ent.pos[1] = state.worldId === "alpine" ? 26.0 - ((p.y * 0.85) % 24.0) : p.y;
+    ent.pos[1] = p.y;
     ent.pos[2] = p.z0 + Math.cos(state.simTime * 0.75 + p.phase) * p.amp;
   }
 
@@ -898,18 +719,10 @@ function updateCamera(dt: number, snap = false): void {
     Math.max(2.5, wantTarget[1] + Math.sin(elev) * dist),
     wantTarget[2] + Math.cos(yaw) * Math.cos(elev) * dist,
   ];
-  if (state.worldId === "alpine") {
-    const terrY = sampleMultifractalTerrain(wantPos[0], wantPos[2], currentTerrainCfg()).height;
-    wantPos[1] = Math.max(wantPos[1], terrY + 3.2);
-  }
   const k = snap ? 1 : 1 - Math.exp(-dt * 5.2);
   for (let i = 0; i < 3; i++) {
     state.camPosSmooth[i] = lerp(state.camPosSmooth[i], wantPos[i], k);
     state.camTargetSmooth[i] = lerp(state.camTargetSmooth[i], wantTarget[i], k);
-  }
-  if (state.worldId === "alpine") {
-    const smoothTerrY = sampleMultifractalTerrain(state.camPosSmooth[0], state.camPosSmooth[2], currentTerrainCfg()).height;
-    state.camPosSmooth[1] = Math.max(state.camPosSmooth[1], smoothTerrY + 3.0);
   }
   cam.pos = [...state.camPosSmooth];
   cam.target = [...state.camTargetSmooth];
@@ -944,7 +757,6 @@ function syncUi(): void {
   const setP = (id: string, v: boolean) => { const el = document.getElementById(id); if (el) el.setAttribute("aria-pressed", v ? "true" : "false"); };
   setP("btnWorld_rotunda", state.worldId === "rotunda");
   setP("btnWorld_coastal", state.worldId === "coastal");
-  setP("btnWorld_alpine", state.worldId === "alpine");
   setP("btnSplit", state.splitEnabled);
   setP("btnExploded", state.exploded);
   setP("btnTod_auto", state.tod === "auto");
@@ -964,17 +776,6 @@ function syncUi(): void {
   if (drp) drp.value = String(Math.round(state.drape * 100));
   const drpVal = document.getElementById("valDrape");
   if (drpVal) drpVal.textContent = `${Math.round(state.drape * 100)}%`;
-
-  const ts = document.getElementById("terrainSliders");
-  if (ts) ts.style.display = state.worldId === "alpine" ? "flex" : "none";
-  const rdg = document.getElementById("rngRidge") as HTMLInputElement | null;
-  if (rdg) rdg.value = String(Math.round(state.ridgeWeight * 100));
-  const rdgVal = document.getElementById("valRidge");
-  if (rdgVal) rdgVal.textContent = state.ridgeWeight.toFixed(1);
-  const ero = document.getElementById("rngErosion") as HTMLInputElement | null;
-  if (ero) ero.value = String(Math.round(state.erosion * 100));
-  const eroVal = document.getElementById("valErosion");
-  if (eroVal) eroVal.textContent = state.erosion.toFixed(1);
 }
 
 function updateStatsHud(): void {
@@ -983,9 +784,7 @@ function updateStatsHud(): void {
   const s = renderer.getStats();
   const wTitle = state.worldId === "rotunda"
     ? "SUNKEN ROMAN ROTUNDA & SEA CAVE"
-    : state.worldId === "coastal"
-      ? "MEDITERRANEAN ARCH & COASTAL TOWER"
-      : "ALPINE MULTIFRACTAL VALLEY & VIADUCT";
+    : "MEDITERRANEAN ARCH & COASTAL TOWER";
   const lightCount = world.doc.lighting.pointLights?.length ?? 0;
   const modeLbl = state.exploded
     ? `EXPLODED ${EXPLODE_SLICES}-SLICE (1 DRAW)`
@@ -998,7 +797,6 @@ function updateStatsHud(): void {
 
 document.getElementById("btnWorld_rotunda")?.addEventListener("click", () => { state.exploded = false; state.tod = "auto"; loadWorld("rotunda", true); });
 document.getElementById("btnWorld_coastal")?.addEventListener("click", () => { state.exploded = false; state.tod = "auto"; loadWorld("coastal", true); });
-document.getElementById("btnWorld_alpine")?.addEventListener("click", () => { state.exploded = false; state.tod = "auto"; loadWorld("alpine", true); });
 document.getElementById("btnSplit")?.addEventListener("click", () => { state.splitEnabled = !state.splitEnabled; applySplit(); syncUi(); });
 document.getElementById("btnExploded")?.addEventListener("click", () => { state.exploded = !state.exploded; syncUi(); });
 document.getElementById("btnExportSlices")?.addEventListener("click", () => { exportHeroSpriteStackPng(); });
@@ -1018,18 +816,6 @@ document.getElementById("rngDrape")?.addEventListener("change", (e) => {
   ensureParamAssets(state.worldId);
   syncUi();
 });
-document.getElementById("rngRidge")?.addEventListener("input", (e) => {
-  state.ridgeWeight = Number((e.target as HTMLInputElement).value) / 100;
-  applyLighting();
-  snapAlpineTerrainEntities();
-  syncUi();
-});
-document.getElementById("rngErosion")?.addEventListener("input", (e) => {
-  state.erosion = Number((e.target as HTMLInputElement).value) / 100;
-  applyLighting();
-  snapAlpineTerrainEntities();
-  syncUi();
-});
 
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof HTMLInputElement) return;
@@ -1038,8 +824,7 @@ window.addEventListener("keydown", (e) => {
   else if (e.code === "KeyW") {
     state.exploded = false;
     state.tod = "auto";
-    const nextW: WorldId = state.worldId === "rotunda" ? "coastal" : state.worldId === "coastal" ? "alpine" : "rotunda";
-    loadWorld(nextW, true);
+    loadWorld(state.worldId === "rotunda" ? "coastal" : "rotunda", true);
   }
   else if (e.code === "KeyH") { document.body.classList.toggle("nohud"); }
 });
@@ -1078,8 +863,6 @@ declare global {
         microRelief: number;
         weathering: number;
         drape: number;
-        ridgeWeight: number;
-        erosion: number;
         splitEnabled: boolean;
         splitX: number;
         exploded: boolean;
@@ -1104,8 +887,6 @@ window.geoDemo = {
     const worldChanged = opts.worldId !== undefined && opts.worldId !== state.worldId;
     if (opts.weathering !== undefined) state.weathering = opts.weathering;
     if (opts.drape !== undefined) state.drape = opts.drape;
-    if (opts.ridgeWeight !== undefined) state.ridgeWeight = clamp(opts.ridgeWeight, 0.2, 1.5);
-    if (opts.erosion !== undefined) state.erosion = clamp(opts.erosion, 0.0, 1.5);
     if (worldChanged && opts.worldId) {
       state.tod = opts.tod ?? "auto";
       loadWorld(opts.worldId, true);
@@ -1127,7 +908,6 @@ window.geoDemo = {
     if (opts.simTime !== undefined) state.simTime = opts.simTime;
     if (opts.noHud !== undefined) document.body.classList.toggle("nohud", opts.noHud);
     applyLighting();
-    snapAlpineTerrainEntities();
     applySplit();
     stepSimulation(0.016);
     updateCamera(1.0, true);
