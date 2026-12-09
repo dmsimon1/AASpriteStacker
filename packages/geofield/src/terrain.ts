@@ -17,7 +17,7 @@ import { fract, mix, smoothstep } from "./fields.js";
 export interface MultifractalTerrainConfig {
   /** World seed offset (shifts noise domain deterministically). */
   seed?: number;
-  /** Peak vertical amplitude in world units (default 64). */
+  /** Peak vertical amplitude in world units (default 44). */
   maxHeight?: number;
   /** Musgrave ridged multifractal weight (0.2 = eroded hills, 1.0 = alpine peaks, 1.5 = jagged Dolomites). */
   ridgeWeight?: number;
@@ -136,24 +136,41 @@ export function swissTurbulence2D(
   let dzSum = 0;
   let px = x;
   let pz = z;
+  // Cumulative 2x2 octave rotation matrix M = OCT_ROT^i for exact world-space gradient accumulation
+  let m00 = 1.0, m01 = 0.0;
+  let m10 = 0.0, m11 = 1.0;
 
   for (let i = 0; i < octaves; i++) {
-    const g = vnoise2Grad(px + warp * dxSum, pz + warp * dzSum);
+    // Rotate accumulated world slope into the current octave basis for true down-slope gully warping
+    const warpX = warp * (m00 * dxSum + m01 * dzSum);
+    const warpZ = warp * (m10 * dxSum + m11 * dzSum);
+    const g = vnoise2Grad(px + warpX, pz + warpZ);
     const signed = g.v * 2.0 - 1.0;
     const n = 1.0 - Math.abs(signed);
-    const sgn = signed >= 0 ? -2.0 : 2.0;
-    const gdx = g.dx * sgn;
-    const gdz = g.dz * sgn;
+    // Exact chain-rule derivative of n^2 = (1 - |2v - 1|)^2 -> 2 * n * (-2 * sign(2v - 1)) * grad(v)
+    const dScale = (signed >= 0 ? -4.0 : 4.0) * n;
+    const locGx = g.dx * dScale;
+    const locGz = g.dz * dScale;
+    // Transform local octave gradient back into world (x, z) coordinates via M^T
+    const wGx = m00 * locGx + m10 * locGz;
+    const wGz = m01 * locGx + m11 * locGz;
     const slopeSq = dxSum * dxSum + dzSum * dzSum;
     const damp = 1.0 / (1.0 + erosion * 1.65 * slopeSq);
     sum += amp * n * n * damp;
-    dxSum += amp * gdx * freq * 0.36;
-    dzSum += amp * gdz * freq * 0.36;
+    dxSum += amp * wGx * freq * 0.22;
+    dzSum += amp * wGz * freq * 0.22;
 
     const nx = (ROT_A * px - ROT_B * pz) * 2.05 + 23.1;
     const nz = (ROT_B * px + ROT_A * pz) * 2.05 + 9.4;
     px = nx;
     pz = nz;
+    // Advance M = OCT_ROT * M
+    const nm00 = ROT_A * m00 - ROT_B * m10;
+    const nm01 = ROT_A * m01 - ROT_B * m11;
+    const nm10 = ROT_B * m00 + ROT_A * m10;
+    const nm11 = ROT_B * m01 + ROT_A * m11;
+    m00 = nm00; m01 = nm01;
+    m10 = nm10; m11 = nm11;
     freq *= 2.05;
     amp *= 0.48;
   }
@@ -214,8 +231,8 @@ export function sampleMultifractalHeight(x: number, z: number, cfg: Multifractal
     const spurBand = smoothstep(26.0, 8.0, Math.abs(z + 3.0)) *
       smoothstep(13.5, 20.5, dRiver) *
       smoothstep(42.0, 26.0, dRiver);
-    const spurRock = 10.6 + (swiss - 0.45) * 2.2;
-    h = mix(valleyH, spurRock, spurBand * 0.90);
+    const spurRock = 11.8 + (swiss - 0.45) * 2.2;
+    h = mix(valleyH, spurRock, spurBand * 0.92);
 
     // Keep foreground river mouth (+Z > 8) low and open so foreground flanks never feel like a dark tunnel
     const foreMouth = smoothstep(6.0, 38.0, z) * smoothstep(88.0, 20.0, dRiver);
@@ -247,9 +264,17 @@ export function sampleMultifractalTerrain(
   const riverMask = gorgeEnabled ? 1.0 - smoothstep(7.5, 14.0, dRiver) : 0.0;
 
   const snowline = cfg.snowline ?? 22.0;
-  const altSnow = smoothstep(snowline - 2.0, snowline + 4.0, h);
-  const slopeSnow = 1.0 - smoothstep(0.30, 0.46, slope);
-  const snowMask = Math.max(0, Math.min(1, altSnow * slopeSnow));
+  const hAvg = 0.25 * (
+    sampleMultifractalHeight(x + 3.5, z, cfg) +
+    sampleMultifractalHeight(x - 3.5, z, cfg) +
+    sampleMultifractalHeight(x, z + 3.5, cfg) +
+    sampleMultifractalHeight(x, z - 3.5, cfg)
+  );
+  const concavity = h - hAvg;
+  // Matches GPU snowpack masks (snowline=22 -> 16.5..29.0 altitude ramp, concavity-weighted couloirs, 0.34..0.58 slope)
+  const altSnow = smoothstep(snowline - 5.5, snowline + 7.0, h - concavity * 2.0);
+  const slopeSnow = 1.0 - smoothstep(0.34, 0.58, slope);
+  const snowMask = smoothstep(0.34, 0.45, altSnow * slopeSnow);
 
   return { height: h, normal, slope, riverMask, snowMask };
 }

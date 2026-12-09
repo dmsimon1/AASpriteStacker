@@ -18,7 +18,10 @@ export function sdBox(px: number, py: number, pz: number, bx: number, by: number
   const qx = Math.abs(px) - bx;
   const qy = Math.abs(py) - by;
   const qz = Math.abs(pz) - bz;
-  const outD = Math.hypot(Math.max(qx, 0), Math.max(qy, 0), Math.max(qz, 0));
+  const ox = qx > 0 ? qx : 0;
+  const oy = qy > 0 ? qy : 0;
+  const oz = qz > 0 ? qz : 0;
+  const outD = Math.sqrt(ox * ox + oy * oy + oz * oz);
   const inD = Math.min(Math.max(qx, qy, qz), 0);
   return outD + inD;
 }
@@ -30,28 +33,34 @@ export function sdRoundBox(px: number, py: number, pz: number, bx: number, by: n
 
 /** Exact signed distance to a Z-axis vertical cylinder centered at origin. */
 export function sdCylinderZ(px: number, py: number, pz: number, radius: number, halfH: number): number {
-  const dx = Math.hypot(px, py) - radius;
+  const dx = Math.sqrt(px * px + py * py) - radius;
   const dz = Math.abs(pz) - halfH;
-  return Math.min(Math.max(dx, dz), 0) + Math.hypot(Math.max(dx, 0), Math.max(dz, 0));
+  const ox = dx > 0 ? dx : 0;
+  const oz = dz > 0 ? dz : 0;
+  return Math.min(Math.max(dx, dz), 0) + Math.sqrt(ox * ox + oz * oz);
 }
 
 /** Exact signed distance to a Y-axis horizontal cylinder (arches, barrels, cannons, tunnels). */
 export function sdCylinderY(px: number, py: number, pz: number, radius: number, halfL: number): number {
-  const dr = Math.hypot(px, pz) - radius;
+  const dr = Math.sqrt(px * px + pz * pz) - radius;
   const dy = Math.abs(py) - halfL;
-  return Math.min(Math.max(dr, dy), 0) + Math.hypot(Math.max(dr, 0), Math.max(dy, 0));
+  const or = dr > 0 ? dr : 0;
+  const oy = dy > 0 ? dy : 0;
+  return Math.min(Math.max(dr, dy), 0) + Math.sqrt(or * or + oy * oy);
 }
 
 /** Exact signed distance to an X-axis horizontal cylinder. */
 export function sdCylinderX(px: number, py: number, pz: number, radius: number, halfW: number): number {
-  const dr = Math.hypot(py, pz) - radius;
+  const dr = Math.sqrt(py * py + pz * pz) - radius;
   const dx = Math.abs(px) - halfW;
-  return Math.min(Math.max(dr, dx), 0) + Math.hypot(Math.max(dr, 0), Math.max(dx, 0));
+  const or = dr > 0 ? dr : 0;
+  const ox = dx > 0 ? dx : 0;
+  return Math.min(Math.max(dr, dx), 0) + Math.sqrt(or * or + ox * ox);
 }
 
 /** Exact signed distance to a capped vertical frustum / cone along Z (turrets, stalactites, trunks). */
 export function sdCappedConeZ(px: number, py: number, pz: number, rBot: number, rTop: number, halfH: number): number {
-  const qx = Math.hypot(px, py);
+  const qx = Math.sqrt(px * px + py * py);
   const qy = pz;
   const k1x = rTop, k1y = halfH;
   const k2x = rTop - rBot, k2y = 2 * halfH;
@@ -67,24 +76,26 @@ export function sdCappedConeZ(px: number, py: number, pz: number, rBot: number, 
 
 /** Smooth ellipsoid distance estimate (domes, organic boulders, foliage clusters, submarine hulls). */
 export function sdEllipsoid(px: number, py: number, pz: number, rx: number, ry: number, rz: number): number {
-  const k0 = Math.hypot(px / rx, py / ry, pz / rz);
+  const nx = px / rx, ny = py / ry, nz = pz / rz;
+  const k0 = Math.sqrt(nx * nx + ny * ny + nz * nz);
   if (k0 < 1e-6) return -Math.min(rx, ry, rz);
-  const k1 = Math.hypot(px / (rx * rx), py / (ry * ry), pz / (rz * rz));
+  const mx = nx / rx, my = ny / ry, mz = nz / rz;
+  const k1 = Math.sqrt(mx * mx + my * my + mz * mz);
   return (k0 * (k0 - 1.0)) / (k1 || 1e-6);
 }
 
 /** Exact signed distance to a torus centered at origin with normal along axis ("x" | "y" | "z"). */
 export function sdTorus(px: number, py: number, pz: number, majorR: number, minorR: number, axis: "x" | "y" | "z" = "z"): number {
   if (axis === "x") {
-    const qx = Math.hypot(py, pz) - majorR;
-    return Math.hypot(qx, px) - minorR;
+    const qx = Math.sqrt(py * py + pz * pz) - majorR;
+    return Math.sqrt(qx * qx + px * px) - minorR;
   }
   if (axis === "y") {
-    const qx = Math.hypot(px, pz) - majorR;
-    return Math.hypot(qx, py) - minorR;
+    const qx = Math.sqrt(px * px + pz * pz) - majorR;
+    return Math.sqrt(qx * qx + py * py) - minorR;
   }
-  const qx = Math.hypot(px, py) - majorR;
-  return Math.hypot(qx, pz) - minorR;
+  const qx = Math.sqrt(px * px + py * py) - majorR;
+  return Math.sqrt(qx * qx + pz * pz) - minorR;
 }
 
 /** Exact tapered capsule between 3D points a and b with endpoint radii rA -> rB. */
@@ -101,7 +112,7 @@ export function sdCapsule(
   const dx = pax - bax * h;
   const dy = pay - bay * h;
   const dz = paz - baz * h;
-  return Math.hypot(dx, dy, dz) - (rA + (rB - rA) * h);
+  return Math.sqrt(dx * dx + dy * dy + dz * dz) - (rA + (rB - rA) * h);
 }
 
 /**
@@ -111,14 +122,16 @@ export function sdCapsule(
 export function sdPitchedRoofY(px: number, py: number, pz: number, halfW: number, halfL: number, ridgeH: number): number {
   const ax = Math.abs(px);
   const ay = Math.abs(py) - halfL;
-  const slopeLen = Math.hypot(halfW, ridgeH) || 1;
+  const slopeLen = Math.sqrt(halfW * halfW + ridgeH * ridgeH) || 1;
   // Outward normal of right roof slope: (ridgeH, halfW) / slopeLen
   const nx = ridgeH / slopeLen;
   const nz = halfW / slopeLen;
   const dSlope = ax * nx + (pz - ridgeH) * nz;
   const dBot = -pz;
   const dProfile = Math.max(dSlope, dBot);
-  return Math.min(Math.max(dProfile, ay), 0) + Math.hypot(Math.max(dProfile, 0), Math.max(ay, 0));
+  const op = dProfile > 0 ? dProfile : 0;
+  const oy = ay > 0 ? ay : 0;
+  return Math.min(Math.max(dProfile, ay), 0) + Math.sqrt(op * op + oy * oy);
 }
 
 /**
@@ -137,12 +150,17 @@ export function sdArchY(
     // Gothic pointed arch formed by two intersecting offset circles
     const shift = halfW * pointed;
     const rad = halfW + shift;
-    const dr = Math.hypot(ax + shift, pz - pierH) - rad;
+    const tx = ax + shift;
+    const tz = pz - pierH;
+    const dr = Math.sqrt(tx * tx + tz * tz) - rad;
     const dy = Math.abs(py) - halfDepth;
-    const dCap = Math.min(Math.max(dr, dy), 0) + Math.hypot(Math.max(dr, 0), Math.max(dy, 0));
+    const or = dr > 0 ? dr : 0;
+    const oy = dy > 0 ? dy : 0;
+    const dCap = Math.min(Math.max(dr, dy), 0) + Math.sqrt(or * or + oy * oy);
     dTop = Math.max(dCap, pierH - pz);
   } else {
-    dTop = sdCylinderY(px, py, pz - pierH, halfW, halfDepth);
+    // Clamp cylinder bottom against z = 0 so low piers (pierH < halfW) never bulge underground
+    dTop = Math.max(sdCylinderY(px, py, pz - pierH, halfW, halfDepth), -pz);
   }
   return Math.min(dRect, dTop);
 }
@@ -152,7 +170,7 @@ export function sdArchY(
  * Builds classical domes, fluted column capitals, chalices, turrets, and curved hulls with zero stair-stepping!
  */
 export function sdLatheZ(px: number, py: number, pz: number, profile: ReadonlyArray<readonly [number, number]>): number {
-  const r = Math.hypot(px, py);
+  const r = Math.sqrt(px * px + py * py);
   const rTest = r + 1e-4;
   const n = profile.length;
   if (n < 2) return 1e6;
@@ -222,9 +240,17 @@ export function sampleCatmullRomSpline(control: ReadonlyArray<SplinePoint>, step
   return out;
 }
 
+/** Allocation-free scalar polynomial smooth minimum (Inigo Quilez smin). */
+export function opSmoothMinD(a: number, b: number, k: number): number {
+  if (k <= 1e-5) return a < b ? a : b;
+  const h = Math.max(k - Math.abs(a - b), 0.0) / k;
+  return (a < b ? a : b) - h * h * k * 0.25;
+}
+
 /** Exact continuous distance to a variable-radius 3D spline loft (gnarled tree branches, coral, stone arches, hulls). */
 export function sdSplineLoft(px: number, py: number, pz: number, samples: ReadonlyArray<SplinePoint>, smoothK = 0.0): number {
   let d = 1e9;
+  const useSmooth = smoothK > 1e-4;
   for (let i = 0; i < samples.length - 1; i++) {
     const a = samples[i];
     const b = samples[i + 1];
@@ -234,8 +260,8 @@ export function sdSplineLoft(px: number, py: number, pz: number, samples: Readon
       b.pos[0], b.pos[1], b.pos[2],
       a.radius, b.radius,
     );
-    if (smoothK > 1e-4) {
-      d = opSmoothMin(d, seg, smoothK).d;
+    if (useSmooth) {
+      d = opSmoothMinD(d, seg, smoothK);
     } else if (seg < d) {
       d = seg;
     }
@@ -265,11 +291,18 @@ export function opOnion(d: number, thickness: number): number {
   return Math.abs(d) - thickness;
 }
 
-/** N-fold polar symmetry around Z (colonnades, circular temple columns, radial struts, gears). */
-export function opPolarFold(px: number, py: number, count: number): [number, number] {
+/** N-fold polar symmetry around Z (pass optional reusable `out` tuple for zero per-voxel heap allocations). */
+export function opPolarFold(px: number, py: number, count: number, out?: [number, number]): [number, number] {
   const sector = (Math.PI * 2) / count;
   const a = Math.atan2(py, px);
-  const r = Math.hypot(px, py);
+  const r = Math.sqrt(px * px + py * py);
   const folded = ((((a + sector * 0.5) % sector) + sector) % sector) - sector * 0.5;
-  return [Math.cos(folded) * r, Math.sin(folded) * r];
+  const fx = Math.cos(folded) * r;
+  const fy = Math.sin(folded) * r;
+  if (out) {
+    out[0] = fx;
+    out[1] = fy;
+    return out;
+  }
+  return [fx, fy];
 }
