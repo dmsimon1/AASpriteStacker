@@ -14,7 +14,7 @@ import { extname, join, resolve } from "node:path";
 
 const DIST_DIR = resolve("site/dist");
 if (!existsSync(join(DIST_DIR, "index.html"))) {
-  throw new Error("site/dist/index.html missing — run `npm run build:site` first.");
+  throw new Error("site/dist/index.html missing - run `npm run build:site` first.");
 }
 
 const MIME = {
@@ -22,6 +22,8 @@ const MIME = {
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".json": "application/json; charset=utf-8",
@@ -111,6 +113,13 @@ try {
 
   const checks = [
     { path: "/", canvas: "#heroCanvas", minColors: 6, label: "Homepage Hero (Fighter Jet + Studio BG)" },
+    {
+      path: "/geofield/?quality=eco&hold=1",
+      canvas: "#c",
+      minColors: 8,
+      waitReady: true,
+      label: "AA-GeoField Continuous SDF Showcase (@aastack/geofield)",
+    },
     { path: "/iso/", canvas: "#aaCanvas", minColors: 4, label: "2.5D Isometric Transparent Overlay (Car)" },
     { path: "/play/", canvas: "#glCanvas", minColors: 8, label: "SkyStack 6-DOF Sandbox (@aastack/core/terrain)" },
     { path: "/studio/", canvas: "#view", minColors: 5, label: "Browser Studio (viewer.html)" },
@@ -128,8 +137,12 @@ try {
       if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
     });
 
-    await page.goto(`${baseUrl}${c.path}`, { waitUntil: "networkidle" });
-    await page.waitForSelector(c.canvas, { timeout: 10000 });
+    const waitMs = c.waitReady ? 45000 : 10000;
+    await page.goto(`${baseUrl}${c.path}`, { waitUntil: "networkidle", timeout: 45000 });
+    await page.waitForSelector(c.canvas, { state: "attached", timeout: waitMs });
+    if (c.waitReady) {
+      await page.waitForSelector("body.ready", { state: "attached", timeout: waitMs });
+    }
     await page.waitForTimeout(350);
 
     const stats = await sampleCanvasStats(page, c.canvas);

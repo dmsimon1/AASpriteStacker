@@ -1,6 +1,6 @@
-# AASpriteStacker (@aastack/*) — Frontier AI Agent SDK Specification
+# AASpriteStacker (@aastack/* v0.2.0) - Frontier AI Agent SDK Specification
 
-Zero-dependency, mobile-first, anti-aliased 6-DOF & 2.5D sprite-stacking rendering engine for WebGL2.
+Zero-dependency, mobile-first, anti-aliased 6-DOF, 2.5D sprite-stacking, and continuous-SDF rendering engine for WebGL2.
 
 ## Coordinate Convention
 - **World Space:** Right-handed Y-up (`+X` right, `+Y` up/altitude, `-Z` forward).
@@ -52,7 +52,16 @@ function loop(dt: number) {
   - **Live tools:** `aastack_live_sessions`, `aastack_live_state`, `aastack_live_patch`, `aastack_live_undo`, `aastack_live_redo`, `aastack_live_hot_swap_blueprint`, `aastack_live_query`, `aastack_live_snapshot`, `aastack_live_restore`, `aastack_live_capture` (native MCP `image/png`), `aastack_live_capture_views` (2x2 labeled PNG contact sheet: `turntable` or `scene`).
   - **Offline & Persistence tools:** `aastack_compile_blueprint`, `aastack_save_blueprint`, `aastack_export_scene`, `aastack_inspect_vox`, `aastack_carve_4view`, `aastack_validate_scene_ir`, `aastack_get_sdk_spec`.
 
+## AA-GeoField Continuous SDF & Wrapped Surface UVs (`@aastack/geofield` v0.2.0)
+- **Narrow-Band SDF Compiler:** `compileGeoVolume({ id, w, l, h, voxelScale, pivot?, sockets?, narrowBand?, evaluate: (x, y, z, out) => void })` evaluates exact continuous SDFs (`R16F`), `RG8` emissive+material IDs (`MATERIAL_ID`: `matte`, `stone`, `wood`, `foliage`, `terracotta`, `metal`, `glass`, `bioFluid`), and seam-free periodic wrapped surface UVs (`uvPhaseU8`: `[cos(2*pi*u), sin(2*pi*u), cos(2*pi*v), sin(2*pi*v)]` on `TEXTURE4`) using a `4x4x4` coarse-to-fine narrow-band grid (`skipEdgeDilation: true`).
+- **Primitives & CSG:** `sdBox`, `sdRoundBox`, `sdCylinderX/Y/Z`, `sdCappedConeZ`, `sdEllipsoid`, `sdTorus`, `sdCapsule`, `sdPitchedRoofY`, `sdArchY`, `sdLatheZ`, `sampleCatmullRomSpline`, `sdSplineLoft`, `GeoFieldState` (`union`, `smoothUnion`, `subtract`, `paint`, `setUv`), `opSmoothMin`, `opSmoothMinD`, `opSmoothSubtract`, `opOnion`, `opPolarFold`.
+- **Functional Fields, Scattering & Simulation:** `fbm3`, `ridge3`, `voronoi3`, `vnoise3`, `hash31`, `scatterOnSdf`, `SimulationZone`.
+- **Unified Live 3D Lights & 2D Sprite-Stack Export (`@aastack/core`):**
+  - `lighting.pointLights` (up to 16 omnidirectional point or directional spotlights) illuminates both Pass-1 entities (continuous SDF and voxel-DDA) and Pass-0 custom ground/water shaders when declared.
+  - Amortized 1x continuous SDF shading (`intersectSmoothSdfRay` + `shadeSmoothSdfHit`) with exact RGSS sub-pixel silhouette coverage, lazy `normAo` VRAM upload for `hasExactSdf` assets, `lighting.microRelief` (`0..1`), `entity.sliceClip` (`[zMin, zMax]`), and `packHorizontalSliceStrip(asset)` for standard 2D horizontal `slices.png` sprite-strip export.
+
 ## Asset Ingest Formats
+- **Continuous Procedural SDF (`@aastack/geofield`):** `compileGeoVolume(...)` (exact `R16F` SDF + `MATERIAL_ID` + wrapped `uvPhaseU8`).
 - **Declarative Blueprints (`@aastack/blueprint`):** `compileBlueprint({ id, size: [W,L,H], voxelScale, ops: [box|sphere|ellipsoid|capsule|wedge|torus|paint], sockets })`. Supports `subtract: true` (hollow cavities), `mirrorX: true`, `emissive: true`.
 - **MagicaVoxel `.vox`:** `parseVox(arrayBuffer, { id, voxelScale })`.
 - **Horizontal `slices.png` strips:** `loadSliceStripPixels(rgba, stripW, stripH, { id, slices })`.

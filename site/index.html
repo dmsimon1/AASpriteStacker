@@ -180,6 +180,22 @@
 
         <div class="grid-2 demo-grid">
           <div class="demo-card">
+            <a class="demo-thumb" href="/geofield/">
+              <picture>
+                <source srcset="/assets/geofield-preview.webp" type="image/webp" />
+                <img src="/assets/geofield-preview.png" alt="Sunken Bioluminescent Roman Rotunda and Brass Bathysphere rendered with AA-GeoField continuous R16F SDF and wrapped surface UVs" loading="lazy" />
+              </picture>
+            </a>
+            <div class="demo-body">
+              <h3>AA-GeoField Continuous SDF (v0.2.0)</h3>
+              <p>
+                New <code>@aastack/geofield</code> procedural SDF engine: unquantized <code>R16F</code> continuous surfaces, seam-free periodic wrapped bricks and roof tiles, amortized 1× shading, live 3D spotlights, and 1-draw-call <code>Exploded 46-Slice</code> mode.
+              </p>
+              <a class="btn btn-primary btn-sm" href="/geofield/">Explore AA-GeoField →</a>
+            </div>
+          </div>
+
+          <div class="demo-card">
             <a class="demo-thumb" href="/heli/">
               <picture>
                 <source srcset="/assets/heli-preview.webp" type="image/webp" />
@@ -209,6 +225,19 @@
                 and live <code>Eco 2× / Bal 4× / Ultra 8×</code> quality controls.
               </p>
               <a class="btn btn-primary btn-sm" href="/play/">Play 6-DOF Demo →</a>
+            </div>
+          </div>
+
+          <div class="demo-card">
+            <a class="demo-thumb" href="/xmas/">
+              <img src="/assets/og-xmas.jpg" alt="Main Street Christmas HD-2D winter village diorama with Airwolf sweeping a golden searchlight over snowy Victorian shops, Heritage Trolley, Giant Christmas Tree, and Frozen Ice Rink" loading="lazy" />
+            </a>
+            <div class="demo-body">
+              <h3>Main Street Christmas x Airwolf</h3>
+              <p>
+                Micro-voxel HD-2D winter village diorama featuring a 56-slice Airwolf searchlight patrol, 132-slice Clocktower, 116-slice Christmas Tree, Frozen Ice Rink, Heritage Trolley, and 6-DOF Santa Sleigh.
+              </p>
+              <a class="btn btn-primary btn-sm" href="/xmas/">Tour Winter Village →</a>
             </div>
           </div>
 
@@ -248,8 +277,7 @@
         </div>
 
         <p class="ecosystem-note" style="margin-top: 20px;">
-          New micro-voxel HD-2D showcase: explore <a href="/xmas/"><strong>Main Street Christmas x Airwolf →</strong></a> (56-slice Airwolf sweeping a volumetric searchlight over a 132-slice snowy Victorian village, Ice Rink, Heritage Trolley, and Santa's 6-DOF Sleigh).
-          Building a 2D or isometric game? Try the <a href="/iso/"><strong>2.5D Isometric &amp; Oblique Overlay Sandbox →</strong></a> with <code>64× Instanced</code> rendering in 1 WebGL2 call.
+          Building a 2D or isometric game? Try the <a href="/iso/"><strong>2.5D Isometric &amp; Oblique Overlay Sandbox →</strong></a> with <code>64× Instanced</code> rendering in 1 WebGL2 call, or read the new <a href="/docs/geofield-architecture/"><strong>AA-GeoField SDF Architecture Guide →</strong></a>.
         </p>
       </div>
     </section>
@@ -300,8 +328,9 @@ cd AASpriteStacker
 npm install &amp;&amp; npm run build &amp;&amp; npm run dev:serve
 
 # Open locally:
-#   http://127.0.0.1:8765/examples/minimal-2d/   (2.5D Iso &amp; Oblique Overlay)
-#   http://127.0.0.1:8765/examples/flight-6dof/  (SkyStack 6-DOF Flight Demo)</code></pre>
+#   http://127.0.0.1:8765/examples/geofield-showcase/ (AA-GeoField Continuous SDF)
+#   http://127.0.0.1:8765/examples/minimal-2d/        (2.5D Iso &amp; Oblique Overlay)
+#   http://127.0.0.1:8765/examples/flight-6dof/       (SkyStack 6-DOF Flight Demo)</code></pre>
 
           <pre class="code-panel" data-code-panel="cli"><code># Convert a 4-view orthographic sprite sheet (Front / Right / Back / Left) into edge-dilated AA slices + 3D SDF:
 .venv/bin/python skills/aa-sprite-stacking/scripts/aa_views_to_slices.py \
@@ -313,16 +342,16 @@ npm install &amp;&amp; npm run build &amp;&amp; npm run dev:serve
         </div>
 
         <div class="oss-bar">
-          <a class="btn btn-primary btn-sm" href="https://github.com/dmsimon1/AASpriteStacker" target="_blank" rel="noopener">View Source on GitHub ↗</a>
-          <a class="btn btn-sm" href="/iso/">Try 2.5D Iso + 64× Instanced →</a>
-          <a class="btn btn-sm" href="/shaders/godot4/aa_sprite_stack.gdshader">Godot 4 Project &amp; Shader</a>
-          <a class="btn btn-sm" href="/shaders/unity-urp/AASpriteStack.shader">Unity URP UPM &amp; Shader</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/releases/tag/v0.2.0" target="_blank" rel="noopener">v0.2.0 Release &amp; Tarballs ↗</a>
+          <a class="btn btn-sm" href="/geofield/">Try AA-GeoField →</a>
+          <a class="btn btn-sm" href="/iso/">2.5D Iso + 64× Instanced →</a>
+          <a class="btn btn-sm" href="/shaders/godot4/aa_sprite_stack.gdshader">Godot 4 Shader</a>
+          <a class="btn btn-sm" href="/shaders/unity-urp/AASpriteStack.shader">Unity URP Shader</a>
         </div>
 
         <p class="ecosystem-note">
-          MIT licensed &amp; zero runtime dependencies. Includes standalone Godot 4 &amp; Unity URP shaders (<a href="/docs/architecture/">Architecture Docs</a>),
-          a live <a href="/iso/">2.5D Isometric &amp; Oblique Overlay</a> starter (<code>examples/minimal-2d/</code>), and an optional local MCP bridge for AI coding agents
-          (<a href="/docs/ai-integration/">AI &amp; MCP Guide</a> · <a href="/llms-full.txt"><code>llms-full.txt</code></a>).
+          MIT licensed &amp; zero runtime dependencies across all 5 packages (<code>@aastack/core</code>, <code>@aastack/geofield</code>, <code>@aastack/blueprint</code>, <code>@aastack/bridge</code>, <code>@aastack/mcp</code>). Includes standalone Godot 4 &amp; Unity URP shaders (<a href="/docs/architecture/">Architecture Docs</a> · <a href="/docs/geofield-architecture/">AA-GeoField SDF Docs</a>),
+          and an optional local MCP bridge for AI coding agents (<a href="/docs/ai-integration/">AI &amp; MCP Guide</a> · <a href="/llms-full.txt"><code>llms-full.txt</code></a>).
         </p>
       </div>
     </section>
@@ -333,6 +362,7 @@ npm install &amp;&amp; npm run build &amp;&amp; npm run dev:serve
       <div><strong>AASpriteStacker</strong> · MIT License · Zero Runtime Dependencies</div>
       <div class="footer-links">
         <a href="/primer/">Primer</a>
+        <a href="/geofield/">AA-GeoField</a>
         <a href="/play/">6-DOF Demo</a>
         <a href="/heli/">Airwolf City</a>
         <a href="/xmas/">Main St Xmas</a>

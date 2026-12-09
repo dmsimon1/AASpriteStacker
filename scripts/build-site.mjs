@@ -22,6 +22,7 @@ rmSync(DIST, { recursive: true, force: true });
 mkdirSync(resolve(DIST, "assets"), { recursive: true });
 mkdirSync(resolve(DIST, "iso"), { recursive: true });
 mkdirSync(resolve(DIST, "play"), { recursive: true });
+mkdirSync(resolve(DIST, "geofield"), { recursive: true });
 mkdirSync(resolve(DIST, "heli"), { recursive: true });
 mkdirSync(resolve(DIST, "xmas"), { recursive: true });
 mkdirSync(resolve(DIST, "normandy"), { recursive: true });
@@ -31,6 +32,7 @@ mkdirSync(resolve(DIST, "docs"), { recursive: true });
 const ALIASES = {
   "@aastack/core/terrain": resolve(ROOT, "packages/core/dist/terrain-shader.js"),
   "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
+  "@aastack/geofield": resolve(ROOT, "packages/geofield/dist/index.js"),
   "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
   "@aastack/bridge/client": resolve(ROOT, "packages/bridge/dist/client.js"),
   "@aastack/bridge": resolve(ROOT, "packages/bridge/dist/index.js"),
@@ -128,10 +130,11 @@ function renderGlobalNav(active, fullbleed = false) {
     <div class="aa-glinks">
       <a class="aa-glink aa-ghide-sm" href="/"${cur("home")}>Home</a>
       <a class="aa-glink" href="/primer/"${cur("primer")}>Primer</a>
+      <a class="aa-glink" href="/geofield/"${cur("geofield")}>GeoField</a>
       <a class="aa-glink" href="/iso/"${cur("iso")}>2.5D Iso</a>
       <a class="aa-glink" href="/play/"${cur("play")}>6-DOF Demo</a>
-      <a class="aa-glink" href="/heli/"${cur("heli")}>Airwolf</a>
-      <a class="aa-glink" href="/xmas/"${cur("xmas")}>Xmas</a>
+      <a class="aa-glink aa-ghide-sm" href="/heli/"${cur("heli")}>Airwolf</a>
+      <a class="aa-glink aa-ghide-sm" href="/xmas/"${cur("xmas")}>Xmas</a>
       <a class="aa-glink aa-ghide-sm" href="/normandy/"${cur("normandy")}>Normandy</a>
       <a class="aa-glink" href="/studio/"${cur("studio")}>Studio</a>
       <a class="aa-glink" href="/docs/"${cur("docs")}>Docs</a>
@@ -257,6 +260,41 @@ await build({
   bundle: true,
   splitting: true,
   chunkNames: "dev-bridge-[name]-[hash]",
+  format: "esm",
+  target: "es2022",
+  minify: true,
+  alias: ALIASES,
+});
+
+// 3a0. Bundle AA-GeoField Continuous R16F SDF + Periodic Wrapped UV Showcase into /geofield/
+let geoHtml = readFileSync(resolve(ROOT, "examples/geofield-showcase/index.html"), "utf-8");
+const geoLayoutPatch = `${GLOBAL_NAV_CSS}
+<style>
+  body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  body.nohud .aa-gnav { display: none !important; }
+  canvas { flex: 1 1 auto; width: 100%; height: auto !important; min-height: 0; }
+  #panel, #controls { top: 68px; }
+  #splitBar { top: 56px; }
+</style>`;
+const geoMeta = renderSocialMeta({
+  title: "AA-GeoField Continuous SDF & Wrapped Surface UVs | AASpriteStacker",
+  description: "Interactive v0.2.0 AA-GeoField showcase: unquantized R16F continuous SDFs, seam-free periodic wrapped surface UVs, amortized 1x shading, live 3D point and spot lights, A/B split vs blocky voxels, and 1-draw-call Exploded 46-Slice inspection.",
+  url: "https://aasprite.com/geofield/",
+  image: "https://aasprite.com/assets/og-geofield.jpg",
+  width: 1200,
+  height: 630,
+  alt: "Sunken Bioluminescent Roman Rotunda and Brass Bathysphere rendered with AA-GeoField continuous R16F SDF and wrapped surface UVs",
+});
+geoHtml = geoHtml
+  .replace("</title>", `</title>\n${geoMeta}`)
+  .replace("</head>", `${FAVICON_LINK}\n${geoLayoutPatch}\n</head>`)
+  .replace("<body>", `<body>\n${renderGlobalNav("geofield", true)}`);
+writeFileSync(resolve(DIST, "geofield/index.html"), geoHtml, "utf-8");
+
+await build({
+  entryPoints: [resolve(ROOT, "examples/geofield-showcase/src/main.ts")],
+  outfile: resolve(DIST, "geofield/bundle.js"),
+  bundle: true,
   format: "esm",
   target: "es2022",
   minify: true,
@@ -402,7 +440,7 @@ function renderInline(text) {
       target = target.replace(/^\.\./, "");
     } else if (/^\.\.\/(examples|skills|packages)\//.test(target)) {
       return `<a href="${GH_BLOB}/${target.replace(/^\.\.\//, "")}" target="_blank" rel="noopener">${label}</a>`;
-    } else if (/^(?:\.\/)?(getting-started|architecture|api-reference|flight-demo|ai-integration)\.md/.test(target)) {
+    } else if (/^(?:\.\/)?(getting-started|architecture|geofield-architecture|api-reference|flight-demo|ai-integration)\.md/.test(target)) {
       const slug = target.replace(/^(?:\.\/)?/, "").replace(/\.md.*$/, "");
       target = `/docs/${slug}/`;
     } else if (/^https?:\/\//.test(target)) {
@@ -520,6 +558,7 @@ const DOC_PAGES = [
   { slug: "", title: "Getting Started", src: "docs/getting-started.md" },
   { slug: "getting-started", title: "Getting Started", src: "docs/getting-started.md" },
   { slug: "architecture", title: "Architecture & AA Math", src: "docs/architecture.md" },
+  { slug: "geofield-architecture", title: "AA-GeoField SDF Architecture", src: "docs/geofield-architecture.md" },
   { slug: "api-reference", title: "API Reference", src: "docs/api-reference.md" },
   { slug: "flight-demo", title: "SkyStack 6-DOF Demo", src: "docs/flight-demo.md" },
   { slug: "ai-integration", title: "AI & Live MCP Bridge", src: "docs/ai-integration.md" },
@@ -576,6 +615,7 @@ ${docMeta}
     <div class="container footer-inner">
       <div><strong>AASpriteStacker</strong> · MIT License · <a href="/">aasprite.com</a></div>
       <div class="footer-links">
+        <a href="/geofield/">AA-GeoField</a>
         <a href="/play/">Play Demo</a>
         <a href="/heli/">Airwolf City</a>
         <a href="/normandy/">Normandy AA</a>
