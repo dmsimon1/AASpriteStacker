@@ -4,6 +4,33 @@ All notable changes to **AASpriteStacker** (`@aastack/*`) are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `0.1.0`.
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- **New `@aastack/geofield` Procedural Continuous-SDF Package:**
+  - Zero-dependency TypeScript package implementing Blender Geometry Nodes-inspired functional fields (`fbm3`, `ridge3`, `voronoi3`, `vnoise3`, `hash31`), exact continuous 3D SDF primitives (`sdRoundBox`, `sdCylinderX/Y/Z`, `sdCappedConeZ`, `sdEllipsoid`, `sdTorus`, `sdCapsule`, `sdPitchedRoofY`, `sdArchY`, `sdLatheZ`, `sdSplineLoft` via `sampleCatmullRomSpline`), allocation-free CSG operators (`GeoFieldState.union`, `smoothUnion`, `subtract`, `paint`, `setUv`, `opSmoothMinD`, `opSmoothSubtract`, `opOnion`, `opPolarFold`), slope-filtered surface scattering (`scatterOnSdf`), and deterministic `SimulationZone`.
+  - **`4x4x4` Coarse-to-Fine Narrow-Band SDF Compiler (`compileGeoVolume`):** Evaluates exact continuous SDF, color, emissive, material, and wrapped UV phase across the `|d| <= 2.2` surface band while filling deep empty air and deep uniform interiors via conservative trilinear interpolation, cutting CPU bake times by ~3x with bit-identical surface parity and lazy `uvPhaseU8` allocation.
+- **Unquantized `R16F` Continuous SDF, `RG8` Materials & Periodic Wrapped Surface UVs (`@aastack/core`):**
+  - Added `float32ToFloat16Array()` IEEE-754 half-float encoder and `R16F` 3D SDF texture uploads (`hasExactSdf`) with hardware trilinear filtering and 4-step bisection refinement.
+  - Added `RGBA8` seam-free periodic wrapped surface UV volume support (`uvPhaseU8` / `uUvTex` on `TEXTURE4`) storing `[cos(2*pi*u), sin(2*pi*u), cos(2*pi*v), sin(2*pi*v)]` for seamless 360-degree cylindrical masonry, radiating conical barrel roof tiles, and radial bridge arch voussoirs, paired with UV-phase-gradient tangent alignment, `texelFetch` chart-seam fallback, and distance-bandlimited mortar anti-aliasing.
+  - Added per-voxel material classes (`MATERIAL_ID`: matte, stone, wood, foliage, terracotta, metal, glass, bioFluid in `uEmisTex.g`), anti-oversmoothing curvature pass (`e = 0.085`), 5-tap multi-scale SDF AO, 24-step analytical soft penumbra SDF shadows, and `packHorizontalSliceStrip()` 2D horizontal sprite-stack export parity.
+- **Unified Real-Time 3D Point & Spot Lights Across Pass-0 & Pass-1 (`@aastack/core`):**
+  - Up to 16 live 3D point and directional spot lights (`lighting.pointLights`) packed once per frame and uploaded to both Pass-1 entity shaders (continuous SDF and voxel-DDA) and Pass-0 custom ground/water shaders when declared, driving live underwater spotlight cones, coral glows, and bridge lantern water shimmer from one source of truth.
+- **Amortized 1x SDF Shading & Lazy `normAo` VRAM Optimization (`@aastack/core`):**
+  - Decoupled continuous SDF geometry coverage (`intersectSmoothSdfRay`) from lighting/relief (`shadeSmoothSdfHit`) with 1-ray empty-OBB rejection, 4-tap tangent-plane interior surface validation, exact RGSS sub-pixel silhouette coverage, and 2x self-occlusion depth-split blending, reducing Ultra 8x Metal GPU frame time from `~40-48 ms` to `3.4-6.5 ms` (7x-11.7x faster).
+  - Lazy `uNormalTex` GPU upload for `hasExactSdf` assets cuts smooth-SDF VRAM by ~26% while still uploading normals on demand for `voxel-dda` split comparisons.
+- **AA-GeoField Dual-World Showcase (`examples/geofield-showcase/`):**
+  - Two interactive procedural worlds (*Sunken Bioluminescent Roman Rotunda & Volcanic Sea Cave* with articulated Brass Bathysphere + live underwater spotlight, and *Mediterranean Cliffside Arch, Curved Stone Viaduct & Lookout Tower* with socket-driven bridge lanterns), live A/B split curtain against classic blocky voxel cubes, 1-draw-call 46-slice Exploded View, 2D `slices.png` export, lazy per-world asset loading, and a bounded LRU parametric cache.
+- **Note on Terrain Generator:** Procedural multifractal terrain generation is intentionally deferred from `v0.2.0` and slated for a dedicated future release with pre-baked hydraulic and thermal erosion heightfields.
+
+### Fixed
+- **IEEE-754 Float16 Mantissa Carry & Overflow (`@aastack/core`):** Replaced bitwise OR with round-to-nearest-even addition and finite `0x7bff` (`65504`) clamping in `float32ToFloat16Array()`, fixing `1.9999 -> 1.0` exponent carry corruption and `65520 -> +Infinity` NaN leakage in `gl.LINEAR` 3D SDF textures.
+- **Narrow-Band Color Seam Preservation (`@aastack/core`):** Added `skipEdgeDilation` on `CreateVolumeAssetOptions` so `compileGeoVolume` exterior narrow-band colors are not overwritten by 6-neighbor RGB dilation across material boundaries.
+- **Matte Material Specular Gating (`@aastack/core`):** Gated both sun and point-light specular strictly to genuine metals and glass (`specMask`), eliminating plastic Phong gloss on matte stone, brick, roof tiles, timber, and foliage.
+- **Continuous Radial Bloom (`@aastack/core`):** Replaced the sparse `rStep * 2.0` bloom pre-probe in `COMPOSITE_FS` with a continuous radial Gaussian kernel, eliminating detached 4-dot cross artifacts around small glowing fireflies and beacons.
+- **WebGL2 Context-Restore Cleanup (`@aastack/core`):** Nulled all stale FBO attachments and dummy 3D texture handles in `onContextRestoredBound` so context recovery never calls `gl.delete*` on handles from a lost context.
+- **SDF & UV Edge Defects (`@aastack/geofield` & Showcase):** Clamped `sdArchY` cylinder base against `z = 0` for low piers (`pierH < halfW`), replaced the arch spring-line branch with a C0-continuous clamped SDF, fixed bridge roadway flagstone UVs, and switched terracotta barrel-tile color variation to tile-center coherent hashing.
+
 ## [0.1.0] — 2026-11-21
 
 ### Added

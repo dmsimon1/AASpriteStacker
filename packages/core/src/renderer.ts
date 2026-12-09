@@ -20,6 +20,7 @@ import {
   vec3Sub,
 } from "./math.js";
 import type { SceneWorld } from "./scene.js";
+import { float32ToFloat16Array } from "./volume.js";
 import {
   COMPOSITE_FS,
   ENTITY_OBB_FS,
@@ -80,8 +81,10 @@ interface GpuAssetTex {
   hash: string;
   albedo: WebGLTexture;
   sdf: WebGLTexture | null;
-  norm: WebGLTexture;
+  sdfIsFloat: boolean;
+  norm: WebGLTexture | null;
   emis: WebGLTexture;
+  uv: WebGLTexture | null;
 }
 
 interface VisibleSlot {
@@ -171,6 +174,8 @@ export class AASpriteRenderer {
   };
   private floatColorExt = false;
   private dummySdfTex: WebGLTexture | null = null;
+  private dummyNormTex: WebGLTexture | null = null;
+  private dummyUvTex: WebGLTexture | null = null;
 
   private emptyVao: WebGLVertexArrayObject | null = null;
   private cubeVao: WebGLVertexArrayObject | null = null;
@@ -232,6 +237,9 @@ export class AASpriteRenderer {
   private lastTick = 0;
   private lastTime = 0;
   private shadowBuf = new Float32Array(28 * 4);
+  private pointLightPosBuf = new Float32Array(16 * 4);
+  private pointLightColBuf = new Float32Array(16 * 4);
+  private pointLightDirBuf = new Float32Array(16 * 4);
 
   constructor(canvas: HTMLCanvasElement, opts: RendererOptions = {}) {
     this.canvas = canvas;
@@ -268,11 +276,24 @@ export class AASpriteRenderer {
     };
     this.onContextRestoredBound = () => {
       this.assetCache.clear();
+      this.activeTimerQueries.length = 0;
       this.fbo.w = 0;
       this.fbo.h = 0;
+      this.fbo.jfaW = 0;
+      this.fbo.jfaH = 0;
       this.fbo.scene = null;
+      this.fbo.color = null;
+      this.fbo.aux = null;
+      this.fbo.depth = null;
+      this.fbo.jfaA = null;
+      this.fbo.jfaB = null;
+      this.fbo.seedA = null;
+      this.fbo.seedB = null;
       this.fbo.overdrawFbo = null;
       this.fbo.overdrawTex = null;
+      this.dummySdfTex = null;
+      this.dummyNormTex = null;
+      this.dummyUvTex = null;
       this.initGL(this.preserveDrawingBufferOpt, this.powerPreferenceOpt);
     };
     this.canvas.addEventListener("webglcontextlost", this.onContextLostBound);
@@ -305,13 +326,22 @@ export class AASpriteRenderer {
       for (const entry of this.assetCache.values()) {
         gl.deleteTexture(entry.albedo);
         if (entry.sdf) gl.deleteTexture(entry.sdf);
-        gl.deleteTexture(entry.norm);
+        if (entry.norm) gl.deleteTexture(entry.norm);
         gl.deleteTexture(entry.emis);
+        if (entry.uv) gl.deleteTexture(entry.uv);
       }
       this.assetCache.clear();
       if (this.dummySdfTex) {
         gl.deleteTexture(this.dummySdfTex);
         this.dummySdfTex = null;
+      }
+      if (this.dummyNormTex) {
+        gl.deleteTexture(this.dummyNormTex);
+        this.dummyNormTex = null;
+      }
+      if (this.dummyUvTex) {
+        gl.deleteTexture(this.dummyUvTex);
+        this.dummyUvTex = null;
       }
       for (const vao of [this.emptyVao, this.cubeVao, this.ribbonVao]) if (vao) gl.deleteVertexArray(vao);
       for (const buf of [this.cubeVbo, this.cubeEbo, this.instanceVbo, this.ribbonVbo]) if (buf) gl.deleteBuffer(buf);
@@ -333,8 +363,9 @@ export class AASpriteRenderer {
     if (gl) {
       gl.deleteTexture(entry.albedo);
       if (entry.sdf) gl.deleteTexture(entry.sdf);
-      gl.deleteTexture(entry.norm);
+      if (entry.norm) gl.deleteTexture(entry.norm);
       gl.deleteTexture(entry.emis);
+      if (entry.uv) gl.deleteTexture(entry.uv);
     }
     this.assetCache.delete(assetId);
     return true;
@@ -467,6 +498,7 @@ export class AASpriteRenderer {
     gl.uniform1i(this.progs.entity.u.uSdfTex, 1);
     gl.uniform1i(this.progs.entity.u.uNormalTex, 2);
     gl.uniform1i(this.progs.entity.u.uEmisTex, 3);
+    gl.uniform1i(this.progs.entity.u.uUvTex, 4);
     gl.useProgram(this.progs.jfaInit.program);
     gl.uniform1i(this.progs.jfaInit.u.uAuxTex, 0);
     gl.useProgram(this.progs.jfaStep.program);
@@ -477,7 +509,7 @@ export class AASpriteRenderer {
     gl.uniform1i(this.progs.comp.u.uSeedTex, 2);
     gl.useProgram(null);
 
-    // 1x1x1 dummy 3D SDF texture so voxel-dda assets skip uploading unused uSdfTex VRAM
+    // 1x1x1 dummy 3D SDF & wrapped-UV textures so assets without SDF/UV skip unused VRAM
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const dummy = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_3D, dummy);
@@ -485,6 +517,20 @@ export class AASpriteRenderer {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     this.dummySdfTex = dummy;
+
+    const dummyNorm = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_3D, dummyNorm);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 255, 255]));
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    this.dummyNormTex = dummyNorm;
+
+    const dummyUv = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_3D, dummyUv);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 128]));
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    this.dummyUvTex = dummyUv;
 
     this.emptyVao = gl.createVertexArray();
 
@@ -737,13 +783,21 @@ export class AASpriteRenderer {
     gl.bindVertexArray(this.cubeVao);
     gl.uniform2f(ep.u.uResolution, cw, ch);
     gl.uniform1f(ep.u.uSplitX, splitX);
+    gl.uniformMatrix4fv(ep.u.uInvViewProj, false, invViewProj);
+    gl.uniform3fv(ep.u.uCamPos, doc.camera.pos);
     gl.uniform1i(ep.u.uStyle, styleInt);
     gl.uniform1i(ep.u.uShadeStyle, shadeStyleToInt(doc.lighting.shadeStyle));
     gl.uniform3fv(ep.u.uSunDir, sunDir);
     gl.uniform1f(ep.u.uTimeOfDay, doc.lighting.timeOfDay);
     gl.uniform1f(ep.u.uFogDensity, isTransparent || isSolid ? 0.0 : doc.lighting.fogDensity);
+    gl.uniform1f(ep.u.uMicroRelief, doc.lighting.microRelief ?? 0.0);
+    gl.uniform1f(ep.u.uStyleDial, doc.lighting.styleDial ?? 0.0);
     gl.uniform1i(ep.u.uDebugOverlay, debugModeInt);
     gl.uniform1f(ep.u.uOverdrawUnit, overdrawUnit);
+
+    // Upload up to 16 live 3D point & spot lights directly to the entity fragment shader
+    const pCount = this.packPointLights(world);
+    this.uploadPointLightsUniforms(gl, ep, pCount);
 
     const maxSamples = debugModeInt >= 4
       ? 1
@@ -756,6 +810,8 @@ export class AASpriteRenderer {
     let hasOutlinedEntity = false;
     let lastBoundAssetKey = "";
     let lastBoundNeedSdf = false;
+    let lastBoundNeedNorm = false;
+    const styleDial = doc.lighting.styleDial ?? 0.0;
 
     for (let vi = 0; vi < visibleList.length; ) {
       const leadAsset = visibleList[vi].asset;
@@ -775,6 +831,7 @@ export class AASpriteRenderer {
       const ib = this.instanceBuf;
       let instCount = 0;
       let runNeedSdf = false;
+      let runNeedNorm = !leadAsset.hasExactSdf || styleDial >= 0.88;
 
       for (let k = vi; k < runEnd; k++) {
         const { ent, asset, dist, idx } = visibleList[k];
@@ -788,6 +845,7 @@ export class AASpriteRenderer {
         const mA = aaModeToInt(doc.splitCompare.enabled ? leftMode : ent.aaMode ?? effectiveMode);
         const mB = aaModeToInt(doc.splitCompare.enabled ? rightMode : ent.aaMode ?? effectiveMode);
         if (mA === 2 || mB === 2) runNeedSdf = true;
+        if (mA !== 2 || mB !== 2) runNeedNorm = true;
 
         const sx = Math.hypot(v2w[0], v2w[1], v2w[2]) || 1;
         const sy = Math.hypot(v2w[4], v2w[5], v2w[6]) || 1;
@@ -836,19 +894,23 @@ export class AASpriteRenderer {
       vi = runEnd;
       if (instCount === 0) continue;
 
-      const gpuTex = this.ensureAssetGPU(leadAsset, runNeedSdf);
+      const gpuTex = this.ensureAssetGPU(leadAsset, runNeedSdf, runNeedNorm);
       const assetKey = `${leadAsset.id}:${leadAsset.hash}`;
-      if (assetKey !== lastBoundAssetKey || (runNeedSdf && !lastBoundNeedSdf)) {
+      if (assetKey !== lastBoundAssetKey || (runNeedSdf && !lastBoundNeedSdf) || (runNeedNorm && !lastBoundNeedNorm)) {
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, gpuTex.albedo);
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_3D, gpuTex.sdf ?? this.dummySdfTex);
-        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_3D, gpuTex.norm);
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_3D, gpuTex.norm ?? this.dummyNormTex);
         gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_3D, gpuTex.emis);
+        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_3D, gpuTex.uv ?? this.dummyUvTex);
         lastBoundAssetKey = assetKey;
         lastBoundNeedSdf = runNeedSdf;
+        lastBoundNeedNorm = runNeedNorm;
       }
 
       gl.uniform3f(ep.u.uVolSize, leadAsset.w, leadAsset.l, leadAsset.h);
       gl.uniform1f(ep.u.uSdfRange, leadAsset.sdfRange);
+      gl.uniform1f(ep.u.uSdfIsFloat, gpuTex.sdf && gpuTex.sdfIsFloat ? 1.0 : 0.0);
+      gl.uniform1f(ep.u.uHasUvTex, gpuTex.uv ? 1.0 : 0.0);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, ib.subarray(0, instCount * INSTANCE_FLOATS));
       gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, instCount);
@@ -928,30 +990,132 @@ export class AASpriteRenderer {
     return t;
   }
 
-  private ensureAssetGPU(asset: VolumeAsset, needSdf: boolean): GpuAssetTex {
+  private make3DTexF16(
+    gl: WebGL2RenderingContext,
+    w: number,
+    l: number,
+    h: number,
+    data: Float32Array,
+  ): WebGLTexture {
+    const f16 = float32ToFloat16Array(data);
+    const t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_3D, t);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, w, l, h, 0, gl.RED, gl.HALF_FLOAT, f16);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+
+  private uploadSdfTex(gl: WebGL2RenderingContext, asset: VolumeAsset): { tex: WebGLTexture; isFloat: boolean } {
+    if (asset.hasExactSdf) {
+      return { tex: this.make3DTexF16(gl, asset.w, asset.l, asset.h, asset.sdfF32), isFloat: true };
+    }
+    return {
+      tex: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.sdfU8, gl.LINEAR),
+      isFloat: false,
+    };
+  }
+
+  private uploadEmisMatTex(gl: WebGL2RenderingContext, asset: VolumeAsset): WebGLTexture {
+    if (asset.materialU8 && asset.materialU8.length === asset.emisU8.length) {
+      const n = asset.emisU8.length;
+      const rg = new Uint8Array(n * 2);
+      for (let i = 0; i < n; i++) {
+        rg[i * 2] = asset.emisU8[i];
+        rg[i * 2 + 1] = asset.materialU8[i];
+      }
+      return this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RG8, gl.RG, rg, gl.NEAREST);
+    }
+    return this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.emisU8, gl.NEAREST);
+  }
+
+  private packPointLights(world: SceneWorld): number {
+    const pLights = world.doc.lighting.pointLights;
+    const pCount = pLights ? Math.min(pLights.length, 16) : 0;
+    if (pCount > 0 && pLights) {
+      for (let i = 0; i < pCount; i++) {
+        const l = pLights[i];
+        const b = i * 4;
+        const inten = l.intensity ?? 1.0;
+        this.pointLightPosBuf[b + 0] = l.pos[0];
+        this.pointLightPosBuf[b + 1] = l.pos[1];
+        this.pointLightPosBuf[b + 2] = l.pos[2];
+        this.pointLightPosBuf[b + 3] = Math.max(0.1, l.radius);
+        // Convert sRGB color to approximate linear intensity for accurate additive lighting
+        this.pointLightColBuf[b + 0] = Math.pow(l.color[0] / 255, 2.2) * inten;
+        this.pointLightColBuf[b + 1] = Math.pow(l.color[1] / 255, 2.2) * inten;
+        this.pointLightColBuf[b + 2] = Math.pow(l.color[2] / 255, 2.2) * inten;
+        this.pointLightColBuf[b + 3] = l.dir ? (l.spotCos ?? 0.80) : -1.0;
+        if (l.dir) {
+          const dLen = Math.hypot(l.dir[0], l.dir[1], l.dir[2]) || 1;
+          this.pointLightDirBuf[b + 0] = l.dir[0] / dLen;
+          this.pointLightDirBuf[b + 1] = l.dir[1] / dLen;
+          this.pointLightDirBuf[b + 2] = l.dir[2] / dLen;
+          this.pointLightDirBuf[b + 3] = l.spotSoft ?? 0.14;
+        } else {
+          this.pointLightDirBuf[b + 0] = 0;
+          this.pointLightDirBuf[b + 1] = -1;
+          this.pointLightDirBuf[b + 2] = 0;
+          this.pointLightDirBuf[b + 3] = 0.14;
+        }
+      }
+    }
+    return pCount;
+  }
+
+  private uploadPointLightsUniforms(gl: WebGL2RenderingContext, prog: CompiledProg, pCount: number): void {
+    if (!prog.u.uPointLightCount) return;
+    gl.uniform1i(prog.u.uPointLightCount, pCount);
+    if (pCount > 0) {
+      if (prog.u.uPointLights) gl.uniform4fv(prog.u.uPointLights, this.pointLightPosBuf);
+      if (prog.u.uPointLightCols) gl.uniform4fv(prog.u.uPointLightCols, this.pointLightColBuf);
+      if (prog.u.uPointLightDirs) gl.uniform4fv(prog.u.uPointLightDirs, this.pointLightDirBuf);
+    }
+  }
+
+  private ensureAssetGPU(asset: VolumeAsset, needSdf: boolean, needNorm: boolean): GpuAssetTex {
     const gl = this.gl!;
     const existing = this.assetCache.get(asset.id);
     if (existing && existing.hash === asset.hash) {
       if (needSdf && !existing.sdf) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        existing.sdf = this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.sdfU8, gl.LINEAR);
+        const up = this.uploadSdfTex(gl, asset);
+        existing.sdf = up.tex;
+        existing.sdfIsFloat = up.isFloat;
+      }
+      if (needNorm && !existing.norm) {
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        existing.norm = this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR);
       }
       return existing;
     }
     if (existing) {
       gl.deleteTexture(existing.albedo);
       if (existing.sdf) gl.deleteTexture(existing.sdf);
-      gl.deleteTexture(existing.norm);
+      if (existing.norm) gl.deleteTexture(existing.norm);
       gl.deleteTexture(existing.emis);
+      if (existing.uv) gl.deleteTexture(existing.uv);
     }
 
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const upSdf = needSdf ? this.uploadSdfTex(gl, asset) : null;
+    const normTex = needNorm
+      ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR)
+      : null;
+    const uvTex = asset.uvPhaseU8 && asset.uvPhaseU8.length === asset.w * asset.l * asset.h * 4
+      ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.uvPhaseU8, gl.LINEAR)
+      : null;
     const entry: GpuAssetTex = {
       hash: asset.hash,
       albedo: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.rgba, gl.LINEAR),
-      sdf: needSdf ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.sdfU8, gl.LINEAR) : null,
-      norm: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR),
-      emis: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.emisU8, gl.NEAREST),
+      sdf: upSdf ? upSdf.tex : null,
+      sdfIsFloat: upSdf ? upSdf.isFloat : false,
+      norm: normTex,
+      emis: this.uploadEmisMatTex(gl, asset),
+      uv: uvTex,
     };
     this.assetCache.set(asset.id, entry);
     return entry;
@@ -1173,6 +1337,10 @@ export class AASpriteRenderer {
         gl.uniform1i(tp.u.uRightLegacy, rightMode === "legacy" ? 1 : 0);
         gl.uniform1i(tp.u.uShadowCount, shCount);
         if (shCount > 0) gl.uniform4fv(tp.u.uShadowCasters, this.shadowBuf);
+        if (tp.u.uPointLightCount) {
+          const pCountBg = this.packPointLights(world);
+          this.uploadPointLightsUniforms(gl, tp, pCountBg);
+        }
       } else {
         if (!this.progs.studioBg) {
           this.progs.studioBg = this.link(gl, FULLSCREEN_VS, STUDIO_BG_FS);
