@@ -224,19 +224,27 @@ export function float32ToFloat16Array(src: Float32Array): Uint16Array {
     _f32View[0] = val;
     const x = _u32View[0];
     const sign = (x >>> 16) & 0x8000;
-    let exp = ((x >>> 23) & 0xff) - 127 + 15;
+    if (!Number.isFinite(val)) {
+      // Clamp Inf/NaN to finite half (~65504) so WebGL2 LINEAR 3D SDF filtering never emits NaN
+      out[i] = Number.isNaN(val) ? 0x7bff : sign | 0x7bff;
+      continue;
+    }
+    const exp = ((x >>> 23) & 0xff) - 127 + 15;
     let mant = x & 0x007fffff;
     if (exp <= 0) {
       if (exp < -10) {
         out[i] = sign;
       } else {
         mant = (mant | 0x00800000) >>> (1 - exp);
-        out[i] = sign | ((mant + 0x1000) >>> 13);
+        // Round-to-nearest-even; carry at exp=0 cleanly promotes to smallest normal (0x0400)
+        out[i] = sign | ((mant + 0x0fff + ((mant >>> 13) & 1)) >>> 13);
       }
     } else if (exp >= 31) {
-      out[i] = sign | 0x7bff; // clamp to max finite half (~65504) so SDF never emits Inf/NaN
+      out[i] = sign | 0x7bff;
     } else {
-      out[i] = sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+      // Addition (not bitwise OR) preserves carry into exponent; clamp post-rounding overflow to 0x7bff
+      const rounded = (exp << 10) + ((mant + 0x0fff + ((mant >>> 13) & 1)) >>> 13);
+      out[i] = sign | (rounded >= 0x7bff ? 0x7bff : rounded);
     }
   }
   return out;
@@ -288,6 +296,8 @@ export interface CreateVolumeAssetOptions {
   smoothSdf?: number;
   /** Compute full 3D EDT Signed Distance Field (default true). Set false for 5x faster loads on large crisp voxel-dda assets. */
   computeSdf?: boolean;
+  /** Skip 3-pass RGB edge dilation (set true when caller already populated exact exterior narrow-band RGB). */
+  skipEdgeDilation?: boolean;
   explicitSdf?: Float32Array;
   explicitEmissive?: Uint8Array;
   explicitMaterial?: Uint8Array;
@@ -301,27 +311,18 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
   const area = w * l;
   const total = h * area;
   const sdfRange = opts.sdfRange ?? 6.0;
+  const invSdfRange = 1.0 / sdfRange;
   const useSdf = opts.computeSdf !== false || Boolean(opts.explicitSdf);
 
-  const rgba = dilateRgbEdges3D(opts.rgba, w, l, h, 3);
+  const rgba = opts.skipEdgeDilation
+    ? new Uint8Array(opts.rgba)
+    : dilateRgbEdges3D(opts.rgba, w, l, h, 3);
   const sdfF32 = useSdf
     ? (opts.explicitSdf ?? compute3DSdf(rgba, w, l, h, opts.smoothSdf ?? 0.14))
     : new Float32Array(total);
   const sdfU8 = new Uint8Array(total);
   const normAo = new Uint8Array(total * 4);
   const emisU8 = opts.explicitEmissive ? new Uint8Array(opts.explicitEmissive) : new Uint8Array(total);
-
-  const atSdf = (z: number, y: number, x: number): number => {
-    const oob = z < 0 || z >= h || y < 0 || y >= l || x < 0 || x >= w ? 1.0 : 0.0;
-    const cz = clamp(z, 0, h - 1);
-    const cy = clamp(y, 0, l - 1);
-    const cx = clamp(x, 0, w - 1);
-    return sdfF32[cz * area + cy * w + cx] + oob;
-  };
-  const atOcc = (z: number, y: number, x: number): number => {
-    if (z < 0 || z >= h || y < 0 || y >= l || x < 0 || x >= w) return 0;
-    return rgba[(z * area + y * w + x) * 4 + 3] >= 128 ? 1 : 0;
-  };
 
   if (!useSdf) {
     // Fast O(N) binary occupancy proxy when full 3D EDT is skipped
@@ -330,36 +331,55 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
     }
   }
 
-  const colorCounts = new Map<number, number>();
+  const autoEmis = !opts.explicitEmissive;
+  const colorCounts = autoEmis ? new Map<number, number>() : null;
   let surfCount = 0;
-  const isSurf = new Uint8Array(total);
+  const isSurf = autoEmis ? new Uint8Array(total) : null;
+  const wM1 = w - 1;
+  const lM1 = l - 1;
+  const hM1 = h - 1;
+  const hasExplicitSdf = Boolean(opts.explicitSdf);
 
   for (let z = 0; z < h; z++) {
+    const zBase = z * area;
+    const zPrev = z > 0 ? (z - 1) * area : -1;
+    const zNext = z < hM1 ? (z + 1) * area : -1;
+    const zNext2 = z + 2 < h ? (z + 2) * area : -1;
+    const zSdfM = z > 0 ? (z - 1) * area : 0;
+    const zSdfP = z < hM1 ? (z + 1) * area : hM1 * area;
+    const zOobM = z > 0 ? 0.0 : 1.0;
+    const zOobP = z < hM1 ? 0.0 : 1.0;
+
     for (let y = 0; y < l; y++) {
+      const rowBase = zBase + y * w;
+      const yOff = y * w;
+      const yPrevOff = y > 0 ? (y - 1) * w : -1;
+      const yNextOff = y < lM1 ? (y + 1) * w : -1;
+      const ySdfM = y > 0 ? (y - 1) * w : 0;
+      const ySdfP = y < lM1 ? (y + 1) * w : lM1 * w;
+      const yOobM = y > 0 ? 0.0 : 1.0;
+      const yOobP = y < lM1 ? 0.0 : 1.0;
+
       for (let x = 0; x < w; x++) {
-        const idx = z * area + y * w + x;
+        const idx = rowBase + x;
         const p = idx * 4;
-        const dNorm = clamp(sdfF32[idx] / sdfRange, -1, 1);
-        sdfU8[idx] = clamp(Math.round(dNorm * 127 + 128), 0, 255);
+        const dVal = sdfF32[idx];
+        let dNorm = dVal * invSdfRange;
+        if (dNorm < -1) dNorm = -1;
+        else if (dNorm > 1) dNorm = 1;
+        sdfU8[idx] = (dNorm * 127 + 128.5) | 0;
 
         const solid = rgba[p + 3] >= 128;
-        if (!solid && !useSdf) {
+
+        // Fast skip for voxels well outside the surface band (never read by voxel-dda or smooth-sdf shaders)
+        if (!solid && (!useSdf || (hasExplicitSdf && dVal > 2.5))) {
           normAo[p] = 128;
           normAo[p + 1] = 128;
           normAo[p + 2] = 255;
           normAo[p + 3] = 255;
           continue;
         }
-
-        const nXm = atOcc(z, y, x - 1);
-        const nXp = atOcc(z, y, x + 1);
-        const nYm = atOcc(z, y - 1, x);
-        const nYp = atOcc(z, y + 1, x);
-        const nZm = atOcc(z - 1, y, x);
-        const nZp = atOcc(z + 1, y, x);
-        const interior = solid && nXm && nXp && nYm && nYp && nZm && nZp;
-
-        if (interior && !useSdf) {
+        if (solid && hasExplicitSdf && dVal < -2.5) {
           normAo[p] = 128;
           normAo[p + 1] = 128;
           normAo[p + 2] = 255;
@@ -367,12 +387,34 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
           continue;
         }
 
-        let gx = atSdf(z, y, x + 1) - atSdf(z, y, x - 1);
-        let gy = atSdf(z, y + 1, x) - atSdf(z, y - 1, x);
-        let gz = atSdf(z + 1, y, x) - atSdf(z - 1, y, x);
-        const mag = Math.hypot(gx, gy, gz);
+        const nXm = x > 0 && rgba[(idx - 1) * 4 + 3] >= 128 ? 1 : 0;
+        const nXp = x < wM1 && rgba[(idx + 1) * 4 + 3] >= 128 ? 1 : 0;
+        const nYm = yPrevOff >= 0 && rgba[(zBase + yPrevOff + x) * 4 + 3] >= 128 ? 1 : 0;
+        const nYp = yNextOff >= 0 && rgba[(zBase + yNextOff + x) * 4 + 3] >= 128 ? 1 : 0;
+        const nZm = zPrev >= 0 && rgba[(zPrev + yOff + x) * 4 + 3] >= 128 ? 1 : 0;
+        const nZp = zNext >= 0 && rgba[(zNext + yOff + x) * 4 + 3] >= 128 ? 1 : 0;
+        const interior = solid && nXm && nXp && nYm && nYp && nZm && nZp;
+
+        if (interior && (!useSdf || hasExplicitSdf)) {
+          normAo[p] = 128;
+          normAo[p + 1] = 128;
+          normAo[p + 2] = 255;
+          normAo[p + 3] = 140;
+          continue;
+        }
+
+        const xSdfM = x > 0 ? x - 1 : 0;
+        const xSdfP = x < wM1 ? x + 1 : wM1;
+        const xOobM = x > 0 ? 0.0 : 1.0;
+        const xOobP = x < wM1 ? 0.0 : 1.0;
+
+        let gx = (sdfF32[rowBase + xSdfP] + xOobP) - (sdfF32[rowBase + xSdfM] + xOobM);
+        let gy = (sdfF32[zBase + ySdfP + x] + yOobP) - (sdfF32[zBase + ySdfM + x] + yOobM);
+        let gz = (sdfF32[zSdfP + yOff + x] + zOobP) - (sdfF32[zSdfM + yOff + x] + zOobM);
+        const mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
         if (mag > 1e-4) {
-          gx /= mag; gy /= mag; gz /= mag;
+          const invM = 1.0 / mag;
+          gx *= invM; gy *= invM; gz *= invM;
         } else {
           gx = 0; gy = 0; gz = 1;
         }
@@ -380,15 +422,40 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
         // Rich 18-neighbor cavity & upper-hemisphere baked voxel AO (MagicaVoxel-grade depth in window reveals, under eaves & boughs!)
         let occWeighted = 0;
         if (solid) {
-          const sameRing =
-            (nXm + nXp + nYm + nYp) * 0.45 +
-            (atOcc(z, y - 1, x - 1) + atOcc(z, y - 1, x + 1) + atOcc(z, y + 1, x - 1) + atOcc(z, y + 1, x + 1)) * 0.55;
-          const upRing =
-            nZp * 1.15 +
-            (atOcc(z + 1, y - 1, x) + atOcc(z + 1, y + 1, x) + atOcc(z + 1, y, x - 1) + atOcc(z + 1, y, x + 1)) * 0.95 +
-            (atOcc(z + 1, y - 1, x - 1) + atOcc(z + 1, y - 1, x + 1) + atOcc(z + 1, y + 1, x - 1) + atOcc(z + 1, y + 1, x + 1)) * 0.65;
-          const up2 = atOcc(z + 2, y, x) * 0.6;
-          occWeighted = sameRing + upRing + up2;
+          let diagSame = 0;
+          if (yPrevOff >= 0) {
+            const rP = zBase + yPrevOff;
+            if (x > 0 && rgba[(rP + x - 1) * 4 + 3] >= 128) diagSame++;
+            if (x < wM1 && rgba[(rP + x + 1) * 4 + 3] >= 128) diagSame++;
+          }
+          if (yNextOff >= 0) {
+            const rN = zBase + yNextOff;
+            if (x > 0 && rgba[(rN + x - 1) * 4 + 3] >= 128) diagSame++;
+            if (x < wM1 && rgba[(rN + x + 1) * 4 + 3] >= 128) diagSame++;
+          }
+          const sameRing = (nXm + nXp + nYm + nYp) * 0.45 + diagSame * 0.55;
+
+          let upCard = 0;
+          let upDiag = 0;
+          if (zNext >= 0) {
+            const uRow = zNext + yOff;
+            if (x > 0 && rgba[(uRow + x - 1) * 4 + 3] >= 128) upCard++;
+            if (x < wM1 && rgba[(uRow + x + 1) * 4 + 3] >= 128) upCard++;
+            if (yPrevOff >= 0) {
+              const uP = zNext + yPrevOff;
+              if (rgba[(uP + x) * 4 + 3] >= 128) upCard++;
+              if (x > 0 && rgba[(uP + x - 1) * 4 + 3] >= 128) upDiag++;
+              if (x < wM1 && rgba[(uP + x + 1) * 4 + 3] >= 128) upDiag++;
+            }
+            if (yNextOff >= 0) {
+              const uN = zNext + yNextOff;
+              if (rgba[(uN + x) * 4 + 3] >= 128) upCard++;
+              if (x > 0 && rgba[(uN + x - 1) * 4 + 3] >= 128) upDiag++;
+              if (x < wM1 && rgba[(uN + x + 1) * 4 + 3] >= 128) upDiag++;
+            }
+          }
+          const up2 = zNext2 >= 0 && rgba[(zNext2 + yOff + x) * 4 + 3] >= 128 ? 0.6 : 0;
+          occWeighted = sameRing + nZp * 1.15 + upCard * 0.95 + upDiag * 0.65 + up2;
         }
         const ao = clamp(1.0 - Math.max(0, occWeighted - 1.8) * 0.068, 0.44, 1.0);
 
@@ -397,23 +464,23 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
         normAo[p + 2] = clamp(Math.round((gz * 0.5 + 0.5) * 255), 0, 255);
         normAo[p + 3] = clamp(Math.round(ao * 255), 0, 255);
 
-        if (!opts.explicitEmissive && solid && !interior) {
-          isSurf[idx] = 1;
+        if (autoEmis && solid && !interior) {
+          isSurf![idx] = 1;
           surfCount++;
           const key = (rgba[p] << 16) | (rgba[p + 1] << 8) | rgba[p + 2];
-          colorCounts.set(key, (colorCounts.get(key) ?? 0) + 1);
+          colorCounts!.set(key, (colorCounts!.get(key) ?? 0) + 1);
         }
       }
     }
   }
 
-  if (!opts.explicitEmissive && surfCount > 0) {
+  if (autoEmis && surfCount > 0) {
     const dominant = new Set<number>();
-    for (const [k, c] of colorCounts.entries()) {
+    for (const [k, c] of colorCounts!.entries()) {
       if (c / surfCount > 0.14) dominant.add(k);
     }
     for (let i = 0; i < total; i++) {
-      if (!isSurf[i]) continue;
+      if (!isSurf![i]) continue;
       const p = i * 4;
       const key = (rgba[p] << 16) | (rgba[p + 1] << 8) | rgba[p + 2];
       if (dominant.has(key)) continue;
