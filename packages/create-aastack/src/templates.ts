@@ -20,7 +20,7 @@ export interface ScaffoldOptions {
   name: string;
   /** Starter template preset (default "unstack-arcade"). */
   template?: ScaffoldTemplate;
-  /** Semver range for @aastack/* packages (default "^0.2.0"). */
+  /** Semver range for @aastack/* packages (default "^0.3.0"). */
   engineVersion?: string;
   /** Include @aastack/devtools dependency and F3 overlay hook in dev mode (default true). */
   includeDevtools?: boolean;
@@ -37,7 +37,7 @@ export interface EjectOptions {
   gameSource?: string;
   /** Optional BlueprintSpec[] or asset manifest JSON (object/array or string) saved to src/assets.json. */
   assetsJson?: unknown;
-  /** Semver range for @aastack/* packages (default "^0.2.0"). */
+  /** Semver range for @aastack/* packages (default "^0.3.0"). */
   engineVersion?: string;
   /** Include @aastack/devtools dependency and F3 overlay hook in dev mode (default true). */
   includeDevtools?: boolean;
@@ -45,7 +45,7 @@ export interface EjectOptions {
   includeMcpConfig?: boolean;
 }
 
-const DEFAULT_ENGINE_VERSION = "^0.2.0";
+const DEFAULT_ENGINE_VERSION = "^0.3.0";
 
 /** Normalize any user-provided string into a valid lowercase npm package name. */
 export function normalizePackageName(raw: string): string {

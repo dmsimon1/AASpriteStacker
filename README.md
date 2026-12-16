@@ -1,98 +1,107 @@
 # AASpriteStacker (`@aastack/*`)
 
-> **The first fully anti-aliased sprite-stacking engine SDK for WebGL2 — 2.5D isometric & oblique to full 6-DOF.**  
-> Zero polygons. Zero runtime dependencies. Hardware-instanced OBB batching (`64×` cars in `1` draw call), first-class 2:1 isometric / true isometric / classic oblique cameras, premultiplied transparent overlay support, multi-model MagicaVoxel `.vox` scene graphs, multi-frame sprite-stack animation, tree-shakeable `@aastack/core/terrain` (`23.9 KB` gz core / `29.8 KB` gz full 6-DOF flight demo), ready-to-open Godot 4 project & Unity URP UPM package, and optional MCP co-editing.
+> **The AI-native, zero-dependency, anti-aliased sprite-stacking game engine for WebGL2, 2.5D isometric, and full 6-DOF.**  
+> Zero triangle meshes. Zero runtime dependencies across all 10 workspaces. Fixed-timestep headless runtime (`createGameApp`), swept CCD physics & 1-draw-call Center-of-Mass Sprite Un-Stacking (`@aastack/kernel`), continuous `R16F` SDFs & periodic wrapped UVs (`@aastack/geofield`), opt-in `F3` DevTools (`@aastack/devtools`), `npm create aastack@latest` scaffolder, native codecs for Google Gemini 4 Interactions / OpenAI Responses / Anthropic / Ollama (`@aastack/ai`), official Google Antigravity Plugin + SEP-1865 Live Viewport MCP App (`@aastack/mcp`), and deterministic `AASprite-Bench` (`@aastack/bench`).
 
+[![Release: v0.3.0](https://img.shields.io/badge/Release-v0.3.0-00d4ff.svg)](https://github.com/dmsimon1/AASpriteStacker/releases/tag/v0.3.0)
 [![Website: aasprite.com](https://img.shields.io/badge/Website-aasprite.com-38bdf8.svg)](https://aasprite.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![WebGL2 ES 3.00](https://img.shields.io/badge/Renderer-WebGL2%20ES%203.00-0ea5e9.svg)](docs/architecture.md)
 [![Zero Runtime Deps](https://img.shields.io/badge/Runtime%20Deps-0-22c55e.svg)](packages/core/package.json)
 
-![SkyStack 6-DOF Flight Demo in 8-Bit AA Mode](docs/assets/skystack-chase-8bit.png)
+![Tokyo Un-Stacking Micro-Voxel City Showcase (v0.3.0)](docs/assets/unstack-preview.png)
 
-*Flagship [`SkyStack`](examples/flight-6dof/README.md) 6-DOF flight demo running in default **`arcade-8bit`** mode at a locked **`60 fps` (`~5 ms` hardware GPU time, `38–40` draw calls, `1.5×` Retina DPR)** — swept-wing fighter jet with fiery dual plumes, 3-tone billowing clouds, indigo cloud shadows, terraced islands with clustered 8-bit trees, and razor-crisp shoreline surf foam — rendered with zero triangle meshes.*
+*Flagship `v0.3.0` showcase [**Tokyo Un-Stacking**](examples/unstack-city/) running live at [aasprite.com/unstack/](https://aasprite.com/unstack/) in **`miniature-daylight`** style: 27 micro-voxel Japanese city assets (up to `52x44x92`), exact OBB collision recoil & sparks, reactive braking traffic, Rescue Helicopter GPU `ForceField` foliage downwash, and 1-draw-call Center-of-Mass thin-sheet building un-stacking.*
 
 ---
 
 ## Why AASpriteStacker?
 
-Traditional sprite stacking breaks under rotation and perspective:
+Traditional sprite stacking breaks under rotation, perspective, physics, and multi-turn AI workflows:
 
-| Failure Mode in Classic Sprite Stacking | How AASpriteStacker Solves It |
+| Failure Mode in Classic Sprite Stacking | How AASpriteStacker (`v0.3.0`) Solves It |
 | --- | --- |
-| **Pixel crawl & 1px post dropout** on non-cardinal rotations | **Ray-first 3D Voxel DDA & 3D SDF Sphere Tracing** with `1×/4×/8×` Rotated Grid Supersampling (**RGSS**) |
-| **Vertical-wall alpha buildup** (`1 - (1 - α)^N → 1`) & black halos from bilinear filtering | **Linear-light occlusion** + **3D RGB Edge Dilation** (bleeding surface RGB into adjacent transparent neighbors) |
-| **Jagged 1px 4-neighbor outlines** that pop during motion | **Object-ID-aware 4-pass 2D Jump Flooding Algorithm (JFA)** SDF outlines in standard `RGBA8` textures (zero float-FBO extensions required) |
-| **Breaks completely under 6-DOF pitch, roll, or flying inside clouds** | **12-triangle OBB proxy volumes** with back-face culling and exact `gl_FragDepth` occlusion across terrain, clouds, actors, and 3D contrails |
-| **Loss of 8-bit punch & palette vibrance** when smoothing edges | First-class live **`RenderStyle` softswitch**: `"arcade-8bit"` (default), `"hd-2d"`, `"smooth-toy"`, `"retro-raw"` |
-| **Hard for LLMs/agents to inspect, edit, or iterate on** | **6 first-principles iterative hooks**: patchable `SceneIR` + undo/redo, deterministic clock + `snapshot`/`restore`, hashed asset hot-swap, semantic sockets, `getStats`/`captureDataUrl`, and 1:1 CPU/GPU spatial queries |
+| **Pixel crawl & 1px post dropout** on non-cardinal rotations | **Ray-first 3D Voxel DDA & Continuous `R16F` SDF Sphere Tracing** with `1x/2x/4x/8x` Rotated Grid Supersampling (**RGSS**) |
+| **Vertical-wall alpha buildup** & black bilinear halos | **Linear-light occlusion** + **3D RGB Edge Dilation** + premultiplied transparent overlay mode (`background: "transparent"`) |
+| **Jagged 1px 4-neighbor outlines** that pop during motion | **Object-ID-aware 4-pass 2D Jump Flooding Algorithm (JFA)** SDF outlines in standard `RGBA8` textures (mobile-safe, zero float-FBO extensions) |
+| **Breaks under 6-DOF pitch, roll, or flying inside clouds** | **12-triangle instanced OBB proxy volumes** with back-face culling, `DEPTH_COMPONENT24`, and exact `gl_FragDepth` interleaving |
+| **Toy demos without real gameplay foundations** | Complete zero-DOM game runtime (`@aastack/core/sim|input|audio|save|viewport|assets|worker|ui`) + `@aastack/kernel` swept CCD physics, `unstackEntity()`, zero-GC A*/FlowField nav, and opt-in `F3` `@aastack/devtools` |
+| **Hard for frontier models & coding agents to iterate on** | Native `@aastack/ai` codecs (**Gemini 4 Interactions**, **OpenAI Responses strict**, **Anthropic cached**, **Ollama + ASCII radar**), official **Google Antigravity Plugin**, SEP-1865 **Live Viewport MCP App** (`ui://aastack/viewport.html`), headless `aastack_simulate_playtest`, and deterministic **`AASprite-Bench`** |
 
 ![4-View Anti-Aliased Carving Comparison](docs/assets/cottage-aa-comparison.png)
 
-*Left to right: Legacy nearest-neighbor `1×` stack vs. **AA Crisp Voxel DDA (`4×` RGSS)** vs. **AA Smooth 3D SDF (`4×` RGSS)** — reducing 1° temporal rotation shimmer RMS by **50.3%** and **58.0%** respectively.*
+*Left to right: Legacy nearest-neighbor `1x` stack vs. **AA Crisp Voxel DDA (`4x` RGSS)** vs. **AA Smooth 3D SDF (`4x` RGSS)**, reducing 1-degree temporal rotation shimmer RMS by **50.3%** and **58.0%** respectively.*
 
 ---
 
-## Live `RenderStyle` Softswitch
+## Live `RenderStyle` Softswitch (5 Styles)
 
 Switch the entire art direction in one atomic patch without rebuilding assets or reloading shaders:
 
 ```ts
-world.applyPatch([{ op: "set", path: "style", value: "arcade-8bit" }]);
+world.applyPatch([{ op: "set", path: "style", value: "miniature-daylight" }]);
 ```
 
 | Style | Visual Character | Geometry & Sampling |
 | --- | --- | --- |
-| **`"arcade-8bit"`** *(default)* | Vibrant 8/16-bit color punch: derivative-width (`fwidth`) crisp ocean/beach/meadow bands, deep royal-indigo cloud shadows, tight hue-shifted cel steps, clustered 8-bit trees, subtle vibrance boost | Crisp Voxel DDA + `4×/8×` RGSS AA + smooth JFA outlines |
-| **`"hd-2d"`** | Atmospheric HD-2D look: softer horizon haze, gentler hemisphere & penumbra lighting, broader cel ramp | Crisp Voxel DDA + `4×/8×` RGSS AA + smooth JFA outlines |
-| **`"smooth-toy"`** | Sculpted miniature / vinyl-toy aesthetic with curved beveled silhouettes and continuous normals | Continuous 3D SDF Sphere Tracing + `4×/8×` RGSS AA |
-| **`"retro-raw"`** | Authentic low-res `1×` nearest-neighbor pixel look — ideal for classic purists or live A/B comparison | `1×` quantized voxel raycast + classic 4-neighbor outlines |
+| **`"arcade-8bit"`** *(default)* | Vibrant 8/16-bit color punch: derivative-width (`fwidth`) crisp ocean/beach/meadow bands, deep royal-indigo cloud shadows, tight hue-shifted cel steps, subtle vibrance boost | Crisp Voxel DDA + `4x/8x` RGSS AA + smooth JFA outlines |
+| **`"hd-2d"`** | Atmospheric HD-2D look: softer horizon haze, gentler hemisphere & penumbra lighting, broader cel ramp | Crisp Voxel DDA + `4x/8x` RGSS AA + smooth JFA outlines |
+| **`"smooth-toy"`** | Sculpted miniature / vinyl-toy aesthetic with curved beveled silhouettes, `R16F` continuous SDFs, and periodic wrapped surface UVs | Continuous 3D SDF Sphere Tracing (`1x` amortized shading) + `4x/8x` RGSS AA |
+| **`"retro-raw"`** | Authentic low-res `1x` nearest-neighbor pixel look for classic purists or live A/B split curtain comparisons | `1x` quantized voxel raycast + classic 4-neighbor outlines |
+| **`"miniature-daylight"`** *(new in v0.3)* | Sunlit miniature Japanese diorama look: crisp dark ink silhouettes, bright pastel masonry & foliage, soft ambient contact shading | Crisp Voxel DDA + `4x/8x` RGSS AA + thin ink JFA outlines |
 
 ---
 
-## Monorepo Layout
+## Monorepo Layout (10 Zero-Dep Packages + Antigravity Plugin)
 
 ```text
 packages/
-  core/        # @aastack/core      — Zero-dep WebGL2 instanced AA engine, transparent overlay, multi-model .vox, animation, @aastack/core/terrain
-  blueprint/   # @aastack/blueprint — Declarative JSON/TS Voxel+3D SDF CSG compiler & presets (Car, Cottage, FighterJet, Clouds, SkyGate)
-  bridge/      # @aastack/bridge    — Isomorphic JSON Schemas, 3D geometric linter, vendor-neutral tool dispatcher & browser dev bridge
-  mcp/         # @aastack/mcp       — Stdio MCP server + zero-dep localhost RFC 6455 WS relay for frontier coding agents
+  core/           # @aastack/core         : WebGL2 instanced AA renderer, RenderStyle (5), aSliceBend, sim, input, audio, save, viewport, assets, worker, ui, terrain
+  kernel/         # @aastack/kernel       : Pure zero-DOM swept CCD PhysicsWorld, moveAndSlide, ForceField, Center-of-Mass unstackEntity, NavGrid A*, FlowField, steering, FSM/BT
+  blueprint/      # @aastack/blueprint    : Declarative JSON/TS Voxel + 3D SDF CSG compiler & built-in presets
+  geofield/       # @aastack/geofield     : Blender Geometry Nodes-inspired continuous R16F SDF engine, periodic wrapped UVs, 4x4x4 narrow-band compiler
+  devtools/       # @aastack/devtools     : Opt-in (0 KB in prod) F3 ProfilerHud, 1-draw-call WebGL2 gl.LINES 3D Wireframe, 10s TimeScrubber, CrashOverlay AI Debug Bundle
+  create-aastack/ # create-aastack        : Zero-dep Vite + TypeScript CLI scaffolder (4 templates) + pure browser 1-click ejectSceneToProjectFiles()
+  bridge/         # @aastack/bridge       : Draft 2020-12 schemas, compileStrictSchema (Gemini/OpenAI/Anthropic/Ollama), 3D geometric linter, tool dispatcher & WS browser client
+  ai/             # @aastack/ai           : Zero-dep multi-provider codecs (Gemini 4 Interactions, OpenAI Responses strict, Anthropic cached, Ollama + ASCII radar) & createAgentDriver
+  mcp/            # @aastack/mcp          : Stdio MCP server + aastackd Streamable HTTP daemon + SEP-1865 Live Viewport MCP App (ui://aastack/viewport.html) + loopback WS relay
+  bench/          # @aastack/bench        : AASprite-Bench Stage-1 deterministic headless benchmark suite (6 benchmarks, 50 assertions, ~2,657x realtime)
+plugins/
+  antigravity-aasprite/                   # Official publishable Google Antigravity plugin (plugin.json, mcp_config.json, rules/AGENTS.md, skills/aasprite-game-dev/SKILL.md)
 examples/
-  minimal-2d/  # Interactive 2.5D Isometric / Oblique transparent-overlay starter + 64× Instanced crowd toggle (/iso/)
-  flight-6dof/ # Flagship "SkyStack" 6-DOF Overhead/Chase/Cockpit flight sandbox (desktop + mobile, 29.8 KB gz initial load)
+  unstack-city/   # Flagship v0.3.0 Tokyo Un-Stacking micro-voxel city showcase (/unstack/)
+  geofield-showcase/ # AA-GeoField dual-world continuous R16F SDF & wrapped UVs showcase (/geofield/)
+  flight-6dof/    # SkyStack 6-DOF Overhead/Chase/Cockpit flight sandbox (29.8 KB gz initial load, /play/)
+  minimal-2d/     # 2.5D Isometric / Oblique transparent-overlay starter + 64x Instanced toggle (/iso/)
+  airwolf-city/   # 28-slice articulated helicopter + midnight pixel city + volumetric searchlight (/heli/)
+  xmas-mainstreet/# HD-2D micro-voxel winter village diorama + 132-slice Clocktower (/xmas/)
+  normandy-aa/    # Normandy 1944 Deferred AA + 6-DOF Spitfire (/normandy/)
 shaders/
-  godot4/      # Ready-to-open Godot 4.3 project (project.godot, main.tscn, aa_sprite_stack.gdshader + sample strips)
-  unity-urp/   # Unity UPM Git package (?path=/shaders/unity-urp — AASpriteStack.shader, MaterialPropertyBlock controller & samples)
-site/          # Zero-framework static site for aasprite.com (live A/B loupe hero, /primer/, /iso/, /play/, /studio/, /docs/)
+  godot4/         # Ready-to-open Godot 4.3 project (project.godot, main.tscn, aa_sprite_stack.gdshader + sample strips)
+  unity-urp/      # Unity UPM Git package (?path=/shaders/unity-urp : AASpriteStack.shader, MaterialPropertyBlock controller & samples)
+site/             # Zero-framework static site for aasprite.com (live A/B loupe hero, /unstack/, /geofield/, /primer/, /iso/, /play/, /studio/, /docs/)
 skills/
-  aa-sprite-stacking/
-    SKILL.md                        # Agent skill instructions for 4-view carving & look-dev
-    references/engines.md           # Single-draw-call shader notes for Godot 4, Unity URP, WebGL2, Canvas 2D
-    scripts/aa_views_to_slices.py   # Soft visual-hull + 3D SDF carver + Python RGSS renderer
-    scripts/viewer.html             # Zero-install Browser Look-Dev & A/B AA Studio (.vox + slices.png drag-and-drop)
-docs/
-  architecture.md                   # Deep dive: math, 3D EDT, 4-pass WebGL2 pipeline, RenderStyle, AA quality softswitch
-  getting-started.md                # Complete developer handbook, drop-in transparent overlay, & all 4 asset pipelines
-  api-reference.md                  # Full API docs for @aastack/core, @aastack/blueprint, @aastack/bridge, @aastack/mcp
-  flight-demo.md                    # Walkthrough of the SkyStack 6-DOF flight demo & ?bridge=1 co-editing
-  ai-integration.md                 # Live MCP bridge, 3D geometric linter, 2×2 visual capture & security boundaries
-tests/
-  core.test.mjs                     # 6-DOF math, Blueprint CSG, .vox & strip loaders, SceneIR, undo/redo, 3D voxel raycast
-  bridge.test.mjs                   # JSON Schema validators, vendor adapters, 3D geometric linter, security boundaries
-  mcp-bridge.test.mjs               # End-to-end Leader+Follower @aastack/mcp <-> WS Relay <-> Browser Bridge test
-  test_aa_stacker.py                # Python AA carving suite (0.00px cardinal wobble, 1px post persistence, shimmer RMS)
+  aa-sprite-stacking/                     # Python 4-view soft visual-hull + 3D SDF carver CLI & zero-install Browser Look-Dev Studio (viewer.html)
 ```
 
 ---
 
 ## 60-Second Quick Start
 
-### Prerequisites
-- **Node.js `>= 20`** and **npm**
-- *(Optional, for Python 4-view image carving CLI & tests)* **Python `>= 3.11`**
+### Option A: Scaffold a New Vite + TypeScript Game (`create-aastack`)
 
-### 1. Install, Build & Run All Tests
+```bash
+npm create aastack@latest my-voxel-game
+# Templates: unstack-arcade (default) | isometric-rpg | flight-6dof | blank
+cd my-voxel-game
+npm install && npm run dev
+```
+
+Every scaffolded project ships with `createGameApp()`, pure headless `KernelPlugin`, deterministic test harness, `F3` `@aastack/devtools`, and a ready-to-use `.mcp.json` for coding agents.
+
+### Option B: Clone & Run the Full Monorepo
+
+**Prerequisites:** Node.js `>= 20` and npm *(optional: Python `>= 3.11` for 4-view image carving CLI & tests)*.
 
 ```bash
 git clone https://github.com/dmsimon1/AASpriteStacker.git
@@ -101,10 +110,19 @@ cd AASpriteStacker
 npm install
 npm run build
 npm run typecheck
-npm test
+npm test        # 45/45 headless Node tests
+npm run bench   # AASprite-Bench (6/6 deterministic benchmarks, 100/100 score)
+npm run dev:serve
 ```
 
-*(Optional)* Set up the Python 4-view carver virtual environment and run the Python test suite:
+Open in any WebGL2 desktop or mobile browser:
+- **Tokyo Un-Stacking (v0.3.0 Flagship):** `http://127.0.0.1:8765/examples/unstack-city/index.html`
+- **AA-GeoField Continuous SDF Showcase:** `http://127.0.0.1:8765/examples/geofield-showcase/index.html`
+- **SkyStack 6-DOF Flight Demo:** `http://127.0.0.1:8765/examples/flight-6dof/index.html`
+- **Minimal 2.5D Isometric & 64x Instanced Starter:** `http://127.0.0.1:8765/examples/minimal-2d/index.html`
+- **4-View & `.vox` Look-Dev Studio:** `http://127.0.0.1:8765/skills/aa-sprite-stacking/scripts/viewer.html`
+
+*(Optional)* Set up the Python 4-view carver virtual environment and run the Python test suite (`8/8` passing):
 
 ```bash
 python3 -m venv .venv
@@ -112,88 +130,94 @@ python3 -m venv .venv
 npm run test:py
 ```
 
-### 2. Launch the Flagship Demo & Look-Dev Studio
-
-```bash
-npm run dev:serve
-```
-
-Open in any WebGL2 desktop or mobile browser:
-- **Minimal 2.5D Transparent-Overlay Starter:** `http://127.0.0.1:8765/examples/minimal-2d/index.html`
-- **SkyStack 6-DOF Flight Demo:** `http://127.0.0.1:8765/examples/flight-6dof/index.html`
-- **4-View & `.vox` Look-Dev Studio:** `http://127.0.0.1:8765/skills/aa-sprite-stacking/scripts/viewer.html`
-
-### 3. Minimal SDK Example (`@aastack/core` + `@aastack/blueprint`)
+### Minimal Production Game Loop (`createGameApp` + `@aastack/kernel`)
 
 ```ts
-import { AASpriteRenderer, SceneWorld, quatFromYawPitchRoll } from "@aastack/core";
-import { compileBlueprint, createFighterJetBlueprint } from "@aastack/blueprint";
+import { createGameApp, createIsometricCamera, quatFromYawPitchRoll } from "@aastack/core";
+import { compileBlueprint, createCottageBlueprint } from "@aastack/blueprint";
+import { PhysicsWorld, unstackEntity } from "@aastack/kernel/physics";
 
-const canvas = document.querySelector("canvas")!;
-const world = new SceneWorld({ seed: 11 });
-const renderer = new AASpriteRenderer(canvas, { quality: "auto", adaptiveDpr: true });
-
-// Compile a declarative CSG blueprint into GPU-ready 3D textures (RGBA + 3D SDF + normals/AO + emissive)
-world.registerAsset(compileBlueprint(createFighterJetBlueprint("fighter-jet")));
-
-// Mutate scene state via patchable, undoable SceneIR
-world.applyPatch([
-  { op: "set", path: "style", value: "arcade-8bit" },
-  {
-    op: "spawn",
-    entity: {
-      id: "hero",
-      assetId: "fighter-jet",
-      pos: [0, 28, 0],
-      rot: quatFromYawPitchRoll(0, 0, 0),
-      scale: 1.0,
-      outline: true,
-      castShadow: true,
-      tag: "player",
-    },
+const app = createGameApp({
+  canvas: document.querySelector("canvas")!, // Omit canvas to run 100% headless in Node.js!
+  seed: 42,
+  fixedDt: 1 / 60,
+  renderer: { quality: "balanced" },
+  scene: {
+    style: "miniature-daylight",
+    camera: createIsometricCamera({ preset: "dimetric-2to1", target: [0, 2, 0], orthoSize: 16 }),
   },
+});
+
+const physics = new PhysicsWorld();
+const cottage = compileBlueprint(createCottageBlueprint("cottage"));
+app.world.registerAsset(cottage);
+app.world.applyPatch([
+  { op: "spawn", entity: { id: "house-1", assetId: "cottage", pos: [0, 0, 0], rot: quatFromYawPitchRoll(0, 0, 0), scale: 1, outline: true } },
 ]);
 
-function frame(dt: number) {
-  world.stepClock(dt);
-  renderer.render(world);
-  requestAnimationFrame(() => frame(1 / 60));
-}
-frame(1 / 60);
+// Slice the building into thin physical sprite-stack layers in 1 instanced draw call:
+unstackEntity(app.world, physics, "house-1", { sliceCount: 12, impulseDir: [1, 0.25, 0], impulseSpeed: 9 });
+
+app.onFixedUpdate((dt) => physics.step(dt, app.world));
+app.start();
 ```
 
-### 4. Co-Build Live with a Frontier Coding Agent (`@aastack/mcp` + `@aastack/bridge`)
+---
 
-Connect **Antigravity, Claude Code, Cursor, Codex, or Gemini CLI** directly to your running WebGL2 browser canvas for multi-turn visual iteration—no one-shotting required:
+## Frontier AI, Google Antigravity Plugin & Live MCP App
+
+### 1. Google Antigravity Plugin & MCP Coding Agents
+
+Point Google Antigravity to [`plugins/antigravity-aasprite/`](plugins/antigravity-aasprite/), or register `@aastack/mcp` in **Antigravity, Gemini CLI, Claude Code, Cursor, or Codex**:
 
 ```json
 {
   "mcpServers": {
     "aastack": {
-      "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/AASpriteStacker/packages/mcp/dist/server.js"]
+      "command": "npx",
+      "args": ["-y", "@aastack/mcp"]
     }
   }
 }
 ```
 
-Open any app wired with `@aastack/bridge/client` using `?bridge=1`:
+- **SEP-1865 Live Viewport MCP App:** Call `aastack_live_viewport` inside Antigravity to open the interactive `ui://aastack/viewport.html` side pane (zero external URLs, strict CSP compliant).
+- **Headless Deterministic Playtesting:** Call `aastack_simulate_playtest` to run fixed-timestep scripted playtests in pure Node.js and verify transforms, collisions, audio logs, ASCII radar, and bit-exact `checksum`.
+- **2x2 Visual Self-Critique:** Call `aastack_live_capture_views` (`turntable` or `scene`) to return labeled PNG contact sheets directly to your agent's vision encoder.
+- **Streamable HTTP & Local Ollama Proxy:** Run `npx aastackd` to start the loopback-only HTTP daemon (`/health`, `/mcp`, `/proxy/ollama/*` with strict `Origin` `403` protection).
 
-```text
-http://127.0.0.1:8765/examples/flight-6dof/index.html?bridge=1
+![Live 2x2 Contact Sheet Captured via @aastack/mcp](docs/assets/mcp-capture-2x2.png)
+
+### 2. Zero-Dep Frontier Provider SDK (`@aastack/ai`)
+
+Drive live or headless scenes directly from **Google Gemini 4 Interactions API**, **OpenAI Responses API (`strict: true`)**, **Anthropic Messages API (prompt caching)**, or **local Ollama / vLLM / llama.cpp** with one unified loop:
+
+```ts
+import { createAgentDriver } from "@aastack/ai";
+import { createGeminiCodec, GEMINI_MODELS } from "@aastack/ai/gemini";
+import { executeEngineTool } from "@aastack/bridge/tools";
+
+const driver = createAgentDriver({
+  codec: createGeminiCodec({ apiKey: process.env.GEMINI_API_KEY!, model: GEMINI_MODELS.hydrogen }),
+  executeTool: (name, args) => executeEngineTool({ world: app.world, renderer: app.renderer }, name, args),
+});
+await driver.run("Build a sunlit Japanese corner store, lint it, and capture a 2x2 turntable.");
 ```
 
-A subtle **"Agent Live"** pill appears with a live status dot, edit toast, and **1-click `Undo`**. Your agent can now hot-swap blueprints live with zero reload (guarded by the 3D floating-voxel & socket linter), patch `SceneIR`, capture **2×2 labeled PNG contact sheets** directly into its vision encoder, and export clean Git-diffable `.blueprint.json` / `.scene.json` files when you like the result.
+See [`docs/ai-integration.md`](docs/ai-integration.md) and [`llms-full.txt`](llms-full.txt) for complete examples across Gemini 4, OpenAI, Anthropic, and Ollama.
 
-![Live 2×2 Contact Sheet Captured via @aastack/mcp](docs/assets/mcp-capture-2x2.png)
+---
 
-*(Building a custom LLM app or BYOK UI? `@aastack/bridge/schemas` also exports `toGeminiFunctionDeclarations()`, `toAnthropicTools()`, and `toOpenAITools()` over the exact same `executeEngineTool()` contract.)*
+## SkyStack 6-DOF & Other Interactive Showcases
 
-### 5. Bring Your Own Assets (4 Pipelines) or Export Shaders
-- **Declarative JSON/TS CSG Blueprints (`@aastack/blueprint`):** `box`, `sphere`, `ellipsoid`, `capsule`, `wedge`, `torus`, `paint`, `subtract`, `mirrorX`, `emissive`, named `sockets`.
-- **MagicaVoxel `.vox` (`parseVox`)** & **classic `slices.png` strips (`loadSliceStripPixels`)** — zero-dependency browser loaders.
-- **4-View Orthographic PNG Carver CLI:** `.venv/bin/python skills/aa-sprite-stacking/scripts/aa_views_to_slices.py views.png slices.png --slices 36 --sdf sdf.png --preview check.png --html viewer.html`.
-- **Godot 4 & Unity URP:** Copy drop-in single-draw-call RGSS DDA & 3D SDF shaders from [`skills/aa-sprite-stacking/references/engines.md`](skills/aa-sprite-stacking/references/engines.md).
+![SkyStack 6-DOF Flight Demo in 8-Bit AA Mode](docs/assets/skystack-chase-8bit.png)
+
+*Live interactive web showcases at [aasprite.com](https://aasprite.com):*
+- [**Tokyo Un-Stacking (`/unstack/`)**](https://aasprite.com/unstack/): Micro-voxel Japanese city, OBB collision recoil, thin-sheet building un-stacking, reactive traffic, and helicopter GPU downwash.
+- [**AA-GeoField Continuous SDF (`/geofield/`)**](https://aasprite.com/geofield/): Unquantized `R16F` SDFs, periodic wrapped UVs, amortized `1x` shading (`3.4-6.5 ms` Metal GPU), and 46-slice exploded view.
+- [**SkyStack 6-DOF Flight (`/play/`)**](https://aasprite.com/play/): Locked 60 fps (`29.8 KB` gz), Overhead / Chase / Cockpit HUD, live A/B split curtain.
+- [**2.5D Isometric & 64x Instanced (`/iso/`)**](https://aasprite.com/iso/): Premultiplied transparent overlay over Canvas2D tilemap with 64 animated cars in 1 instanced draw call.
+- [**Airwolf Midnight City (`/heli/`)**](https://aasprite.com/heli/), [**Main Street Christmas (`/xmas/`)**](https://aasprite.com/xmas/), [**Normandy 1944 AA (`/normandy/`)**](https://aasprite.com/normandy/), and [**4-View A/B Studio (`/studio/`)**](https://aasprite.com/studio/).
 
 ---
 
@@ -201,45 +225,34 @@ A subtle **"Agent Live"** pill appears with a live status dot, edit toast, and *
 
 | Document | What It Covers |
 | --- | --- |
-| [**Getting Started**](docs/getting-started.md) | Installing workspaces, building your first 6-DOF or 2.5D scene, Blueprint CSG authoring, `.vox` & `slices.png` ingest, 4-view Python carving CLI, mobile touch & `?bridge=1` setup |
-| [**Architecture & How It Works**](docs/architecture.md) | First-principles anti-aliasing math, coordinate spaces, `O(N)` 3D EDT, 4-pass WebGL2 pipeline, 16-bit packed JFA outlines, `RenderStyle` shaders, 1:1 CPU/GPU heightfield, mobile DRS |
-| [**API Reference**](docs/api-reference.md) | Complete TypeScript API for `@aastack/core`, `@aastack/blueprint`, `@aastack/bridge`, and `@aastack/mcp` |
-| [**SkyStack 6-DOF Demo Guide**](docs/flight-demo.md) | Controls, camera rigs, semantic socket attachments, style-aware 16-bit Cockpit HUD, `?bridge=1` co-editing, live `window.__AASTACK__` console scripting, bundle budget |
-| [**AI-First Hooks & Live MCP Bridge**](docs/ai-integration.md) | Live localhost WS relay, 18 MCP tools, 3D floating-voxel & socket linter, 2×2 PNG visual capture, security boundaries, and [`llms-full.txt`](llms-full.txt) |
-| [**Godot 4 & Unity URP Shaders**](skills/aa-sprite-stacking/references/engines.md) | Drop-in single-draw-call RGSS DDA & 3D SDF shaders for external engines |
-| [**Contributing**](CONTRIBUTING.md) | Invariants, dev workflow, testing & visual QA standards, PR checklist |
-| [**Roadmap**](ROADMAP.md) | Completed milestones & final release-prep checklist for `v0.1.0` and `v0.2.0+` |
-
-### Package READMEs
-- [`packages/core/README.md`](packages/core/README.md)
-- [`packages/blueprint/README.md`](packages/blueprint/README.md)
-- [`packages/bridge/README.md`](packages/bridge/README.md)
-- [`packages/mcp/README.md`](packages/mcp/README.md)
-- [`examples/flight-6dof/README.md`](examples/flight-6dof/README.md)
+| [**Getting Started**](docs/getting-started.md) | `create-aastack` CLI, `createGameApp()`, `@aastack/kernel`, Blueprint CSG, `.vox` & `slices.png` ingest, 4-view Python carver, mobile touch & `?bridge=1` |
+| [**Architecture & How It Works**](docs/architecture.md) | First-principles AA math, 3D EDT, 4-pass WebGL2 pipeline, `DEPTH_COMPONENT24`, `aSliceBend`, `RenderStyle` (5 styles), headless-first `@aastack/core/sim` & `@aastack/kernel` |
+| [**AA-GeoField SDF Architecture**](docs/geofield-architecture.md) | Continuous `R16F` SDF fields, periodic wrapped surface UVs, `4x4x4` narrow-band baking, amortized `1x` shading |
+| [**API Reference**](docs/api-reference.md) | Complete TypeScript & MCP API across all 10 `@aastack/*` packages |
+| [**Frontier AI & MCP Guide**](docs/ai-integration.md) | Google Antigravity Plugin, SEP-1865 Live Viewport MCP App, Gemini 4 / OpenAI / Anthropic / Ollama codecs, `aastackd`, `AASprite-Bench`, and [`llms-full.txt`](llms-full.txt) |
+| [**SkyStack 6-DOF Demo Guide**](docs/flight-demo.md) | Controls, camera rigs, semantic sockets, 16-bit Cockpit HUD, `?bridge=1` co-editing |
+| [**Godot 4 & Unity URP Shaders**](skills/aa-sprite-stacking/references/engines.md) | Ready-to-open Godot 4.3 project & Unity URP UPM package (`shaders/godot4/`, `shaders/unity-urp/`) |
+| [**Roadmap**](ROADMAP.md) & [**Changelog**](CHANGELOG.md) | Completed `v0.1.0`-`v0.3.0` milestones and `v0.4.0+` multi-target exporters |
 
 ---
 
-## Verified Benchmarks & Footprint
+## Verified Benchmarks & Footprint (`v0.3.0`)
 
 | Metric | Measured Result |
 | --- | --- |
-| **2.5D Core SDK (`@aastack/core`, tree-shaken)** | `23.9 KB` gzipped (terrain raymarcher tree-shaken via `@aastack/core/terrain`) |
-| **Hardware-Instanced 64× Crowd (`/iso/`)** | **64 animated cars in 1 instanced OBB draw call** (`<= 7` total draw calls including JFA outlines) |
-| **Desktop 6-DOF Demo (`2560×1600`, `8×` RGSS)** | `120 fps` (`0.1 ms` CPU frame time, `~21` frustum-culled + instanced draw calls, `0` WebGL errors) |
-| **Full Demo Initial Load (`examples/flight-6dof`)** | `29.8 KB` gzipped (`0` bytes of dev-bridge/linter loaded unless `?bridge=1` is active; lazy bridge chunk `8.7 KB` gz) |
-| **Temporal Rotation Shimmer (1° delta RMS)** | **−50.3%** in AA Voxel DDA (`4.83 → 2.40`), **−58.0%** in AA Smooth SDF (`4.83 → 2.03`) |
-| **Cardinal Rotation Drift (`0°/90°/180°/270°`)** | `0.00 px` on even-sized voxel sprites |
-| **1px Thin Post Persistence (360° sweep)** | `0` blink/dropout frames in AA modes |
+| **Automated Test Suites** | **45/45** Node tests (`270 ms`) + **8/8** Python AA carving tests + Headless WebGL2 CI smoke suite |
+| **AASprite-Bench Stage 1 (`npm run bench`)** | **6/6 PASS (`100/100` score, `50/50` assertions)** in `~49 ms` wall for `129.75 s` simulated (**`~2,657x` realtime**) |
+| **Center-of-Mass Thin-Sheet Un-Stacking** | **`0.00 m`** vertical ground alignment error (`maxSlabErrorY = 0`) across 8-to-24 sliced layers in 1 instanced draw call |
+| **2.5D Core SDK (`@aastack/core`, tree-shaken)** | `23.9 KB` gzipped (`@aastack/core/terrain` tree-shaken; `@aastack/devtools` `0 KB` in prod) |
+| **Hardware-Instanced 64x Crowd (`/iso/`)** | **64 animated cars in 1 instanced OBB draw call** (`<= 7` total draw calls including JFA outlines) |
+| **AA-GeoField Continuous SDF (`Ultra 8x` Metal)** | `3.4-6.5 ms` GPU frame time via amortized `1x` SDF shading (`7x-11.7x` faster than naive 8x shading) |
+| **Temporal Rotation Shimmer (1-deg delta RMS)** | **-50.3%** in AA Voxel DDA (`4.83 -> 2.40`), **-58.0%** in AA Smooth SDF (`4.83 -> 2.03`), `0.00 px` cardinal drift, `0` 1px post dropouts |
 
 ---
 
 ## Contributing & Community
 
-Contributions are warmly welcome! Please read:
-- [Contributing Guide](CONTRIBUTING.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Security Policy](SECURITY.md)
-- [Changelog](CHANGELOG.md)
+Contributions are welcome! Please read [Contributing](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), [Security Policy](SECURITY.md), and [Changelog](CHANGELOG.md).
 
 ## License
 

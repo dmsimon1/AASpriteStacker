@@ -4,6 +4,50 @@ All notable changes to **AASpriteStacker** (`@aastack/*`) are documented in this
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `0.1.0`.
 
+## [0.3.0] - 2026-12-16
+
+### Added
+- **Production Game Engine Runtime (`@aastack/core` Subpaths, Zero Runtime Dependencies):**
+  - **`@aastack/core/sim` (`createGameApp`):** Pure zero-DOM fixed-timestep accumulator (`1/60s` default, configurable `fixedDt` and `maxSubSteps`), deterministic `Mulberry32` PRNG (`app.rng`), `app.checksum()` state verification hash, typed `EventBus`, `EntityStore` (`tags`, `components`, `groups`), `TweenManager` + `Spring` + `Spring3` + `CameraRig`, `SceneRouter`, `Plugin` lifecycle, and `app.stepFixed(n)` headless execution (enforced by `tsconfig.headless.json`).
+  - **`@aastack/core/input` (`InputManager`):** Semantic action bindings across keyboard, gamepad, pointer, and virtual touch stick with action buffering, coyote time, programmatic `injectAction()`, and deterministic `InputRecorder` / `InputReplayer`.
+  - **`@aastack/core/audio` (`AudioEngine`):** Lazy WebAudio procedural synthesizer with category mixer (`sfx`, `music`, `ambient`, `ui`), spatial 3D distance and panning attenuation, Safari/iOS unlock handling, and headless `AudioSpy`.
+  - **`@aastack/core/save` (`SaveSystem`):** Tiered `IndexedDB -> localStorage -> Memory` persistence (Safari private-mode safe), FNV-1a checksum integrity verification with automatic `:__bak` rotating backup recovery, sequential schema migrations, settings, high scores, binary replays, JSON export/import, and `pagehide` flush.
+  - **`@aastack/core/viewport`, `@aastack/core/assets`, `@aastack/core/worker`, `@aastack/core/ui`:** DPR-aware `ResizeObserver` viewport controller with `visibilitychange` + `content-visibility` auto-pause, concurrent async `AssetPipeline` loader/cache, optional off-main-thread `SimWorker` protocol, and `OverlayRoot` + `projectWorldPoint()` world-to-screen HUD helpers.
+- **Headless Physics, Sprite Un-Stacking & Navigation Kernel (`@aastack/kernel`):**
+  - Pure zero-DOM ES2022 package (`@aastack/kernel`, `@aastack/kernel/physics`, `@aastack/kernel/nav`).
+  - **`PhysicsWorld`:** Spatial-hash broadphase, AABB / OBB / Sphere / Capsule colliders, swept Continuous Collision Detection (`sweepShape`), stair and curb `moveAndSlide()` step-up, `raycast()`, `overlapSphere()`, trigger volumes, and GPU-synchronized `ForceField` (rotor downwash, wind gusts, radial shockwaves).
+  - **1-Draw-Call Center-of-Mass Thin-Sheet Sprite Un-Stacking (`unstackEntity`):** Slices any `VolumeAsset` into `8..24` rigid thin-sheet slabs rendered via GPU `sliceClip` (`[zMin, zMax]`), with exact Center-of-Mass vertical grounding (`sliceComOffsetY`, `maxSlabErrorY = 0`) so tumbling slabs rest flush on the street and pile naturally.
+  - **Navigation & AI Steering (`@aastack/kernel/nav`):** `NavGrid` with `bakeFromPhysics()`, zero-GC typed-array binary-heap A* (`findPath`) + supercover DDA line-of-sight smoothing (`smoothPath`, `hasLineOfSight`), O(1)-lookup Dijkstra `FlowField` for crowds, steering and flocking behaviors (`seek`, `flee`, `arrive`, `wander`, `separate`, `align`, `cohere`, `avoidObstacles`), and serializable `StateMachine` & `BehaviorTree`.
+- **Renderer Upgrades (`@aastack/core`):**
+  - Added 5th `RenderStyle`: **`"miniature-daylight"`** (`uStyle = 4`) tuned for sunlit miniature diorama clarity, crisp dark ink outlines, vibrant masonry/foliage contrast, and soft contact shadows.
+  - Added `aSliceBend` vertex attribute (location `15`) for zero-extra-draw-call GPU foliage and structure bending under `ForceField` downwash and wind.
+  - Upgraded scene depth attachment to explicit `DEPTH_COMPONENT24` and added extensible `renderer.registerWorldPass()` and `renderer.registerPostPass()` hooks.
+- **Opt-In Runtime DevTools (`@aastack/devtools`):**
+  - `0 KB` overhead in production unless mounted. Includes `F3` `ProfilerHud`, single-draw-call WebGL2 `gl.LINES` 3D Wireframe `WorldPass` (colliders, triggers, force fields, nav paths), 10-second circular binary `TimeScrubber`, and native `<dialog>` `CrashOverlay` with 1-click Copy AI Debug Bundle (`buildAiDebugBundle()`).
+- **Zero-Dep Project Scaffolder & 1-Click Browser Eject (`create-aastack`):**
+  - CLI (`npm create aastack@latest <name>`) generating standalone Vite + TypeScript projects across 4 templates (`unstack-arcade`, `isometric-rpg`, `flight-6dof`, `blank`) with pre-wired `@aastack/devtools` and `.mcp.json`.
+  - Pure browser-safe `ejectSceneToProjectFiles()` (`create-aastack/templates`) for 1-click ejection from web studios.
+- **Frontier Multi-Provider AI Codecs (`@aastack/ai` & `@aastack/bridge`):**
+  - Zero-dependency `@aastack/ai` package with unified `createAgentDriver()` multi-turn loop and provider-native codecs:
+    - `@aastack/ai/gemini`: Google Gemini Interactions API (`POST /v1/interactions`, `@google/genai >= 3.8.0` wire protocol) targeting Gemini 4 (`gemini-4-hydrogen` default, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`) with `previous_interaction_id` chaining and multimodal `function_result` PNG blocks.
+    - `@aastack/ai/openai`: OpenAI Responses API with recursive `strict: true` schemas (`additionalProperties: false`) and `previous_response_id` chaining.
+    - `@aastack/ai/anthropic`: Anthropic Messages API with `cache_control: { type: "ephemeral" }` caching and native `tool_result` image blocks.
+    - `@aastack/ai/ollama`: Local Ollama, vLLM, and llama.cpp OpenAI-compatible runtime with compact token-budget schemas and `vision: false` default paired with `@aastack/ai/radar` (`renderAsciiRadar()`).
+  - Added `compileStrictSchema()`, `toGeminiInteractionsTools()`, `toOpenAIResponsesTools()`, and `toAnthropicCachedTools()` in `@aastack/bridge/schemas`.
+- **MCP v0.3, `aastackd` Daemon, SEP-1865 Live Viewport App & Google Antigravity Plugin (`@aastack/mcp`, `plugins/antigravity-aasprite/`):**
+  - Added loopback-only Streamable HTTP daemon (`aastackd`) exposing `/health`, `/mcp`, and `/proxy/ollama/*` with strict loopback `Origin` `403` enforcement.
+  - Added MCP `resources/list` + `resources/read`, `aastack_simulate_playtest` deterministic headless verifier, `aastack_scaffold_project`, and the interactive SEP-1865 **AASprite Live Viewport** MCP App (`aastack_live_viewport`, `ui://aastack/viewport.html`, `text/html;profile=mcp-app`, zero external URLs, strict CSP compliant).
+  - Shipped official publishable Google Antigravity plugin bundle in `plugins/antigravity-aasprite/` (`plugin.json`, `mcp_config.json`, `assets/logo.svg`, `rules/AGENTS.md`, `skills/aasprite-game-dev/SKILL.md`, `README.md`).
+- **Headless Benchmark Suite (`@aastack/bench` / `AASprite-Bench`):**
+  - 6 deterministic Stage-1 benchmarks (`microvoxel-sculpt-lint`, `physics-ccd-stepup`, `sprite-unstack-com`, `crowd-flowfield-nav`, `deterministic-replay-save`, `scaffold-and-tool-dispatch`) running via `npm run bench` (`100/100` score, `50/50` assertions, `~2,657x` realtime speedup, deterministic `suiteChecksum`).
+- **Tokyo Un-Stacking Micro-Voxel City Showcase (`examples/unstack-city/` & `/unstack/`):**
+  - Interactive sunlit Japanese city diorama rendered in `miniature-daylight` style with 27 bespoke micro-voxel assets (up to `52x44x92`), procedural `CITY_GROUND_FS` asphalt/crosswalk/tactile-paving/canal shader, exact `circleVsObb` collision solver, chassis wall-sliding, armored blade recoil + sparks + building structural shudder + `"NEED LvX"` callouts, 35ms micro hit-stop, chain-reaction knock-ons, rubble plowing, reactive braking/honking traffic, 8-to-24 slice thin-sheet building un-stacking, and Rescue Helicopter GPU `ForceField` foliage downwash.
+
+### Fixed
+- **MCP Workspace Root & Bundled Spec (`@aastack/mcp`):** Updated `resolveWorkspaceRoot()` to prefer `AASTACK_WORKSPACE_ROOT || process.cwd()` and read the bundled `dist/llms-full.txt` so `npx @aastack/mcp` works outside a monorepo checkout.
+- **Center-of-Mass Thin-Sheet Slab Grounding (`@aastack/kernel/physics`):** Backported `sliceComOffsetY` into `unstackEntity()` and `PhysicsWorld.step()` so un-stacked `sliceClip` slabs align cleanly with their physical box centers (`maxSlabErrorY = 0`).
+- **Canonical Lowercase Docs Path:** Consolidated `docs/ai-integration.md` to lowercase so Linux CI and static site generation match macOS identically.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
