@@ -11,6 +11,7 @@
 
 import { computeCameraViewProj } from "./camera.js";
 import {
+  clamp,
   extractFrustumPlanes,
   mat4Invert,
   mat4Mul,
@@ -42,10 +43,55 @@ import type {
   QualityTier,
   RGB,
   RenderStyle,
+  RendererErrorEvent,
+  Vec3,
   VolumeAsset,
 } from "./types.js";
 
 export type InstanceBatchingMode = "auto" | "aggressive" | "off";
+
+export type WorldPassStage = "beforeEntities" | "afterEntities" | "afterRibbons";
+
+export interface WorldPassContext {
+  gl: WebGL2RenderingContext;
+  width: number;
+  height: number;
+  viewProj: Float32Array;
+  invViewProj: Float32Array;
+  world: SceneWorld;
+  time: number;
+  dt: number;
+}
+
+export interface WorldPass {
+  id: string;
+  stage: WorldPassStage;
+  enabled?: boolean;
+  render(ctx: WorldPassContext): void;
+  onContextRestored?(gl: WebGL2RenderingContext): void;
+  dispose?(gl: WebGL2RenderingContext): void;
+}
+
+export interface PostPassContext {
+  gl: WebGL2RenderingContext;
+  width: number;
+  height: number;
+  colorTex: WebGLTexture;
+  auxTex: WebGLTexture;
+  depthTex: WebGLTexture;
+  time: number;
+  dt: number;
+  quadVao: WebGLVertexArrayObject;
+  drawFullscreenQuad: () => void;
+}
+
+export interface PostPass {
+  id: string;
+  enabled?: boolean;
+  render(ctx: PostPassContext): void;
+  onContextRestored?(gl: WebGL2RenderingContext): void;
+  dispose?(gl: WebGL2RenderingContext): void;
+}
 
 export interface RendererOptions {
   quality?: QualityTier;
@@ -79,12 +125,17 @@ interface CompiledProg {
 
 interface GpuAssetTex {
   hash: string;
+  w: number;
+  l: number;
+  h: number;
   albedo: WebGLTexture;
   sdf: WebGLTexture | null;
   sdfIsFloat: boolean;
   norm: WebGLTexture | null;
   emis: WebGLTexture;
+  emisHasMat: boolean;
   uv: WebGLTexture | null;
+  bytes: number;
 }
 
 interface VisibleSlot {
@@ -106,7 +157,21 @@ function styleToInt(s: RenderStyle): number {
   if (s === "hd-2d") return 1;
   if (s === "smooth-toy") return 2;
   if (s === "retro-raw") return 3;
+  if (s === "miniature-daylight") return 4;
   return 0; // arcade-8bit
+}
+
+function entityMaxScale(scale: number | Vec3): number {
+  if (typeof scale === "number") return Math.abs(scale);
+  return Math.max(Math.abs(scale[0]), Math.abs(scale[1]), Math.abs(scale[2]));
+}
+
+function packTint21(tint?: [number, number, number, number]): number {
+  if (!tint) return 2097151; // 127 | (127 << 7) | (127 << 14) -> exact white (1, 1, 1)
+  const r7 = Math.round((clamp(tint[0], 0, 255) * 127) / 255);
+  const g7 = Math.round((clamp(tint[1], 0, 255) * 127) / 255);
+  const b7 = Math.round((clamp(tint[2], 0, 255) * 127) / 255);
+  return r7 | (g7 << 7) | (b7 << 14);
 }
 
 function defaultAAModeForStyle(s: RenderStyle, fallback: AAMode): AAMode {
@@ -141,10 +206,11 @@ const UNIT_CUBE_INDICES = new Uint16Array([
   3, 7, 6, 3, 6, 2, // +Y
 ]);
 
-// 55 float32 values = 220 bytes per instanced entity OBB:
-// 16 voxToClip + 16 clipToVox + 9 normMat + 4 sunAndScale + 4 meta + 4 flags + 2 sliceClip
-const INSTANCE_FLOATS = 55;
+// 57 float32 values = 228 bytes per instanced entity OBB:
+// 16 voxToClip + 16 clipToVox + 9 normMat + 4 sunAndScale + 4 meta + 4 packedFlags + 4 sliceBend
+const INSTANCE_FLOATS = 57;
 const INSTANCE_STRIDE = INSTANCE_FLOATS * 4;
+const DRS_STEPS = [1.0, 0.88, 0.78, 0.68] as const;
 
 export class AASpriteRenderer {
   public readonly canvas: HTMLCanvasElement;
@@ -161,6 +227,16 @@ export class AASpriteRenderer {
   private adaptiveDpr: boolean;
   private maxDpr: number;
   private drsScale = 1.0;
+  private drsStepIdx = 0;
+  private drsHighFrames = 0;
+  private drsLowFrames = 0;
+
+  private worldPasses: WorldPass[] = [];
+  private postPasses: PostPass[] = [];
+  private contextListeners: Array<(ev: "lost" | "restored") => void> = [];
+  private errorListeners: Array<(err: RendererErrorEvent) => void> = [];
+  private fboBytes = 0;
+  private assetBytes = 0;
 
   private progs!: {
     studioBg: CompiledProg | null;
@@ -214,13 +290,17 @@ export class AASpriteRenderer {
     scene: null as WebGLFramebuffer | null,
     color: null as WebGLTexture | null,
     aux: null as WebGLTexture | null,
-    depth: null as WebGLRenderbuffer | null,
+    depth: null as WebGLTexture | null,
     jfaA: null as WebGLFramebuffer | null,
     jfaB: null as WebGLFramebuffer | null,
     seedA: null as WebGLTexture | null,
     seedB: null as WebGLTexture | null,
     overdrawFbo: null as WebGLFramebuffer | null,
     overdrawTex: null as WebGLTexture | null,
+    postFboA: null as WebGLFramebuffer | null,
+    postTexA: null as WebGLTexture | null,
+    postFboB: null as WebGLFramebuffer | null,
+    postTexB: null as WebGLTexture | null,
   };
 
   private timerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null;
@@ -273,9 +353,13 @@ export class AASpriteRenderer {
       e.preventDefault();
       this.ready = false;
       this.activeTimerQueries.length = 0;
+      this.emitError({ code: "context-lost", message: "WebGL2 context lost." });
+      for (const fn of this.contextListeners) fn("lost");
     };
     this.onContextRestoredBound = () => {
       this.assetCache.clear();
+      this.assetBytes = 0;
+      this.fboBytes = 0;
       this.activeTimerQueries.length = 0;
       this.fbo.w = 0;
       this.fbo.h = 0;
@@ -291,10 +375,19 @@ export class AASpriteRenderer {
       this.fbo.seedB = null;
       this.fbo.overdrawFbo = null;
       this.fbo.overdrawTex = null;
+      this.fbo.postFboA = null;
+      this.fbo.postTexA = null;
+      this.fbo.postFboB = null;
+      this.fbo.postTexB = null;
       this.dummySdfTex = null;
       this.dummyNormTex = null;
       this.dummyUvTex = null;
       this.initGL(this.preserveDrawingBufferOpt, this.powerPreferenceOpt);
+      if (this.ready && this.gl) {
+        for (const p of this.worldPasses) p.onContextRestored?.(this.gl);
+        for (const p of this.postPasses) p.onContextRestored?.(this.gl);
+        for (const fn of this.contextListeners) fn("restored");
+      }
     };
     this.canvas.addEventListener("webglcontextlost", this.onContextLostBound);
     this.canvas.addEventListener("webglcontextrestored", this.onContextRestoredBound);
@@ -313,16 +406,21 @@ export class AASpriteRenderer {
     }
     const gl = this.gl;
     if (gl) {
+      for (const p of this.worldPasses) p.dispose?.(gl);
+      for (const p of this.postPasses) p.dispose?.(gl);
       for (const q of this.activeTimerQueries) gl.deleteQuery(q);
       this.activeTimerQueries.length = 0;
       const f = this.fbo;
-      for (const tex of [f.color, f.aux, f.seedA, f.seedB, f.overdrawTex]) if (tex) gl.deleteTexture(tex);
-      if (f.depth) gl.deleteRenderbuffer(f.depth);
-      for (const fb of [f.scene, f.jfaA, f.jfaB, f.overdrawFbo]) if (fb) gl.deleteFramebuffer(fb);
+      for (const tex of [f.color, f.aux, f.depth, f.seedA, f.seedB, f.overdrawTex, f.postTexA, f.postTexB]) {
+        if (tex) gl.deleteTexture(tex);
+      }
+      for (const fb of [f.scene, f.jfaA, f.jfaB, f.overdrawFbo, f.postFboA, f.postFboB]) {
+        if (fb) gl.deleteFramebuffer(fb);
+      }
       f.w = f.h = f.jfaW = f.jfaH = 0;
-      f.color = f.aux = f.seedA = f.seedB = f.overdrawTex = null;
-      f.depth = null;
-      f.scene = f.jfaA = f.jfaB = f.overdrawFbo = null;
+      f.color = f.aux = f.depth = f.seedA = f.seedB = f.overdrawTex = f.postTexA = f.postTexB = null;
+      f.scene = f.jfaA = f.jfaB = f.overdrawFbo = f.postFboA = f.postFboB = null;
+      this.fboBytes = 0;
       for (const entry of this.assetCache.values()) {
         gl.deleteTexture(entry.albedo);
         if (entry.sdf) gl.deleteTexture(entry.sdf);
@@ -331,6 +429,7 @@ export class AASpriteRenderer {
         if (entry.uv) gl.deleteTexture(entry.uv);
       }
       this.assetCache.clear();
+      this.assetBytes = 0;
       if (this.dummySdfTex) {
         gl.deleteTexture(this.dummySdfTex);
         this.dummySdfTex = null;
@@ -367,14 +466,170 @@ export class AASpriteRenderer {
       gl.deleteTexture(entry.emis);
       if (entry.uv) gl.deleteTexture(entry.uv);
     }
+    this.assetBytes = Math.max(0, this.assetBytes - entry.bytes);
     this.assetCache.delete(assetId);
     return true;
+  }
+
+  /**
+   * Bind a SceneWorld so unregistering assets on the world automatically releases their GPU 3D textures.
+   * Returns an unsubscribe function.
+   */
+  bindWorld(world: SceneWorld): () => void {
+    return world.onAssetRemove((assetId) => {
+      this.evictAsset(assetId);
+    });
+  }
+
+  /**
+   * Upload a dirty sub-box [min..max] (inclusive voxel coordinates) of an already-resident VolumeAsset
+   * via WebGL2 `texSubImage3D` without reallocating or re-uploading the entire 3D texture.
+   */
+  updateAssetSubRegion(asset: VolumeAsset, min: Vec3, max: Vec3): boolean {
+    const gl = this.gl;
+    const entry = this.assetCache.get(asset.id);
+    if (!gl || !this.ready || !entry || entry.w !== asset.w || entry.l !== asset.l || entry.h !== asset.h) {
+      return false;
+    }
+    const x0 = clamp(Math.floor(min[0]), 0, asset.w - 1);
+    const y0 = clamp(Math.floor(min[1]), 0, asset.l - 1);
+    const z0 = clamp(Math.floor(min[2]), 0, asset.h - 1);
+    const x1 = clamp(Math.floor(max[0]), x0, asset.w - 1);
+    const y1 = clamp(Math.floor(max[1]), y0, asset.l - 1);
+    const z1 = clamp(Math.floor(max[2]), z0, asset.h - 1);
+    const subW = x1 - x0 + 1;
+    const subL = y1 - y0 + 1;
+    const subH = z1 - z0 + 1;
+
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, asset.w);
+    gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, asset.l);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, x0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, y0);
+    gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, z0);
+
+    gl.bindTexture(gl.TEXTURE_3D, entry.albedo);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RGBA, gl.UNSIGNED_BYTE, asset.rgba);
+
+    if (entry.norm) {
+      gl.bindTexture(gl.TEXTURE_3D, entry.norm);
+      gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RGBA, gl.UNSIGNED_BYTE, asset.normAo);
+    }
+    if (entry.sdf) {
+      gl.bindTexture(gl.TEXTURE_3D, entry.sdf);
+      if (entry.sdfIsFloat) {
+        const f16 = float32ToFloat16Array(asset.sdfF32);
+        gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RED, gl.HALF_FLOAT, f16);
+      } else {
+        gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RED, gl.UNSIGNED_BYTE, asset.sdfU8);
+      }
+    }
+    if (entry.emisHasMat && asset.materialU8) {
+      // Pack contiguous sub-box into tight RG8 buffer without skip offsets
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
+      const rg = new Uint8Array(subW * subL * subH * 2);
+      const area = asset.w * asset.l;
+      let dst = 0;
+      for (let z = z0; z <= z1; z++) {
+        for (let y = y0; y <= y1; y++) {
+          const rowBase = z * area + y * asset.w + x0;
+          for (let x = 0; x < subW; x++) {
+            rg[dst++] = asset.emisU8[rowBase + x];
+            rg[dst++] = asset.materialU8[rowBase + x];
+          }
+        }
+      }
+      gl.bindTexture(gl.TEXTURE_3D, entry.emis);
+      gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RG, gl.UNSIGNED_BYTE, rg);
+    } else {
+      gl.bindTexture(gl.TEXTURE_3D, entry.emis);
+      gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RED, gl.UNSIGNED_BYTE, asset.emisU8);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
+    }
+
+    entry.hash = asset.hash;
+    return true;
+  }
+
+  /** Register a custom WebGL2 world-space pass (particles, water planes, selection decals, debug meshes). */
+  registerWorldPass(pass: WorldPass): () => void {
+    const idx = this.worldPasses.findIndex((p) => p.id === pass.id);
+    if (idx >= 0) this.worldPasses[idx] = pass;
+    else this.worldPasses.push(pass);
+    return () => {
+      this.unregisterWorldPass(pass.id);
+    };
+  }
+
+  unregisterWorldPass(id: string): boolean {
+    const idx = this.worldPasses.findIndex((p) => p.id === id);
+    if (idx < 0) return false;
+    const [removed] = this.worldPasses.splice(idx, 1);
+    if (this.gl) removed.dispose?.(this.gl);
+    return true;
+  }
+
+  /** Register a custom fullscreen post-processing pass with access to color, aux, and DEPTH_COMPONENT24 textures. */
+  registerPostPass(pass: PostPass): () => void {
+    const idx = this.postPasses.findIndex((p) => p.id === pass.id);
+    if (idx >= 0) this.postPasses[idx] = pass;
+    else this.postPasses.push(pass);
+    return () => {
+      this.unregisterPostPass(pass.id);
+    };
+  }
+
+  unregisterPostPass(id: string): boolean {
+    const idx = this.postPasses.findIndex((p) => p.id === id);
+    if (idx < 0) return false;
+    const [removed] = this.postPasses.splice(idx, 1);
+    if (this.gl) removed.dispose?.(this.gl);
+    return true;
+  }
+
+  /** Subscribe to WebGL2 context loss & restoration lifecycle events. */
+  onContextEvent(listener: (event: "lost" | "restored") => void): () => void {
+    this.contextListeners.push(listener);
+    return () => {
+      const i = this.contextListeners.indexOf(listener);
+      if (i >= 0) this.contextListeners.splice(i, 1);
+    };
+  }
+
+  /** Subscribe to structured renderer errors (missing WebGL2, shader/FBO failures, custom pass faults). */
+  onError(listener: (err: RendererErrorEvent) => void): () => void {
+    this.errorListeners.push(listener);
+    return () => {
+      const i = this.errorListeners.indexOf(listener);
+      if (i >= 0) this.errorListeners.splice(i, 1);
+    };
+  }
+
+  private emitError(err: RendererErrorEvent): void {
+    for (const fn of this.errorListeners) {
+      try {
+        fn(err);
+      } catch {
+        // Never allow error handler exceptions to interrupt renderer teardown/recovery
+      }
+    }
   }
 
   /** Live runtime AA quality softswitch for developers and end-users ("eco" | "balanced" | "ultra"). */
   setQuality(preset: AAQuality, world?: SceneWorld): void {
     this.aaQuality = preset;
-    this.drsScale = 1.0;
+    this.drsStepIdx = 0;
+    this.drsScale = DRS_STEPS[0];
+    this.drsHighFrames = 0;
+    this.drsLowFrames = 0;
     if (preset === "ultra") {
       this.maxDpr = 2.0;
       this.jfaScale = 1.0;
@@ -474,23 +729,37 @@ export class AASpriteRenderer {
       powerPreference,
       preserveDrawingBuffer,
     });
-    if (!gl) return;
+    if (!gl) {
+      this.emitError({ code: "webgl2-unavailable", message: "WebGL2 context could not be created." });
+      return;
+    }
     this.gl = gl;
     this.timerExt = gl.getExtension("EXT_disjoint_timer_query_webgl2") as
       | { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number }
       | null;
     this.floatColorExt = Boolean(gl.getExtension("EXT_color_buffer_float"));
 
-    this.progs = {
-      studioBg: null,     // Lazily compiled only when background === "studio" (or terrain fallback)
-      terrain: null,      // Lazily compiled only when background === "terrain" && terrainShader provided
-      overdrawHeat: null, // Lazily compiled only when debugOverlay === "overdraw"
-      entity: this.link(gl, ENTITY_OBB_VS, ENTITY_OBB_FS),
-      ribbon: this.link(gl, RIBBON_VS, RIBBON_FS),
-      jfaInit: this.link(gl, FULLSCREEN_VS, JFA_INIT_FS),
-      jfaStep: this.link(gl, FULLSCREEN_VS, JFA_STEP_FS),
-      comp: this.link(gl, FULLSCREEN_VS, COMPOSITE_FS),
-    };
+    try {
+      this.progs = {
+        studioBg: null,     // Lazily compiled only when background === "studio" (or terrain fallback)
+        terrain: null,      // Lazily compiled only when background === "terrain" && terrainShader provided
+        overdrawHeat: null, // Lazily compiled only when debugOverlay === "overdraw"
+        entity: this.link(gl, ENTITY_OBB_VS, ENTITY_OBB_FS),
+        ribbon: this.link(gl, RIBBON_VS, RIBBON_FS),
+        jfaInit: this.link(gl, FULLSCREEN_VS, JFA_INIT_FS),
+        jfaStep: this.link(gl, FULLSCREEN_VS, JFA_STEP_FS),
+        comp: this.link(gl, FULLSCREEN_VS, COMPOSITE_FS),
+      };
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      this.emitError({
+        code: msg.includes("Program link") ? "program-link" : "shader-compile",
+        message: msg,
+        cause,
+      });
+      this.ready = false;
+      return;
+    }
 
     // Bind constant texture unit indices once at startup instead of per-entity/per-frame
     gl.useProgram(this.progs.entity.program);
@@ -579,9 +848,9 @@ export class AASpriteRenderer {
     gl.enableVertexAttribArray(14);
     gl.vertexAttribPointer(14, 4, gl.FLOAT, false, INSTANCE_STRIDE, 196);
     gl.vertexAttribDivisor(14, 1);
-    // loc 15: aSliceClip (vec2 @ byte offset 212)
+    // loc 15: aSliceBend (vec4 @ byte offset 212: sliceMin, sliceMax, bendX, bendY)
     gl.enableVertexAttribArray(15);
-    gl.vertexAttribPointer(15, 2, gl.FLOAT, false, INSTANCE_STRIDE, 212);
+    gl.vertexAttribPointer(15, 4, gl.FLOAT, false, INSTANCE_STRIDE, 212);
     gl.vertexAttribDivisor(15, 1);
 
     // Dynamic 3D ribbon VAO
@@ -610,6 +879,33 @@ export class AASpriteRenderer {
     return t;
   }
 
+  private createDepthTex(gl: WebGL2RenderingContext, w: number, h: number): WebGLTexture {
+    const t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+
+  private recomputeFboBytes(): void {
+    const f = this.fbo;
+    if (f.w <= 0 || f.h <= 0) {
+      this.fboBytes = 0;
+      return;
+    }
+    const px = f.w * f.h;
+    const jfaPx = f.jfaW * f.jfaH;
+    // color (4B) + aux (4B) + DEPTH_COMPONENT24 (4B padded) + seedA/B (4B * 2)
+    let bytes = px * 12 + jfaPx * 8;
+    if (f.overdrawTex) bytes += px * (this.floatColorExt ? 8 : 4);
+    if (f.postTexA) bytes += px * 4;
+    if (f.postTexB) bytes += px * 4;
+    this.fboBytes = bytes;
+  }
+
   private ensureFBOs(w: number, h: number): void {
     const gl = this.gl!;
     const f = this.fbo;
@@ -617,31 +913,40 @@ export class AASpriteRenderer {
     const targetJfaH = this.jfaScale >= 0.75 ? h : Math.max(32, Math.ceil(h * 0.5));
     if (f.w === w && f.h === h && f.jfaW === targetJfaW && f.jfaH === targetJfaH && f.scene) return;
 
-    for (const tex of [f.color, f.aux, f.seedA, f.seedB, f.overdrawTex]) if (tex) gl.deleteTexture(tex);
-    if (f.depth) gl.deleteRenderbuffer(f.depth);
-    for (const fb of [f.scene, f.jfaA, f.jfaB, f.overdrawFbo]) if (fb) gl.deleteFramebuffer(fb);
+    for (const tex of [f.color, f.aux, f.depth, f.seedA, f.seedB, f.overdrawTex, f.postTexA, f.postTexB]) {
+      if (tex) gl.deleteTexture(tex);
+    }
+    for (const fb of [f.scene, f.jfaA, f.jfaB, f.overdrawFbo, f.postFboA, f.postFboB]) {
+      if (fb) gl.deleteFramebuffer(fb);
+    }
     f.overdrawTex = null;
     f.overdrawFbo = null;
+    f.postTexA = null;
+    f.postFboA = null;
+    f.postTexB = null;
+    f.postFboB = null;
 
     f.w = w; f.h = h;
     f.jfaW = targetJfaW;
     f.jfaH = targetJfaH;
     f.color = this.create2DTex(gl, w, h);
     f.aux = this.create2DTex(gl, w, h);
+    // Readable DEPTH_COMPONENT24 texture (core WebGL2, 0 extensions) shared by entities, ribbons, and custom post passes
+    f.depth = this.createDepthTex(gl, w, h);
     // Ultra uses full-res JFA for razor-smooth outlines under zoom; Eco/Balanced use half-res JFA (-75% bandwidth).
     f.seedA = this.create2DTex(gl, f.jfaW, f.jfaH);
     f.seedB = this.create2DTex(gl, f.jfaW, f.jfaH);
-
-    f.depth = gl.createRenderbuffer();
-    gl.bindRenderbuffer(gl.RENDERBUFFER, f.depth);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
 
     f.scene = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, f.scene);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, f.color, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, f.aux, 0);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, f.depth);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, f.depth, 0);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      this.emitError({ code: "fbo-incomplete", message: `Scene FBO incomplete (0x${status.toString(16)}).` });
+    }
 
     f.jfaA = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, f.jfaA);
@@ -652,6 +957,28 @@ export class AASpriteRenderer {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, f.seedB, 0);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.recomputeFboBytes();
+  }
+
+  private ensurePostFbos(w: number, h: number, needTwo: boolean): void {
+    const gl = this.gl!;
+    const f = this.fbo;
+    if (!f.postFboA || !f.postTexA) {
+      f.postTexA = this.create2DTex(gl, w, h);
+      f.postFboA = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f.postFboA);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, f.postTexA, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    }
+    if (needTwo && (!f.postFboB || !f.postTexB)) {
+      f.postTexB = this.create2DTex(gl, w, h);
+      f.postFboB = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f.postFboB);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, f.postTexB, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.recomputeFboBytes();
   }
 
   private ensureOverdrawFbo(w: number, h: number): {
@@ -689,11 +1016,12 @@ export class AASpriteRenderer {
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, f.depth);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, f.depth, 0);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     f.overdrawTex = tex;
     f.overdrawFbo = fbo;
+    this.recomputeFboBytes();
     return { fbo, tex, unit, exact };
   }
 
@@ -717,12 +1045,13 @@ export class AASpriteRenderer {
       if (!asset) continue;
 
       const ex = ent.pos[0], ey = ent.pos[1], ez = ent.pos[2];
-      // Exact rotation-invariant bounding sphere around ent.pos (skips unparented off-screen entities before matrix/GL work)
+      // Exact rotation-invariant bounding sphere around ent.pos (honors non-uniform scale & bend padding)
       if (!ent.parentId) {
-        const rx = Math.max(asset.pivot[0], asset.w - asset.pivot[0]);
-        const ry = Math.max(asset.pivot[1], asset.l - asset.pivot[1]);
+        const bendPad = ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0;
+        const rx = Math.max(asset.pivot[0], asset.w - asset.pivot[0]) + bendPad;
+        const ry = Math.max(asset.pivot[1], asset.l - asset.pivot[1]) + bendPad;
         const rz = Math.max(asset.pivot[2], asset.h - asset.pivot[2]);
-        const boundR = Math.hypot(rx, ry, rz) * asset.voxelScale * ent.scale * 1.12;
+        const boundR = Math.hypot(rx, ry, rz) * asset.voxelScale * entityMaxScale(ent.scale) * 1.12;
         if (!sphereInFrustum(frustum, ex, ey, ez, boundR)) continue;
       }
 
@@ -834,7 +1163,7 @@ export class AASpriteRenderer {
       let runNeedNorm = !leadAsset.hasExactSdf || styleDial >= 0.88;
 
       for (let k = vi; k < runEnd; k++) {
-        const { ent, asset, dist, idx } = visibleList[k];
+        const { ent, dist, idx } = visibleList[k];
         const v2w = world.getVoxelToWorldMatrix(ent, this.v2wMat);
         if (!v2w) continue;
         if (ent.outline !== false) hasOutlinedEntity = true;
@@ -851,6 +1180,17 @@ export class AASpriteRenderer {
         const sy = Math.hypot(v2w[4], v2w[5], v2w[6]) || 1;
         const sz = Math.hypot(v2w[8], v2w[9], v2w[10]) || 1;
 
+        // True inverse-transpose normal matrix (rows of w2v as GLSL mat3 columns, uniformly normalized to preserve scale ratios)
+        const n0x = w2v[0], n0y = w2v[4], n0z = w2v[8];
+        const n1x = w2v[1], n1y = w2v[5], n1z = w2v[9];
+        const n2x = w2v[2], n2y = w2v[6], n2z = w2v[10];
+        const nInv = 1 / Math.max(
+          Math.hypot(n0x, n0y, n0z),
+          Math.hypot(n1x, n1y, n1z),
+          Math.hypot(n2x, n2y, n2z),
+          1e-8,
+        );
+
         const slx = w2v[0] * sunDir[0] + w2v[4] * sunDir[1] + w2v[8] * sunDir[2];
         const sly = w2v[1] * sunDir[0] + w2v[5] * sunDir[1] + w2v[9] * sunDir[2];
         const slz = w2v[2] * sunDir[0] + w2v[6] * sunDir[1] + w2v[10] * sunDir[2];
@@ -860,34 +1200,43 @@ export class AASpriteRenderer {
         const isHero = isParallel || ent.aaPriority === "hero" || ent.tag === "player" || dist < 44;
         const entSamples = debugModeInt >= 4 ? 1 : isHero ? maxSamples : dist < 96 ? Math.min(maxSamples, 2) : 1;
         const sc = ent.sliceClip;
+        const bend = ent.bend;
+        const selfShBit = doc.lighting.selfShadow && isHero ? 1 : 0;
+        const outlineBit = ent.outline === false ? 0 : 2;
+        const packedFlags = selfShBit | outlineBit | ((mA & 3) << 2) | ((mB & 3) << 4);
+        const packedTint = packTint21(ent.tint);
+        const hitFlash = ent.tint ? clamp(ent.tint[3], 0, 1) : 0.0;
+        const alphaMul = ent.alpha !== undefined ? clamp(ent.alpha, 0, 1) : 1.0;
 
         const base = instCount * INSTANCE_FLOATS;
         // 0..15: aVoxToClip0..3
         ib.set(voxToClip, base);
         // 16..31: aClipToVox0..3
         ib.set(clipToVox, base + 16);
-        // 32..40: aNorm0..2
-        ib[base + 32] = v2w[0] / sx; ib[base + 33] = v2w[1] / sx; ib[base + 34] = v2w[2] / sx;
-        ib[base + 35] = v2w[4] / sy; ib[base + 36] = v2w[5] / sy; ib[base + 37] = v2w[6] / sy;
-        ib[base + 38] = v2w[8] / sz; ib[base + 39] = v2w[9] / sz; ib[base + 40] = v2w[10] / sz;
+        // 32..40: aNorm0..2 (inverse-transpose of v2w)
+        ib[base + 32] = n0x * nInv; ib[base + 33] = n0y * nInv; ib[base + 34] = n0z * nInv;
+        ib[base + 35] = n1x * nInv; ib[base + 36] = n1y * nInv; ib[base + 37] = n1z * nInv;
+        ib[base + 38] = n2x * nInv; ib[base + 39] = n2y * nInv; ib[base + 40] = n2z * nInv;
         // 41..44: aSunAndScale
         ib[base + 41] = slx * slInv;
         ib[base + 42] = sly * slInv;
         ib[base + 43] = slz * slInv;
-        ib[base + 44] = asset.voxelScale * ent.scale;
+        ib[base + 44] = Math.min(sx, sy, sz);
         // 45..48: aMeta
         ib[base + 45] = ((idx % 250) + 1) / 255.0;
         ib[base + 46] = ent.emissiveBoost ?? 1.0;
         ib[base + 47] = ent.normalSmoothness ?? -1.0;
         ib[base + 48] = entSamples;
-        // 49..52: aFlags
-        ib[base + 49] = doc.lighting.selfShadow && isHero ? 1.0 : 0.0;
-        ib[base + 50] = ent.outline === false ? 0.0 : 1.0;
-        ib[base + 51] = mA;
-        ib[base + 52] = mB;
-        // 53..54: aSliceClip
+        // 49..52: aFlags (packedBits, tint21, hitFlash, alphaMul)
+        ib[base + 49] = packedFlags;
+        ib[base + 50] = packedTint;
+        ib[base + 51] = hitFlash;
+        ib[base + 52] = alphaMul;
+        // 53..56: aSliceBend (sliceMin, sliceMax, bendX, bendY)
         ib[base + 53] = sc ? sc[0] : 0.0;
         ib[base + 54] = sc ? sc[1] : 1.0;
+        ib[base + 55] = bend ? bend[0] : 0.0;
+        ib[base + 56] = bend ? bend[1] : 0.0;
         instCount++;
       }
 
@@ -1078,6 +1427,7 @@ export class AASpriteRenderer {
 
   private ensureAssetGPU(asset: VolumeAsset, needSdf: boolean, needNorm: boolean): GpuAssetTex {
     const gl = this.gl!;
+    const voxels = asset.w * asset.l * asset.h;
     const existing = this.assetCache.get(asset.id);
     if (existing && existing.hash === asset.hash) {
       if (needSdf && !existing.sdf) {
@@ -1085,10 +1435,16 @@ export class AASpriteRenderer {
         const up = this.uploadSdfTex(gl, asset);
         existing.sdf = up.tex;
         existing.sdfIsFloat = up.isFloat;
+        const addBytes = voxels * (up.isFloat ? 2 : 1);
+        existing.bytes += addBytes;
+        this.assetBytes += addBytes;
       }
       if (needNorm && !existing.norm) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         existing.norm = this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR);
+        const addBytes = voxels * 4;
+        existing.bytes += addBytes;
+        this.assetBytes += addBytes;
       }
       return existing;
     }
@@ -1098,6 +1454,7 @@ export class AASpriteRenderer {
       if (existing.norm) gl.deleteTexture(existing.norm);
       gl.deleteTexture(existing.emis);
       if (existing.uv) gl.deleteTexture(existing.uv);
+      this.assetBytes = Math.max(0, this.assetBytes - existing.bytes);
     }
 
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -1105,19 +1462,32 @@ export class AASpriteRenderer {
     const normTex = needNorm
       ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR)
       : null;
-    const uvTex = asset.uvPhaseU8 && asset.uvPhaseU8.length === asset.w * asset.l * asset.h * 4
+    const uvTex = asset.uvPhaseU8 && asset.uvPhaseU8.length === voxels * 4
       ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.uvPhaseU8, gl.LINEAR)
       : null;
+    const emisHasMat = Boolean(asset.materialU8 && asset.materialU8.length === asset.emisU8.length);
+    let bytes = voxels * 4; // albedo RGBA8
+    bytes += voxels * (emisHasMat ? 2 : 1); // emis RG8 or R8
+    if (upSdf) bytes += voxels * (upSdf.isFloat ? 2 : 1);
+    if (normTex) bytes += voxels * 4;
+    if (uvTex) bytes += voxels * 4;
+
     const entry: GpuAssetTex = {
       hash: asset.hash,
+      w: asset.w,
+      l: asset.l,
+      h: asset.h,
       albedo: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.rgba, gl.LINEAR),
       sdf: upSdf ? upSdf.tex : null,
       sdfIsFloat: upSdf ? upSdf.isFloat : false,
       norm: normTex,
       emis: this.uploadEmisMatTex(gl, asset),
+      emisHasMat,
       uv: uvTex,
+      bytes,
     };
     this.assetCache.set(asset.id, entry);
+    this.assetBytes += bytes;
     return entry;
   }
 
@@ -1214,16 +1584,33 @@ export class AASpriteRenderer {
     sunDir[1] = Math.sin(el);
     sunDir[2] = Math.sin(az) * Math.cos(el);
 
-    // Collect shadow casters (clouds + hero actors) for ground projection
+    // Collect shadow casters (clouds + hero actors) using resolved world positions & max scale
     let shCount = 0;
     for (const ent of doc.entities) {
       if (ent.visible === false || !ent.castShadow || shCount >= 28) continue;
       const asset = world.getAsset(ent.assetId);
       if (!asset) continue;
-      const radius = Math.max(asset.w, asset.l) * 0.52 * asset.voxelScale * ent.scale;
-      this.shadowBuf[shCount * 4 + 0] = ent.pos[0];
-      this.shadowBuf[shCount * 4 + 1] = ent.pos[1];
-      this.shadowBuf[shCount * 4 + 2] = ent.pos[2];
+      let wx = ent.pos[0];
+      let wy = ent.pos[1];
+      let wz = ent.pos[2];
+      let maxSc = entityMaxScale(ent.scale);
+      if (ent.parentId) {
+        const wm = world.getEntityWorldMatrix(ent.id, 0, this.v2wMat);
+        wx = wm[12];
+        wy = wm[13];
+        wz = wm[14];
+        maxSc = Math.max(
+          Math.hypot(wm[0], wm[1], wm[2]),
+          Math.hypot(wm[4], wm[5], wm[6]),
+          Math.hypot(wm[8], wm[9], wm[10]),
+        );
+      }
+      const radius = Math.max(asset.w, asset.l) * 0.52 * asset.voxelScale * maxSc;
+      // Lift ground-pivoted entities (pivotZ < h/2) to their vertical midpoint so grounded buildings & trees cast drop shadows!
+      const centerLift = Math.max(0, asset.h * 0.5 - asset.pivot[2]) * asset.voxelScale * maxSc;
+      this.shadowBuf[shCount * 4 + 0] = wx;
+      this.shadowBuf[shCount * 4 + 1] = wy + centerLift;
+      this.shadowBuf[shCount * 4 + 2] = wz;
       this.shadowBuf[shCount * 4 + 3] = radius;
       shCount++;
     }
@@ -1352,6 +1739,7 @@ export class AASpriteRenderer {
         gl.uniformMatrix4fv(sp.u.uInvViewProj, false, invViewProj);
         gl.uniform3fv(sp.u.uSunDir, sunDir);
         gl.uniform1f(sp.u.uTimeOfDay, doc.lighting.timeOfDay);
+        gl.uniform1i(sp.u.uStyle, styleInt);
         gl.uniform1f(sp.u.uSplitX, splitX);
         gl.uniform1i(sp.u.uLeftLegacy, leftMode === "legacy" ? 1 : 0);
         gl.uniform1i(sp.u.uRightLegacy, rightMode === "legacy" ? 1 : 0);
@@ -1361,6 +1749,39 @@ export class AASpriteRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       drawCalls++;
     }
+
+    const passDt = Math.max(0, doc.time - this.lastTime);
+    const runWorldPasses = (stage: WorldPassStage) => {
+      if (this.worldPasses.length === 0) return;
+      for (const pass of this.worldPasses) {
+        if (pass.enabled === false || pass.stage !== stage) continue;
+        try {
+          pass.render({
+            gl,
+            width: cw,
+            height: ch,
+            viewProj,
+            invViewProj,
+            world,
+            time: doc.time,
+            dt: passDt,
+          });
+          drawCalls++;
+        } catch (cause) {
+          this.emitError({
+            code: "pass-error",
+            message: `WorldPass "${pass.id}" failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+            cause,
+          });
+        }
+        // Restore expected scene FBO & viewport so subsequent built-in passes stay rock-solid
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo.scene);
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+        gl.viewport(0, 0, cw, ch);
+      }
+    };
+
+    runWorldPasses("beforeEntities");
 
     // ------------------------------------------------------------
     // PASS 1: Hardware-Instanced 6-DOF & 2.5D Anti-Aliased Entities (OBB Proxies)
@@ -1383,6 +1804,8 @@ export class AASpriteRenderer {
     );
     drawCalls += batchRes.drawCalls;
     const hasOutlinedEntity = batchRes.hasOutlinedEntity;
+
+    runWorldPasses("afterEntities");
 
     // ------------------------------------------------------------
     // PASS 2: Depth-Tested 3D Contrail Ribbons & Thruster Plumes
@@ -1436,6 +1859,8 @@ export class AASpriteRenderer {
       gl.depthMask(true);
     }
 
+    runWorldPasses("afterRibbons");
+
     // ------------------------------------------------------------
     // PASS 3: Object-ID-Aware 2D JFA SDF Outlines + Bloom Composite
     // ------------------------------------------------------------
@@ -1486,8 +1911,15 @@ export class AASpriteRenderer {
       gl.viewport(0, 0, cw, ch);
     }
 
+    const activePostPasses = this.postPasses.filter((p) => p.enabled !== false);
+    const hasPostPasses = activePostPasses.length > 0;
+    if (hasPostPasses) {
+      this.ensurePostFbos(cw, ch, activePostPasses.length > 1);
+    }
+
     const cp = this.progs.comp;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, hasPostPasses ? this.fbo.postFboA : null);
+    gl.viewport(0, 0, cw, ch);
     gl.useProgram(cp.program);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.fbo.color);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.fbo.aux);
@@ -1495,30 +1927,99 @@ export class AASpriteRenderer {
     gl.uniform2f(cp.u.uResolution, cw, ch);
     gl.uniform1f(cp.u.uOutlinePx, outlinePx);
     const nightW = Math.max(0, (doc.lighting.timeOfDay - 0.48) / 0.52);
-    gl.uniform3f(cp.u.uOutlineSrgb, 0.08 * (1 - nightW * 0.6), 0.10 * (1 - nightW * 0.6), 0.14 * (1 - nightW * 0.4));
-    gl.uniform1f(cp.u.uBloomStrength, 0.75 + nightW * 0.85);
+    if (styleInt === 4) {
+      // Miniature-daylight: crisp dark charcoal ink outline + restrained daylight bloom
+      gl.uniform3f(cp.u.uOutlineSrgb, 0.11 * (1 - nightW * 0.45), 0.125 * (1 - nightW * 0.45), 0.155 * (1 - nightW * 0.35));
+      gl.uniform1f(cp.u.uBloomStrength, 0.28 + nightW * 0.85);
+    } else {
+      gl.uniform3f(cp.u.uOutlineSrgb, 0.08 * (1 - nightW * 0.6), 0.10 * (1 - nightW * 0.6), 0.14 * (1 - nightW * 0.4));
+      gl.uniform1f(cp.u.uBloomStrength, 0.75 + nightW * 0.85);
+    }
     gl.uniform1i(cp.u.uStyle, styleInt);
     gl.uniform1i(cp.u.uTransparent, isTransparent ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     drawCalls++;
+
+    // Optional user-registered Post-Processing Ping-Pong Chain (0 overhead when empty!)
+    if (hasPostPasses) {
+      const drawFullscreenQuad = () => {
+        gl.bindVertexArray(this.emptyVao);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      };
+      let readTex = this.fbo.postTexA!;
+      let writeFbo = this.fbo.postFboB;
+      let writeTex = this.fbo.postTexB;
+      for (let i = 0; i < activePostPasses.length; i++) {
+        const isLast = i === activePostPasses.length - 1;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, isLast ? null : writeFbo);
+        gl.viewport(0, 0, cw, ch);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.CULL_FACE);
+        const pass = activePostPasses[i];
+        try {
+          pass.render({
+            gl,
+            width: cw,
+            height: ch,
+            colorTex: readTex,
+            auxTex: this.fbo.aux!,
+            depthTex: this.fbo.depth!,
+            time: doc.time,
+            dt: passDt,
+            quadVao: this.emptyVao!,
+            drawFullscreenQuad,
+          });
+          drawCalls++;
+        } catch (cause) {
+          this.emitError({
+            code: "pass-error",
+            message: `PostPass "${pass.id}" failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+            cause,
+          });
+        }
+        if (!isLast && writeTex) {
+          const prevRead = readTex;
+          readTex = writeTex;
+          writeTex = prevRead;
+          writeFbo = writeFbo === this.fbo.postFboB ? this.fbo.postFboA : this.fbo.postFboB;
+        }
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
 
     if (curGpuQuery && this.timerExt) {
       gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
       this.activeTimerQueries.push(curGpuQuery);
     }
 
-    // Adaptive GPU & Thermal Performance Governor (watches real gpuMs when available + CPU time!)
+    // Quantized Adaptive DRS Governor with Hysteresis (zero frame-to-frame FBO reallocation thrash!)
     const dtMs = performance.now() - t0;
     this.rollingMs = this.rollingMs * 0.88 + dtMs * 0.12;
     const workloadMs = Math.max(this.rollingMs, this.rollingGpuMs ?? 0);
     if (this.adaptiveDpr) {
       const hiBudget = this.isMobile ? 14.0 : 12.5;
       const loBudget = this.isMobile ? 7.5 : 6.0;
-      const minDrs = this.isMobile ? 0.68 : 0.75;
-      if (workloadMs > hiBudget && this.drsScale > minDrs) {
-        this.drsScale = Math.max(minDrs, this.drsScale - 0.02);
-      } else if (workloadMs < loBudget && this.drsScale < 1.0) {
-        this.drsScale = Math.min(1.0, this.drsScale + 0.01);
+      const maxStepIdx = this.isMobile ? DRS_STEPS.length - 1 : DRS_STEPS.length - 2;
+      if (workloadMs > hiBudget && this.drsStepIdx < maxStepIdx) {
+        this.drsHighFrames++;
+        this.drsLowFrames = 0;
+        if (this.drsHighFrames >= 24) {
+          this.drsStepIdx++;
+          this.drsScale = DRS_STEPS[this.drsStepIdx];
+          this.drsHighFrames = 0;
+        }
+      } else if (workloadMs < loBudget && this.drsStepIdx > 0) {
+        this.drsLowFrames++;
+        this.drsHighFrames = 0;
+        if (this.drsLowFrames >= 90) {
+          this.drsStepIdx--;
+          this.drsScale = DRS_STEPS[this.drsStepIdx];
+          this.drsLowFrames = 0;
+        }
+      } else {
+        this.drsHighFrames = 0;
+        this.drsLowFrames = 0;
       }
     }
 
@@ -1531,6 +2032,7 @@ export class AASpriteRenderer {
 
   /** First-class introspection telemetry for profiler HUD & AI agents. */
   getStats(): EngineTelemetry {
+    const vramMB = (this.assetBytes + this.fboBytes) / (1024 * 1024);
     return {
       fps: Math.min(120, Math.round(1000 / Math.max(this.rollingCadenceMs, 4.0))),
       frameMs: Number(this.rollingMs.toFixed(2)),
@@ -1542,6 +2044,8 @@ export class AASpriteRenderer {
       drawCalls: this.lastDrawCalls,
       visibleEntities: this.lastVisible,
       totalEntities: this.lastTotal,
+      vramMB: Number(vramMB.toFixed(2)),
+      gpuAssets: this.assetCache.size,
       isMobile: this.isMobile,
       backend: this.ready ? "webgl2" : "none",
       quality: this.aaQuality,

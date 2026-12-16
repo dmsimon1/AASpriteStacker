@@ -424,8 +424,13 @@ export async function executeEngineTool(
       world.doc.entities[0];
     const center: Vec3 = targetEnt ? [...targetEnt.pos] : [0, 30, 0];
     const targetAsset = targetEnt ? world.getAsset(targetEnt.assetId) : undefined;
+    const targetScale = targetEnt
+      ? typeof targetEnt.scale === "number"
+        ? targetEnt.scale
+        : Math.max(targetEnt.scale[0], targetEnt.scale[1], targetEnt.scale[2])
+      : 1;
     const autoDist = targetAsset
-      ? Math.max(targetAsset.w, targetAsset.l, targetAsset.h) * targetAsset.voxelScale * (targetEnt?.scale ?? 1) * 2.1
+      ? Math.max(targetAsset.w, targetAsset.l, targetAsset.h) * targetAsset.voxelScale * targetScale * 2.1
       : 16;
     const dist = typeof args.distance === "number" && args.distance > 1 ? args.distance : autoDist;
 

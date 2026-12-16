@@ -11,11 +11,13 @@ import {
   mat4Mul,
   mat4TransformDir,
   mat4TransformPoint,
-  quatIdentity,
+  normalizeScale3,
   vec3Norm,
 } from "./math.js";
 import type {
   EntityState,
+  Quat,
+  RaycastFilter,
   SceneDocument,
   ScenePatchOp,
   SpatialHit,
@@ -24,7 +26,11 @@ import type {
   VolumeAsset,
 } from "./types.js";
 
-// Sin-free Dave Hoskins 2D hash — bit-consistent across JS & every WebGL2 mobile/desktop GPU!
+const IDENTITY_QUAT: Quat = [0, 0, 0, 1];
+const ONE_SCALE: Vec3 = [1, 1, 1];
+const MAX_HIERARCHY_DEPTH = 10;
+
+// Sin-free Dave Hoskins 2D hash (bit-consistent across JS & every WebGL2 mobile/desktop GPU)
 function hash21(px: number, py: number): number {
   let x = (px * 0.1031) % 1; if (x < 0) x += 1;
   let y = (py * 0.1030) % 1; if (y < 0) y += 1;
@@ -84,6 +90,24 @@ export function sampleTerrainHeight(x: number, z: number, terrain: TerrainState)
   return h;
 }
 
+/**
+ * Exact finite-difference surface normal matching `sampleTerrainHeight()` 1:1.
+ * Useful for aligning vehicles, foliage, and character controllers to terrain slope.
+ */
+export function sampleTerrainNormal(
+  x: number,
+  z: number,
+  terrain: TerrainState,
+  eps = 0.35,
+): Vec3 {
+  if (!terrain.enabled) return [0, 1, 0];
+  const hL = sampleTerrainHeight(x - eps, z, terrain);
+  const hR = sampleTerrainHeight(x + eps, z, terrain);
+  const hD = sampleTerrainHeight(x, z - eps, terrain);
+  const hU = sampleTerrainHeight(x, z + eps, terrain);
+  return vec3Norm([hL - hR, 2 * eps, hD - hU]);
+}
+
 export function createDefaultScene(seed = 7): SceneDocument {
   return {
     version: 1,
@@ -132,8 +156,17 @@ export function createDefaultScene(seed = 7): SceneDocument {
   };
 }
 
-function deepClone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v)) as T;
+function cloneValue<T>(v: T): T {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = cloneValue(v[i]);
+    return out as unknown as T;
+  }
+  const src = v as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(src)) out[k] = cloneValue(src[k]);
+  return out as T;
 }
 
 function setByPath(obj: Record<string, unknown>, path: string, value: unknown): void {
@@ -157,13 +190,23 @@ function setByPath(obj: Record<string, unknown>, path: string, value: unknown): 
 export class SceneWorld {
   public doc: SceneDocument;
   private assets = new Map<string, VolumeAsset>();
+  private entityIndex = new Map<string, number>();
+  private indexedEntitiesRef: EntityState[] | null = null;
   private undoStack: string[] = [];
   private redoStack: string[] = [];
   private maxHistory = 64;
   private onAssetChangeListeners: Array<(assetId: string) => void> = [];
+  private onAssetRemoveListeners: Array<(assetId: string) => void> = [];
   private scratchEntMat = new Float32Array(16);
   private scratchA2lMat = new Float32Array(16);
-  private scratchScaleVec: Vec3 = [1, 1, 1];
+  private scratchRayV2w = new Float32Array(16);
+  private scratchRayW2v = new Float32Array(16);
+  private scratchLocalMats: Float32Array[] = [];
+  private scratchParentMats: Float32Array[] = [];
+  private scratchSockMats: Float32Array[] = [];
+  private scratchSockA2lMats: Float32Array[] = [];
+  private scratchTempMats: Float32Array[] = [];
+  private scratchScaleVecs: Vec3[] = [];
 
   constructor(initial?: {
     seed?: number;
@@ -186,12 +229,39 @@ export class SceneWorld {
       terrain: { ...base.terrain, ...initial?.terrain },
       splitCompare: { ...base.splitCompare, ...initial?.splitCompare },
     };
+    for (let i = 0; i <= MAX_HIERARCHY_DEPTH; i++) {
+      this.scratchLocalMats.push(new Float32Array(16));
+      this.scratchParentMats.push(new Float32Array(16));
+      this.scratchSockMats.push(new Float32Array(16));
+      this.scratchSockA2lMats.push(new Float32Array(16));
+      this.scratchTempMats.push(new Float32Array(16));
+      this.scratchScaleVecs.push([1, 1, 1]);
+    }
+    this.rebuildEntityIndex();
+  }
+
+  private rebuildEntityIndex(): void {
+    this.entityIndex.clear();
+    const list = this.doc.entities;
+    for (let i = 0; i < list.length; i++) {
+      this.entityIndex.set(list[i].id, i);
+    }
+    this.indexedEntitiesRef = list;
   }
 
   /** Register or hot-swap a VolumeAsset in place (emits GPU re-upload notification). */
   registerAsset(asset: VolumeAsset): void {
     this.assets.set(asset.id, asset);
     for (const fn of this.onAssetChangeListeners) fn(asset.id);
+  }
+
+  /** Unregister a VolumeAsset and notify attached renderers to release its GPU textures. */
+  unregisterAsset(id: string): boolean {
+    const removed = this.assets.delete(id);
+    if (removed) {
+      for (const fn of this.onAssetRemoveListeners) fn(id);
+    }
+    return removed;
   }
 
   getAsset(id: string): VolumeAsset | undefined {
@@ -210,8 +280,36 @@ export class SceneWorld {
     };
   }
 
+  onAssetRemove(listener: (assetId: string) => void): () => void {
+    this.onAssetRemoveListeners.push(listener);
+    return () => {
+      const i = this.onAssetRemoveListeners.indexOf(listener);
+      if (i >= 0) this.onAssetRemoveListeners.splice(i, 1);
+    };
+  }
+
+  /** O(1) entity lookup by ID (auto-resyncs if `world.doc.entities` was mutated directly). */
   getEntity(id: string): EntityState | undefined {
-    return this.doc.entities.find((e) => e.id === id);
+    const list = this.doc.entities;
+    const idx = this.entityIndex.get(id);
+    if (idx !== undefined && idx < list.length && list[idx].id === id) {
+      return list[idx];
+    }
+    if (idx !== undefined || this.indexedEntitiesRef !== list || this.entityIndex.size !== list.length) {
+      this.rebuildEntityIndex();
+      const syncedIdx = this.entityIndex.get(id);
+      return syncedIdx !== undefined ? list[syncedIdx] : undefined;
+    }
+    return undefined;
+  }
+
+  /** Return all entities matching a given metadata tag. */
+  getEntitiesByTag(tag: string): EntityState[] {
+    const out: EntityState[] = [];
+    for (const ent of this.doc.entities) {
+      if (ent.tag === tag) out.push(ent);
+    }
+    return out;
   }
 
   /** Apply surgical JSON patches (used by both Studio UI and Frontier AI agents/MCP). */
@@ -225,15 +323,48 @@ export class SceneWorld {
     for (const op of ops) {
       if (op.op === "set") {
         setByPath(this.doc as unknown as Record<string, unknown>, op.path, op.value);
+        if (op.path === "entities") this.rebuildEntityIndex();
       } else if (op.op === "spawn") {
-        const idx = this.doc.entities.findIndex((e) => e.id === op.entity.id);
-        if (idx >= 0) this.doc.entities[idx] = deepClone(op.entity);
-        else this.doc.entities.push(deepClone(op.entity));
+        const existing = this.getEntity(op.entity.id);
+        const cloned = cloneValue(op.entity);
+        if (existing) {
+          const idx = this.entityIndex.get(op.entity.id)!;
+          this.doc.entities[idx] = cloned;
+        } else {
+          this.entityIndex.set(cloned.id, this.doc.entities.length);
+          this.doc.entities.push(cloned);
+          this.indexedEntitiesRef = this.doc.entities;
+        }
       } else if (op.op === "remove") {
-        this.doc.entities = this.doc.entities.filter((e) => e.id !== op.entityId);
+        if (op.cascade) {
+          const toRemove = new Set<string>([op.entityId]);
+          let grew = true;
+          while (grew) {
+            grew = false;
+            for (const ent of this.doc.entities) {
+              if (!toRemove.has(ent.id) && ent.parentId && toRemove.has(ent.parentId)) {
+                toRemove.add(ent.id);
+                grew = true;
+              }
+            }
+          }
+          this.doc.entities = this.doc.entities.filter((e) => !toRemove.has(e.id));
+        } else {
+          // Detach direct children gracefully at their resolved world position so they never teleport to origin
+          for (const ent of this.doc.entities) {
+            if (ent.parentId === op.entityId) {
+              const wm = this.getEntityWorldMatrix(ent.id, 0, this.scratchTempMats[0]);
+              ent.pos = [wm[12], wm[13], wm[14]];
+              delete ent.parentId;
+              delete ent.parentSocket;
+            }
+          }
+          this.doc.entities = this.doc.entities.filter((e) => e.id !== op.entityId);
+        }
+        this.rebuildEntityIndex();
       } else if (op.op === "updateEntity") {
-        const ent = this.doc.entities.find((e) => e.id === op.entityId);
-        if (ent) Object.assign(ent, deepClone(op.patch));
+        const ent = this.getEntity(op.entityId);
+        if (ent) Object.assign(ent, cloneValue(op.patch));
       }
     }
   }
@@ -268,35 +399,41 @@ export class SceneWorld {
 
   restore(snap: string): void {
     this.doc = JSON.parse(snap) as SceneDocument;
+    this.rebuildEntityIndex();
   }
 
-  /** Compute full entity world matrix (resolving parent & socket hierarchy). Pass `out` to avoid allocation. */
+  /**
+   * Compute full entity world matrix (resolving parent & socket hierarchy) with zero heap allocations
+   * when `out` is supplied. Honors per-axis `scale: Vec3` and `SocketDef.rot`.
+   */
   getEntityWorldMatrix(entityId: string, depth = 0, out?: Float32Array): Float32Array {
     const target = out ?? new Float32Array(16);
     const ent = this.getEntity(entityId);
-    if (!ent || depth > 8) return mat4FromTRS([0, 0, 0], quatIdentity(), [1, 1, 1], target);
-    const s = this.scratchScaleVec;
-    s[0] = ent.scale; s[1] = ent.scale; s[2] = ent.scale;
+    if (!ent || depth >= MAX_HIERARCHY_DEPTH) {
+      return mat4FromTRS([0, 0, 0], IDENTITY_QUAT, ONE_SCALE, target);
+    }
+    const scaleVec = normalizeScale3(ent.scale, this.scratchScaleVecs[depth]);
     if (!ent.parentId) {
-      return mat4FromTRS(ent.pos, ent.rot, s, target);
+      return mat4FromTRS(ent.pos, ent.rot, scaleVec, target);
     }
 
-    const localM = mat4FromTRS(ent.pos, ent.rot, [ent.scale, ent.scale, ent.scale]);
+    const localM = mat4FromTRS(ent.pos, ent.rot, scaleVec, this.scratchLocalMats[depth]);
     const parent = this.getEntity(ent.parentId);
     if (!parent) {
       target.set(localM);
       return target;
     }
-    const parentM = this.getEntityWorldMatrix(ent.parentId, depth + 1);
+    const parentM = this.getEntityWorldMatrix(ent.parentId, depth + 1, this.scratchParentMats[depth]);
 
     if (ent.parentSocket) {
       const pAsset = this.assets.get(parent.assetId);
       const sock = pAsset?.sockets[ent.parentSocket];
       if (pAsset && sock) {
-        const a2l = mat4AssetToLocal(pAsset.pivot, pAsset.voxelScale);
+        const a2l = mat4AssetToLocal(pAsset.pivot, pAsset.voxelScale, this.scratchSockA2lMats[depth]);
         const sockLocal = mat4TransformPoint(a2l, sock.pos);
-        const sockM = mat4FromTRS(sockLocal, quatIdentity(), [1, 1, 1]);
-        return mat4Mul(mat4Mul(parentM, sockM), localM, target);
+        const sockM = mat4FromTRS(sockLocal, sock.rot ?? IDENTITY_QUAT, ONE_SCALE, this.scratchSockMats[depth]);
+        const parentSockM = mat4Mul(parentM, sockM, this.scratchTempMats[depth]);
+        return mat4Mul(parentSockM, localM, target);
       }
     }
     return mat4Mul(parentM, localM, target);
@@ -318,7 +455,7 @@ export class SceneWorld {
     const asset = this.assets.get(ent.assetId);
     const sock = asset?.sockets[socketName];
     if (!asset || !sock) return null;
-    const v2w = this.getVoxelToWorldMatrix(ent);
+    const v2w = this.getVoxelToWorldMatrix(ent, this.scratchRayV2w);
     if (!v2w) return null;
     return mat4TransformPoint(v2w, sock.pos);
   }
@@ -330,7 +467,7 @@ export class SceneWorld {
     const asset = this.assets.get(ent.assetId);
     const sock = asset?.sockets[socketName];
     if (!asset || !sock) return null;
-    const v2w = this.getVoxelToWorldMatrix(ent);
+    const v2w = this.getVoxelToWorldMatrix(ent, this.scratchRayV2w);
     if (!v2w) return null;
     return vec3Norm(mat4TransformDir(v2w, sock.dir ?? [0, 1, 0]));
   }
@@ -340,22 +477,50 @@ export class SceneWorld {
     return sampleTerrainHeight(x, z, this.doc.terrain);
   }
 
+  /** Query terrain surface normal matching `sampleTerrainHeight()` 1:1. */
+  sampleTerrainNormal(x: number, z: number, eps = 0.35): Vec3 {
+    return sampleTerrainNormal(x, z, this.doc.terrain, eps);
+  }
+
   /**
    * Exact 3D voxel-DDA spatial raycast against all visible entities in the scene.
-   * Matches the rendered pixels 1:1 with zero out-of-sync collider meshes!
+   * Matches rendered pixels 1:1, honors `EntityState.sliceClip`, non-uniform scale normals,
+   * and optional tag / ignoreIds filters.
    */
-  raycastEntities(roWorld: Vec3, rdWorldRaw: Vec3, maxDist = 500): SpatialHit | null {
+  raycastEntities(
+    roWorld: Vec3,
+    rdWorldRaw: Vec3,
+    maxDist = 500,
+    filter?: RaycastFilter,
+  ): SpatialHit | null {
     const rdWorld = vec3Norm(rdWorldRaw);
     let best: SpatialHit | null = null;
     const eps = 1e-6;
+    const ignoreSet = filter?.ignoreIds
+      ? filter.ignoreIds instanceof Set
+        ? filter.ignoreIds
+        : new Set(filter.ignoreIds)
+      : null;
+    const reqTag = filter?.tag;
 
     for (const ent of this.doc.entities) {
       if (ent.visible === false) continue;
+      if (ignoreSet && ignoreSet.has(ent.id)) continue;
+      if (reqTag !== undefined && ent.tag !== reqTag) continue;
       const asset = this.assets.get(ent.assetId);
       if (!asset) continue;
-      const v2w = this.getVoxelToWorldMatrix(ent);
+
+      const clipMin = ent.sliceClip ? clamp(ent.sliceClip[0], 0, 1) : 0;
+      const clipMax = ent.sliceClip ? clamp(ent.sliceClip[1], 0, 1) : 1;
+      const zMinF = clipMin * asset.h;
+      const zMaxF = clipMax * asset.h;
+      if (zMaxF <= zMinF + 1e-4) continue;
+      const izMin = clamp(Math.floor(zMinF), 0, asset.h - 1);
+      const izMax = clamp(Math.ceil(zMaxF) - 1, 0, asset.h - 1);
+
+      const v2w = this.getVoxelToWorldMatrix(ent, this.scratchRayV2w);
       if (!v2w) continue;
-      const w2v = mat4Invert(v2w);
+      const w2v = mat4Invert(v2w, this.scratchRayW2v);
 
       const ro = mat4TransformPoint(w2v, roWorld);
       const rd = mat4TransformDir(w2v, rdWorld);
@@ -365,7 +530,7 @@ export class SceneWorld {
 
       const tx0 = (0 - ro[0]) * invX, tx1 = (asset.w - ro[0]) * invX;
       const ty0 = (0 - ro[1]) * invY, ty1 = (asset.l - ro[1]) * invY;
-      const tz0 = (0 - ro[2]) * invZ, tz1 = (asset.h - ro[2]) * invZ;
+      const tz0 = (zMinF - ro[2]) * invZ, tz1 = (zMaxF - ro[2]) * invZ;
 
       const tminX = Math.min(tx0, tx1), tmaxX = Math.max(tx0, tx1);
       const tminY = Math.min(ty0, ty1), tmaxY = Math.max(ty0, ty1);
@@ -376,13 +541,13 @@ export class SceneWorld {
       if (tExit <= tEnter + 1e-4) continue;
 
       const te = tEnter + 1e-4;
-      let px = ro[0] + rd[0] * te;
-      let py = ro[1] + rd[1] * te;
-      let pz = ro[2] + rd[2] * te;
+      const px = ro[0] + rd[0] * te;
+      const py = ro[1] + rd[1] * te;
+      const pz = ro[2] + rd[2] * te;
 
       let ix = clamp(Math.floor(px), 0, asset.w - 1);
       let iy = clamp(Math.floor(py), 0, asset.l - 1);
-      let iz = clamp(Math.floor(pz), 0, asset.h - 1);
+      let iz = clamp(Math.floor(pz), izMin, izMax);
 
       const stepX = rd[0] > eps ? 1 : rd[0] < -eps ? -1 : 0;
       const stepY = rd[1] > eps ? 1 : rd[1] < -eps ? -1 : 0;
@@ -415,11 +580,17 @@ export class SceneWorld {
               roWorld[1] + rdWorld[1] * hitDist,
               roWorld[2] + rdWorld[2] * hitDist,
             ];
+            // Inverse-transpose normal transform (transpose of upper 3x3 of w2v) handles non-uniform scale accurately
+            const worldNormal = vec3Norm([
+              w2v[0] * nLocal[0] + w2v[1] * nLocal[1] + w2v[2] * nLocal[2],
+              w2v[4] * nLocal[0] + w2v[5] * nLocal[1] + w2v[6] * nLocal[2],
+              w2v[8] * nLocal[0] + w2v[9] * nLocal[1] + w2v[10] * nLocal[2],
+            ]);
             best = {
               entityId: ent.id,
               distance: hitDist,
               point: hitWorld,
-              normal: vec3Norm(mat4TransformDir(v2w, nLocal)),
+              normal: worldNormal,
               voxel: [ix, iy, iz],
             };
           }
@@ -432,7 +603,7 @@ export class SceneWorld {
         } else {
           tCur = tmz; iz += stepZ; tmz += tdz; nLocal = [0, 0, -stepZ];
         }
-        if (ix < 0 || ix >= asset.w || iy < 0 || iy >= asset.l || iz < 0 || iz >= asset.h) break;
+        if (ix < 0 || ix >= asset.w || iy < 0 || iy >= asset.l || iz < izMin || iz > izMax) break;
         if (te + tCur > tExit) break;
       }
     }

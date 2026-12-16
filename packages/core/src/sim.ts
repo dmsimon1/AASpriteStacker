@@ -1,0 +1,12 @@
+/**
+ * @aastack/core/sim - Pure ES2022, zero-DOM simulation, math, camera, volume,
+ * parser, animator, and SceneWorld runtime for Node.js, Workers, Deno, Bun, and headless tests.
+ */
+
+export * from "./types.js";
+export * from "./math.js";
+export * from "./camera.js";
+export * from "./volume.js";
+export * from "./parsers.js";
+export * from "./animator-core.js";
+export * from "./scene.js";

@@ -51,13 +51,136 @@ export function vec3Lerp(a: Vec3, b: Vec3, t: number): Vec3 {
   return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
 }
 
+export function vec3ClampLen(a: Vec3, maxLen: number): Vec3 {
+  const l = Math.hypot(a[0], a[1], a[2]);
+  if (l <= maxLen || l <= 1e-8) return [a[0], a[1], a[2]];
+  const s = maxLen / l;
+  return [a[0] * s, a[1] * s, a[2] * s];
+}
+
+/** Frame-rate independent exponential smoothing toward `target` (larger `lambda` = faster snap). */
+export function damp(current: number, target: number, lambda: number, dt: number): number {
+  return lerp(current, target, 1 - Math.exp(-Math.max(0, lambda) * Math.max(0, dt)));
+}
+
+/** Frame-rate independent shortest-arc angular damping in radians. */
+export function dampAngle(currentRad: number, targetRad: number, lambda: number, dt: number): number {
+  let delta = (targetRad - currentRad) % (Math.PI * 2);
+  if (delta > Math.PI) delta -= Math.PI * 2;
+  else if (delta < -Math.PI) delta += Math.PI * 2;
+  return currentRad + delta * (1 - Math.exp(-Math.max(0, lambda) * Math.max(0, dt)));
+}
+
+/** Normalize a uniform or per-axis entity scale into a 3-component Vec3 (optionally writing into `out` to avoid GC). */
+export function normalizeScale3(s: number | Vec3, out: Vec3 = [1, 1, 1]): Vec3 {
+  if (typeof s === "number") {
+    out[0] = s;
+    out[1] = s;
+    out[2] = s;
+  } else {
+    out[0] = s[0];
+    out[1] = s[1];
+    out[2] = s[2];
+  }
+  return out;
+}
+
 export function quatIdentity(): Quat {
   return [0, 0, 0, 1];
+}
+
+export function quatConjugate(q: Quat): Quat {
+  return [-q[0], -q[1], -q[2], q[3]];
 }
 
 export function quatNorm(q: Quat): Quat {
   const l = Math.hypot(q[0], q[1], q[2], q[3]);
   return l > 1e-8 ? [q[0] / l, q[1] / l, q[2] / l, q[3] / l] : [0, 0, 0, 1];
+}
+
+export function quatFromAxisAngle(axis: Vec3, angleRad: number): Quat {
+  const n = vec3Norm(axis);
+  const half = angleRad * 0.5;
+  const s = Math.sin(half);
+  return quatNorm([n[0] * s, n[1] * s, n[2] * s, Math.cos(half)]);
+}
+
+/**
+ * Shortest-arc normalized linear interpolation between two unit quaternions.
+ */
+export function quatNlerp(a: Quat, b: Quat, t: number): Quat {
+  const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  const sign = dot < 0 ? -1 : 1;
+  return quatNorm([
+    lerp(a[0], b[0] * sign, t),
+    lerp(a[1], b[1] * sign, t),
+    lerp(a[2], b[2] * sign, t),
+    lerp(a[3], b[3] * sign, t),
+  ]);
+}
+
+/**
+ * Shortest-arc spherical linear interpolation between two unit quaternions.
+ */
+export function quatSlerp(a: Quat, b: Quat, t: number): Quat {
+  let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  let bx = b[0], by = b[1], bz = b[2], bw = b[3];
+  if (dot < 0) {
+    dot = -dot;
+    bx = -bx; by = -by; bz = -bz; bw = -bw;
+  }
+  if (dot > 0.9995) {
+    return quatNorm([
+      lerp(a[0], bx, t),
+      lerp(a[1], by, t),
+      lerp(a[2], bz, t),
+      lerp(a[3], bw, t),
+    ]);
+  }
+  const theta = Math.acos(clamp(dot, -1, 1));
+  const sinT = Math.sin(theta);
+  const wa = Math.sin((1 - t) * theta) / sinT;
+  const wb = Math.sin(t * theta) / sinT;
+  return quatNorm([
+    a[0] * wa + bx * wb,
+    a[1] * wa + by * wb,
+    a[2] * wa + bz * wb,
+    a[3] * wa + bw * wb,
+  ]);
+}
+
+/**
+ * Build a right-handed Y-up orientation quaternion whose local forward (-Z) points along `forward`.
+ */
+export function quatFromLookRotation(forward: Vec3, up: Vec3 = [0, 1, 0]): Quat {
+  const fwd = vec3Norm(forward);
+  const zAxis: Vec3 = [-fwd[0], -fwd[1], -fwd[2]];
+  let xAxis = vec3Cross(up, zAxis);
+  if (vec3Len(xAxis) < 1e-6) {
+    xAxis = vec3Cross(Math.abs(zAxis[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0], zAxis);
+  }
+  xAxis = vec3Norm(xAxis);
+  const yAxis = vec3Cross(zAxis, xAxis);
+
+  const m00 = xAxis[0], m01 = yAxis[0], m02 = zAxis[0];
+  const m10 = xAxis[1], m11 = yAxis[1], m12 = zAxis[1];
+  const m20 = xAxis[2], m21 = yAxis[2], m22 = zAxis[2];
+  const tr = m00 + m11 + m22;
+
+  if (tr > 0) {
+    const s = Math.sqrt(tr + 1) * 2;
+    return quatNorm([(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]);
+  }
+  if (m00 > m11 && m00 > m22) {
+    const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
+    return quatNorm([0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]);
+  }
+  if (m11 > m22) {
+    const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
+    return quatNorm([(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]);
+  }
+  const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+  return quatNorm([(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]);
 }
 
 export function quatMul(a: Quat, b: Quat): Quat {

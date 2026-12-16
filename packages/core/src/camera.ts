@@ -144,8 +144,122 @@ export interface ScreenProjection {
   y: number;
   /** Normalized depth in [0..1] (0 = near, 1 = far). */
   depth: number;
-  /** True when the point lies inside the camera's near/far clip range. */
+  /** True when the point lies in front of the camera and inside the near/far clip range. */
   visible: boolean;
+}
+
+export interface WorldPointProjection {
+  /** Unclamped screen X in CSS/logical pixels from left edge. */
+  x: number;
+  /** Unclamped screen Y in CSS/logical pixels from top edge. */
+  y: number;
+  /** Normalized depth in [0..1] (0 = near, 1 = far). */
+  depth: number;
+  /** True when the point lies strictly in front of the camera plane (clipW > 0). */
+  inFront: boolean;
+  /** True when the point is in front and inside the visible viewport & near/far range. */
+  inView: boolean;
+  /** Clamped screen X inside [marginPx, viewportW - marginPx] for off-screen waypoint/enemy arrows. */
+  edgeX: number;
+  /** Clamped screen Y inside [marginPx, viewportH - marginPx] for off-screen waypoint/enemy arrows. */
+  edgeY: number;
+  /** Direction angle in radians from viewport center toward the clamped edge indicator. */
+  edgeAngle: number;
+  /** Inverse clip-W perspective scale factor (1.0 for orthographic/oblique cameras). */
+  scale: number;
+}
+
+/**
+ * Zero-allocation world-to-screen projection using a precomputed ViewProj matrix.
+ * Properly detects points behind perspective cameras (clipW <= 0) without mirroring,
+ * and computes clamped viewport-edge coordinates and angle for off-screen HUD indicators.
+ */
+export function projectWorldPoint(
+  worldPos: Vec3,
+  viewProj: Float32Array,
+  viewportW: number,
+  viewportH: number,
+  marginPx = 24,
+  out?: WorldPointProjection,
+): WorldPointProjection {
+  const res: WorldPointProjection = out ?? {
+    x: 0,
+    y: 0,
+    depth: 0,
+    inFront: false,
+    inView: false,
+    edgeX: 0,
+    edgeY: 0,
+    edgeAngle: 0,
+    scale: 1,
+  };
+  const [wx, wy, wz] = worldPos;
+  const cx = viewProj[0] * wx + viewProj[4] * wy + viewProj[8] * wz + viewProj[12];
+  const cy = viewProj[1] * wx + viewProj[5] * wy + viewProj[9] * wz + viewProj[13];
+  const cz = viewProj[2] * wx + viewProj[6] * wy + viewProj[10] * wz + viewProj[14];
+  const cw = viewProj[3] * wx + viewProj[7] * wy + viewProj[11] * wz + viewProj[15];
+
+  const halfW = viewportW * 0.5;
+  const halfH = viewportH * 0.5;
+  const margin = Math.max(0, Math.min(marginPx, Math.min(halfW, halfH) - 1));
+  const maxDx = Math.max(1, halfW - margin);
+  const maxDy = Math.max(1, halfH - margin);
+
+  const inFront = cw > 1e-6;
+  res.inFront = inFront;
+
+  if (inFront) {
+    const invW = 1 / cw;
+    const ndcX = cx * invW;
+    const ndcY = cy * invW;
+    const ndcZ = cz * invW;
+    const sx = (ndcX * 0.5 + 0.5) * viewportW;
+    const sy = (0.5 - ndcY * 0.5) * viewportH;
+    const inView = ndcX >= -1 && ndcX <= 1 && ndcY >= -1 && ndcY <= 1 && ndcZ >= -1 && ndcZ <= 1;
+
+    res.x = sx;
+    res.y = sy;
+    res.depth = ndcZ * 0.5 + 0.5;
+    res.inView = inView;
+    res.scale = invW;
+
+    const dx = sx - halfW;
+    const dy = sy - halfH;
+    res.edgeAngle = Math.atan2(dy, dx);
+    if (inView) {
+      res.edgeX = Math.max(margin, Math.min(viewportW - margin, sx));
+      res.edgeY = Math.max(margin, Math.min(viewportH - margin, sy));
+    } else {
+      const t = Math.max(Math.abs(dx) / maxDx, Math.abs(dy) / maxDy, 1e-6);
+      res.edgeX = halfW + dx / t;
+      res.edgeY = halfH + dy / t;
+    }
+    return res;
+  }
+
+  // Point is behind the camera plane: keep direction consistent without mirroring onto the viewport.
+  const absW = Math.max(Math.abs(cw), 1e-6);
+  const ndcX = cx / absW;
+  const ndcY = cy / absW;
+  const ndcZ = cz / absW;
+  res.x = (ndcX * 0.5 + 0.5) * viewportW;
+  res.y = (0.5 - ndcY * 0.5) * viewportH;
+  res.depth = ndcZ * 0.5 + 0.5;
+  res.inView = false;
+  res.scale = 0;
+
+  // Clip-space cx/cy already carry true camera-right (+X) and camera-up (+Y) signs before dividing by negative cw.
+  let dx = cx;
+  let dy = -cy;
+  if (Math.hypot(dx, dy) < 1e-6) {
+    dx = 0;
+    dy = 1;
+  }
+  const t = Math.max(Math.abs(dx) / maxDx, Math.abs(dy) / maxDy, 1e-6);
+  res.edgeX = halfW + dx / t;
+  res.edgeY = halfH + dy / t;
+  res.edgeAngle = Math.atan2(dy, dx);
+  return res;
 }
 
 /** Project a 3D world point [X, Y, Z] to 2D canvas/DOM coordinates for aligning HUDs or 2D tile overlays. */
@@ -157,12 +271,12 @@ export function projectWorldToScreen(
 ): ScreenProjection {
   const aspect = viewportW / Math.max(viewportH, 1);
   const vp = computeCameraViewProj(cam, aspect);
-  const ndc = mat4TransformPoint(vp, worldPos);
+  const p = projectWorldPoint(worldPos, vp, viewportW, viewportH, 0);
   return {
-    x: (ndc[0] * 0.5 + 0.5) * viewportW,
-    y: (0.5 - ndc[1] * 0.5) * viewportH,
-    depth: ndc[2] * 0.5 + 0.5,
-    visible: ndc[2] >= -1 && ndc[2] <= 1,
+    x: p.x,
+    y: p.y,
+    depth: p.depth,
+    visible: p.inFront && p.depth >= 0 && p.depth <= 1,
   };
 }
 
