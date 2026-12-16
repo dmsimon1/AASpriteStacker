@@ -1,13 +1,14 @@
-# AASpriteStacker (@aastack/* v0.2.0) - Frontier AI Agent SDK Specification
+# AASpriteStacker (@aastack/* v0.3.0) - Frontier AI Agent SDK Specification
 
-Zero-dependency, mobile-first, anti-aliased 6-DOF, 2.5D sprite-stacking, and continuous-SDF rendering engine for WebGL2.
+Zero-dependency, mobile-first, anti-aliased 6-DOF, 2.5D sprite-stacking, and continuous-SDF game engine SDK for WebGL2 and headless Node.js.
 
 ## Coordinate Convention
 - **World Space:** Right-handed Y-up (`+X` right, `+Y` up/altitude, `-Z` forward).
 - **Voxel Asset Space:** `[0..W, 0..L, 0..H]` (`+X` right, `+Y` nose/forward, `+Z` up/roof).
   - `mat4AssetToLocal` maps asset `(x, y, z)` to world `(x - pivotX, z - pivotZ, -(y - pivotY)) * voxelScale`.
+  - Grounded buildings and props should set `pivot: [W * 0.5, L * 0.5, 0]`.
 
-## Quickstart (`@aastack/core`)
+## Quickstart (`@aastack/core` & `@aastack/kernel`)
 ```ts
 import { AASpriteRenderer, SceneWorld, createIsometricCamera, loadSliceStripUrl, loadVoxUrl } from "@aastack/core";
 
@@ -23,8 +24,8 @@ const renderer = new AASpriteRenderer(canvas, { background: "transparent", quali
 // Optional terrain backdrop: import { TERRAIN_FS } from "@aastack/core/terrain" -> new AASpriteRenderer(canvas, { terrainShader: TERRAIN_FS })
 world.registerAsset(await loadSliceStripUrl("/car_slices.png", { id: "car", slices: 20 }));
 world.applyPatch([
-  { op: "set", path: "style", value: "arcade-8bit" }, // "arcade-8bit" | "hd-2d" | "smooth-toy" | "retro-raw"
-  { op: "set", path: "aaMode", value: "voxel-dda" },  // "voxel-dda" | "smooth-sdf" | "legacy"
+  { op: "set", path: "style", value: "miniature-daylight" }, // "arcade-8bit" | "hd-2d" | "smooth-toy" | "retro-raw" | "miniature-daylight"
+  { op: "set", path: "aaMode", value: "voxel-dda" },         // "voxel-dda" | "smooth-sdf" | "bandlimited" | "legacy"
   { op: "spawn", entity: { id: "hero", assetId: "car", pos: [0, 2.8, 0], rot: [0, 0, 0, 1], scale: 1, outline: true, aaPriority: "hero" } },
 ]);
 
@@ -34,25 +35,75 @@ function loop(dt: number) {
 }
 ```
 
+For full deterministic games (fixed-step sim, physics, audio, input, UI, scenes, headless Node playtesting), boot with `createGameApp()` from `@aastack/kernel`:
+```ts
+import { createGameApp, unstackEntity } from "@aastack/kernel";
+
+const app = createGameApp({ canvas, uiCanvas, container, seed: 42 }); // omit canvas or set headless: true in Node.js!
+app.start(); // or app.stepTicks(120) headlessly; verify with app.checksum()
+```
+
 ## First-Principles Iterative Hooks
 1. **Patchable SceneIR:** `world.applyPatch(ops)` (`"set" | "spawn" | "remove" | "updateEntity"`), `world.undo()`, `world.redo()`.
-2. **Deterministic Time-Travel:** `const snap = world.snapshot(); world.restore(snap);`
+2. **Deterministic Time-Travel:** `const snap = world.snapshot(); world.restore(snap);` (or `<0.2ms` binary `app.snapshotBinary()` / `app.restoreBinary()`).
 3. **Hot-Swappable Asset Registry:** `world.registerAsset(newAsset)` updates GPU 3D textures automatically by content hash; `renderer.evictAsset(assetId)` frees GPU textures per asset.
 4. **Semantic Sockets:** `world.getSocketWorldPos("jet", "wingtipL")` & `world.getSocketWorldDir("jet", "thrusterL")`.
-5. **Spatial & 2.5D Picking Queries (1:1 with Rendered Pixels):** `world.sampleTerrainHeight(x, z)`, `world.raycastEntities(ro, rd, maxDist)`, `projectWorldToScreen(pos, cam, w, h)`, and `unprojectScreenToGround(sx, sy, cam, w, h, groundY)`.
-6. **Introspection & QA:** `renderer.getStats()` (FPS, frameMs, gpuMs, quality, DRS, DPR, drawCalls, isMobile) and `renderer.captureDataUrl(world)`.
-7. **Live AA Quality, Instancing & Background Softswitches:** `renderer.setQuality("eco" | "balanced" | "ultra", world)` toggles `2×` / `4×` / `8×` RGSS, DPR (`1.25×` / `1.5×` / `2.0×`), and half-res vs. full-res JFA outlines at runtime; `renderer.setInstanceBatching("auto" | "aggressive" | "off")` batches same-asset entities via WebGL2 `drawElementsInstanced` (64+ stacks in 1 draw call); `renderer.setBackground("transparent" | "studio" | "solid" | "terrain", rgb?)` switches backdrop mode with zero context rebuild.
-8. **First-Class 2.5D Isometric / Oblique Cameras & Multi-Frame Animation:** `createIsometricCamera({ preset: "dimetric-2to1" | "isometric" | "oblique-stack" | "topdown-3quarter", pixelsPerUnit?, viewportHeightCss? })`, explicit `entity.normalSmoothness` (`0..1`), `entity.aaPriority` (`"hero" | "auto"`), and zero-GC `SpriteStackAnimator` (`registerClip`, `bindEntity`, `update`).
+5. **Spatial & 2.5D Picking Queries (1:1 with Rendered Pixels):** `world.sampleTerrainHeight(x, z)`, `world.raycastEntities(ro, rd, maxDist)`, `projectWorldToScreen(pos, cam, w, h)`, `projectWorldPoint(pos, viewProj, w, h)`, and `unprojectScreenToGround(sx, sy, cam, w, h, groundY)`.
+6. **Introspection & QA:** `renderer.getStats()` (FPS, frameMs, gpuMs, quality, DRS, DPR, drawCalls, vramMB, gpuAssets, isMobile) and `renderer.captureDataUrl(world)`.
+7. **Live AA Quality, Instancing & Background Softswitches:** `renderer.setQuality("eco" | "balanced" | "ultra", world)` toggles `2x` / `4x` / `8x` RGSS, DPR (`1.25x` / `1.5x` / `2.0x`), and half-res vs. full-res JFA outlines at runtime; `renderer.setInstanceBatching("auto" | "aggressive" | "off")` batches same-asset entities via WebGL2 `drawElementsInstanced` (64+ stacks in 1 draw call); `renderer.setBackground("transparent" | "studio" | "solid" | "terrain", rgb?)` switches backdrop mode with zero context rebuild.
+8. **First-Class 2.5D Isometric / Oblique Cameras, Custom Passes & Per-Instance FX:** `createIsometricCamera({ preset: "dimetric-2to1" | "isometric" | "oblique-stack" | "topdown-3quarter", pixelsPerUnit?, viewportHeightCss? })`, explicit `entity.normalSmoothness` (`0..1`), `entity.aaPriority` (`"hero" | "auto"`), `entity.sliceClip` (`[zMin, zMax]`), `entity.bend` (`[bendX, bendY]` parabolic Z-shear), `entity.tint` (`[r, g, b, hitFlash]`), `entity.alpha`, `renderer.registerWorldPass(pass)` (`"beforeEntities" | "afterEntities" | "afterRibbons"`), `renderer.registerPostPass(pass)` (with `colorTex`, `auxTex`, `depthTex`), and zero-GC `SpriteStackAnimator` (`registerClip`, `bindEntity`, `update`).
 
-## Live Agent Dev Bridge (`@aastack/bridge` + `@aastack/mcp`)
+## Modular `@aastack/core` Subpaths (`v0.3.0`)
+- **`@aastack/core/sim`:** Pure ES2022, zero-DOM simulation runtime (`types`, `math`, `camera`, `volume`, `parsers`, `animator-core`, `scene`) for Node.js, Workers, Deno, Bun, and deterministic tests. Pass `computeSdf: false` to `createVolumeAsset()` for fast crisp micro-voxel `voxel-dda` builds.
+- **`@aastack/core/viewport`:** `createViewportManager(container, glCanvas, { mode: "expand" | "fit" | "integer" | "cover", designWidth, designHeight, maxDpr, onResize })`, pure `computeViewportLayout()`, live mobile safe-area insets, `clientToGame()`, `compositeCapture(uiCanvas)`, and `createCompositeStream(uiCanvas, fps)`.
+- **`@aastack/core/assets`:** `AssetManager` (`loadManifest` with bounded concurrency, in-flight dedup, `AbortSignal`, progress; `acquireScope`/`releaseScope` ref-counted scopes; `maxVramMB` LRU VRAM eviction) supporting `vox | slices | animGrid | blueprint | geofield | audio | font | tilemap | json`, plus zero-dep `normalizeTilemap(raw, "tiled" | "ldtk" | "auto")` for Tiled `.tmj` and LDtk `.ldtk`.
+- **`@aastack/core/worker`:** `createVolumeWorkerPool({ maxWorkers, workerUrl })`, `handleVolumeWorkerMessage()`, and `collectVolumeTransferables()` for zero-copy off-main-thread `.vox`/slice/grid/volume compilation (no `SharedArrayBuffer` required; automatic microtask-yielded sync fallback in Node).
+- **`@aastack/core/input`:** `InputManager` / `createInputManager()` + `DEFAULT_ACTION_MAP` supporting keyboard, mouse, Standard Gamepad radial deadzones + dual-motor `rumble()`, multi-touch virtual sticks/buttons, fixed-step edge latching (`pressed`, `justPressed`, `justReleased`, `value`, `axis`, `vector2`), `buffer()`/`consumeBuffer()`, `markCoyote()`/`coyote()`, `rebindNext()`, macOS Meta & blur stuck-key clearing, and headless `injectAction()`.
+- **`@aastack/core/audio`:** `AudioEngine` / `createAudioEngine()`, `SYNTH_PRESETS` (`jump`, `laser`, `hit`, `explosion`, `coin`, `powerup`, `click`, `step`, `unstack`), `synthesizePcm()`, 5 mixer buses (`master`, `sfx`, `music`, `ui`, `voice`) + brickwall `DynamicsCompressor` limiter, polyphony voice stealing, per-SFX cooldown, 3D spatial panning (`setListener`), decoded `loadSound()`, streaming `playMusicStream()` with equal-power crossfades, `createSequencer()`, iOS Safari unlock/recovery, and zero-DOM headless spy `getLog()`.
+- **`@aastack/core/ui`:** `UIManager` / `createUIManager()`, `I18nStore`, `wrapTextLines()` (`Intl.Segmenter` Latin/CJK/emoji wrapping), embedded 5x7 ASCII pixel font + DPR-snapped outlined UTF-8 fallback (`drawText`), world-anchored `addFloatingText`/`drawFloatingTexts`, `drawWorldBar`, `drawSpeechBubble`, `drawEdgeMarker`, and keyboard/gamepad focus menus (`pushMenu`, `popMenu`, `handleMenuInput`, `drawActiveMenu`).
+- **`@aastack/core/save`:** `SaveSystem` / `createSaveSystem({ gameId, version, migrations, backend, maxHighScores, validate })`, cascading `AutoSaveBackend` (`IndexedDB -> localStorage -> Memory`, Safari private-mode safe), `fnv1a32` checksum verification, automatic rotating `${slot}:__bak` corruption recovery, sequential schema `migrations`, settings (`saveSettings`/`loadSettings`), high scores (`submitHighScore`/`getHighScores`), binary replays (`saveReplay`/`loadReplay`), `exportJson`/`importJson`, and `bindAutoFlush()` (`pagehide`/`visibilitychange`).
+
+## Deterministic Game Kernel (`@aastack/kernel` v0.3.0)
+All subpaths (`sim`, `scene`, `physics`, `anim`, `nav`) are 100% zero-DOM pure ES2022 and run identically in headless Node.js and WebGL2 browsers.
+- **Root (`@aastack/kernel`):** `createGameApp(opts)` / `GameApp` orchestrating `world`, `loop`, `rng`, `events`, `scenes`, `prefabs`, `physics`, `tweens`, `input`, `audio`, `ui`, optional `renderer` + `viewport`, `app.use(plugin)` (`KernelPlugin`), `stepFixed()`, `stepTicks(count)`, `renderFrame()`, `start()`/`stop()`, `snapshotBinary()`/`restoreBinary()`, `checksum()`, and `dispose()`.
+- **`@aastack/kernel/sim`:** `FixedLoop` (`fixedDt`, `maxSubSteps`, `maxFrameDt`, `tick`, `time`, `alpha`, `timeScale`, `paused`, `stepOnce`, `advance`), `SeededRng` (Mulberry32) & `createDualRng(seed)` (`rng.sim` deterministic vs `rng.fx` cosmetic), quantized `InputFrame` (`encodeInputFrame`/`decodeInputFrame`) + `ReplayBuffer` (`encode`/`decode`), `<0.2ms` `captureSimSnapshot`/`restoreSimSnapshot`, and `computeWorldChecksum`.
+- **`@aastack/kernel/scene`:** `SceneStack` (`push`/`pop`/`replace`/`clear`, `transparent`, `blocksUpdate`, `fade`/`wipe` transitions), LIFO `CleanupScope` (`onCleanup`), typed `EventBus`, hierarchical socket `PrefabRegistry`, and zero-GC pre-allocated `EntityPool`.
+- **`@aastack/kernel/physics`:** `PhysicsWorld` with collision layers (`LAYER_WORLD | PLAYER | ENEMY | PROJECTILE | TRIGGER | DEBRIS | FOLIAGE | ALL`), `aabb | sphere | capsule` shapes, `sweepShape` swept TOI CCD, kinematic `moveAndSlide(bodyId, vel, dt, { maxSlopeDeg, stepHeight, world })` (wall sliding, slopes, terrace step-up), deterministic sorted `onTriggerEnter/Stay/Exit` + `onContact`, `addForceField` (`"radial" | "vortex" | "directional"`, pushing dynamic debris and driving spring-damped GPU foliage `EntityState.bend`), and signature 1-draw-call `unstackEntity(world, physics, entityId, opts)` splitting any entity into hardware-instanced `sliceClip` slabs with accurate `sliceComOffsetY` center-of-mass tumble physics.
+- **`@aastack/kernel/anim`:** 19 Penner `Ease` curves + `cubicBezier()`, group-aware `TweenManager` (`"sim" | "ui" | "camera"` pause isolation), unconditionally stable analytical `Spring` & `SpringVec3`, volume-preserving `squashStretch(amount, axis)`, event-driven `AnimFSM` (`onFrameEvent`, `serialize`/`restore`), and socket-hierarchy `RigAnimator` (`quatSlerp` crossfades, layer overlays, `setAimOverride`).
+- **`@aastack/kernel/nav`:** `NavGrid` (`Uint8Array` XZ cost grid, `stampBox`, `stampCircle`, `bakeFromPhysics`), zero-GC typed-array binary-heap `findPath(grid, start, goal, { allowDiagonal, smooth, maxExpansions })`, `smoothPath()`, `hasLineOfSight()` (grid DDA + 3D terrain crest occlusion), O(1) crowd `FlowField` / `buildFlowField()`, Reynolds steering (`steerSeek`, `steerArrive`, `steerAvoidObstacles`, `steerFlock`), JSON-serializable `StateMachine<TContext>`, and serializable `BehaviorTree<TContext>` (`btSelector`, `btSequence`, `btParallel`, `btInverter`, `btRepeater`, `btCooldown`, `btCondition`, `btAction`).
+
+## Opt-In DevTools (`@aastack/devtools`) & Project Scaffolder (`create-aastack`)
+- **`@aastack/devtools` (0 KB in production when unused):** 1-line `app.use(createDevToolsPlugin())` or `attachDevTools(app)` providing:
+  - `createWireframeWorldPass`: single-draw-call WebGL2 `gl.LINES` `WorldPass` visualizing physics colliders, semantic sockets, `ForceField` radii, and `NavGrid`/paths.
+  - `TimeScrubber`: 10-second (600-frame) circular binary `SimSnapshot` ring buffer for instant rewind/step debugging.
+  - `ProfilerHud`: F3-toggled overlay with frame-time sparkline, VRAM/drawCalls/entities/bodies/audio counters, GC spike alert, wireframe toggle, and time scrubber slider.
+  - `CrashOverlay` & `buildAiDebugBundle`: catches uncaught runtime/WebGL errors with a 1-click **Copy AI Debug Bundle** JSON export.
+- **`create-aastack`:** Zero-dependency Node >= 20 CLI and pure browser 1-click Eject generator (`create-aastack/templates`):
+  - CLI: `npx create-aastack <project-name> --template unstack-arcade|isometric-rpg|flight-6dof|blank [--dir path] [--no-devtools] [--no-mcp]`.
+  - Programmatic API: `generateProjectFiles()`, `ejectSceneToProjectFiles()` (browser-safe `Record<string, string>`), `SCAFFOLD_TEMPLATES`, `normalizePackageName()`, `scaffoldProjectToDir()`, `ejectSceneToDir()`, `writeProjectFilesToDir()`.
+  - Generated projects include `package.json`, `tsconfig.json`, `vite.config.ts`, `index.html`, `src/main.ts`, `src/game.ts`, `tests/headless-sim.test.mjs`, `.mcp.json` wired to `@aastack/mcp`, and `README.md`.
+
+## Live Agent Dev Bridge, MCP App & Daemon (`@aastack/bridge` + `@aastack/mcp`)
 - Opt-in browser client (`@aastack/bridge/client`): lazy-load `connectDevBridge({ world, renderer }, { title })` when `?bridge=1` is set (`ws://127.0.0.1:8787`, zero production bloat).
-- Strict Draft 2020-12 JSON Schemas + vendor-neutral adapters (`@aastack/bridge/schemas`): `toOpenAITools()`, `toAnthropicTools()`, `toGeminiFunctionDeclarations()`.
+- Strict Draft 2020-12 JSON Schemas & per-provider compilers (`@aastack/bridge/schemas`): `compileStrictSchema(schema, "gemini" | "openai-strict" | "anthropic" | "ollama-compact")`, `toGeminiInteractionsTools()`, `toOpenAIResponsesTools()`, `toAnthropicCachedTools()`, plus `toOpenAITools()`, `toAnthropicTools()`, `toGeminiFunctionDeclarations()`.
 - 3D Geometric Linter (`@aastack/bridge/linter`): `lintVolumeAsset()` detects floating disconnected voxel islands (3D BFS), out-of-bounds/detached sockets, empty volumes, and mobile VRAM budgets.
-- MCP Server (`@aastack/mcp` -> `node packages/mcp/dist/server.js`): embedded zero-dep RFC 6455 localhost WebSocket relay with multi-agent leader/follower port sharing.
-  - **Live tools:** `aastack_live_sessions`, `aastack_live_state`, `aastack_live_patch`, `aastack_live_undo`, `aastack_live_redo`, `aastack_live_hot_swap_blueprint`, `aastack_live_query`, `aastack_live_snapshot`, `aastack_live_restore`, `aastack_live_capture` (native MCP `image/png`), `aastack_live_capture_views` (2x2 labeled PNG contact sheet: `turntable` or `scene`).
+- MCP Server & Daemon (`@aastack/mcp` -> `npx -y @aastack/mcp`, `aastack-mcp`, and standalone `aastackd --port 8787`; subpath exports `.`, `./relay`, `./daemon`, `./app`):
+  - Embedded zero-dep RFC 6455 localhost WebSocket relay with multi-agent leader/follower port sharing, strict loopback binding (`127.0.0.1`), `Origin` allowlist, and `aastackd` HTTP routes (`GET /health`, `POST /mcp` Streamable HTTP JSON-RPC 2.0, `ALL /proxy/ollama/*` streaming CORS proxy).
+  - **SEP-1865 MCP App Live Viewport (`@aastack/mcp/app`):** `aastack_live_viewport` serves the self-contained strict-CSP `ui://aastack/viewport.html` (`text/html;profile=mcp-app`) interactive viewport side pane with `buildViewportStructuredContent(world, opts)`.
+  - **Live, Playtest & Scaffold tools:** `aastack_live_viewport`, `aastack_live_sessions`, `aastack_live_state`, `aastack_live_patch`, `aastack_live_undo`, `aastack_live_redo`, `aastack_live_hot_swap_blueprint`, `aastack_live_query`, `aastack_live_snapshot`, `aastack_live_restore`, `aastack_live_capture` (native MCP `image/png`), `aastack_live_capture_views` (2x2 labeled PNG contact sheet: `turntable` or `scene`), `aastack_simulate_playtest` (headless deterministic fixed-tick playtest & checksum verifier), and `aastack_scaffold_project` (standalone Vite + TS project scaffold/eject).
   - **Offline & Persistence tools:** `aastack_compile_blueprint`, `aastack_save_blueprint`, `aastack_export_scene`, `aastack_inspect_vox`, `aastack_carve_4view`, `aastack_validate_scene_ir`, `aastack_get_sdk_spec`.
+- **Google Antigravity Plugin (`plugins/antigravity-aasprite/`):** Official publishable plugin manifest (`plugin.json`), `mcp_config.json`, always-on `rules/AGENTS.md`, `skills/aasprite-game-dev/SKILL.md`, and `assets/logo.svg`.
 
-## AA-GeoField Continuous SDF & Wrapped Surface UVs (`@aastack/geofield` v0.2.0)
+## Frontier AI Codecs (`@aastack/ai`) & Headless Benchmark (`@aastack/bench`)
+- **`@aastack/ai` (Root):** `createAgentDriver({ codec, tools, executeTool, world, radarOptions, systemInstruction, responseSchema, maxTurns, fetchImpl, onTurn })` multi-turn driver that automatically injects `renderAsciiRadar(world)` when `codec.supportsVision === false` and a tool returns images.
+- **`@aastack/ai/gemini`:** `createGeminiCodec()`, `buildGeminiStructuredFormat()`, `GEMINI_MODELS` (`hydrogen: "gemini-4-hydrogen"`, `neon: "gemini-4-neon"`, `carbon: "gemini-4-carbon"`, `flashLite: "gemini-3.5-flash-lite"`). Targets `@google/genai` >= 3.8.0 Interactions API (`POST /v1/interactions`) with `previous_interaction_id`, multimodal `function_result`, and `response_format`. Never use deprecated `gemini-2.5/2.0/1.5` or `@google/generative-ai`.
+- **`@aastack/ai/openai`:** `createOpenAICodec()`, `OPENAI_MODELS` (`gpt52: "gpt-5.2"`, `gpt5Mini: "gpt-5-mini"`, `o4Mini: "o4-mini"`). Targets Responses API (`POST /v1/responses`) with `strict: true` tools, `previous_response_id`, `text.format` (`type: "json_schema"`, `strict: true`), and multimodal `function_call_output`.
+- **`@aastack/ai/anthropic`:** `createAnthropicCodec()`, `ANTHROPIC_MODELS` (`sonnet: "claude-sonnet-4-6"`, `opus: "claude-opus-4-6"`, `haiku: "claude-haiku-4-5"`). Targets Messages API (`POST /v1/messages`) with `cache_control: { type: "ephemeral" }` breakpoints on system prompt + final tool and multimodal `tool_result` blocks.
+- **`@aastack/ai/ollama`:** `createOllamaCodec()` (`apiMode: "ollama" | "openai-compat"`, `vision: false` default, `ollama-compact` schemas), `OLLAMA_MODELS` (`qwen25Coder14b`, `gemma4_31b`, `llama33`, `deepseekR1`), supporting Ollama (`/api/chat`), vLLM / llama.cpp (`/v1/chat/completions`), and `aastackd` `/proxy/ollama/*`.
+- **`@aastack/ai/radar`:** `renderAsciiRadar(world, { width, height, center, span })` & `classifyEntityGlyph(entity)` (`P|B|V|T|R|*`) top-down XZ ASCII spatial map for text-only models.
+- **`@aastack/bench` (`npx @aastack/bench` / `aastack-bench`):** Stage-1 pure-Node deterministic benchmark suite (`runBenchmarkSuite()`, `formatBenchMarkdown()`, `BUILTIN_BENCH_TASKS`: `microvoxel-sculpt-lint`, `physics-ccd-stepup`, `sprite-unstack-com`, `crowd-flowfield-nav`, `deterministic-replay-save`, `scaffold-and-tool-dispatch`). CLI options: `--markdown`, `--json`, `--task <id>`, `--out <path>`.
+
+## AA-GeoField Continuous SDF & Wrapped Surface UVs (`@aastack/geofield` v0.3.0)
 - **Narrow-Band SDF Compiler:** `compileGeoVolume({ id, w, l, h, voxelScale, pivot?, sockets?, narrowBand?, evaluate: (x, y, z, out) => void })` evaluates exact continuous SDFs (`R16F`), `RG8` emissive+material IDs (`MATERIAL_ID`: `matte`, `stone`, `wood`, `foliage`, `terracotta`, `metal`, `glass`, `bioFluid`), and seam-free periodic wrapped surface UVs (`uvPhaseU8`: `[cos(2*pi*u), sin(2*pi*u), cos(2*pi*v), sin(2*pi*v)]` on `TEXTURE4`) using a `4x4x4` coarse-to-fine narrow-band grid (`skipEdgeDilation: true`).
 - **Primitives & CSG:** `sdBox`, `sdRoundBox`, `sdCylinderX/Y/Z`, `sdCappedConeZ`, `sdEllipsoid`, `sdTorus`, `sdCapsule`, `sdPitchedRoofY`, `sdArchY`, `sdLatheZ`, `sampleCatmullRomSpline`, `sdSplineLoft`, `GeoFieldState` (`union`, `smoothUnion`, `subtract`, `paint`, `setUv`), `opSmoothMin`, `opSmoothMinD`, `opSmoothSubtract`, `opOnion`, `opPolarFold`.
 - **Functional Fields, Scattering & Simulation:** `fbm3`, `ridge3`, `voronoi3`, `vnoise3`, `hash31`, `scatterOnSdf`, `SimulationZone`.
@@ -62,7 +113,8 @@ function loop(dt: number) {
 
 ## Asset Ingest Formats
 - **Continuous Procedural SDF (`@aastack/geofield`):** `compileGeoVolume(...)` (exact `R16F` SDF + `MATERIAL_ID` + wrapped `uvPhaseU8`).
-- **Declarative Blueprints (`@aastack/blueprint`):** `compileBlueprint({ id, size: [W,L,H], voxelScale, ops: [box|sphere|ellipsoid|capsule|wedge|torus|paint], sockets })`. Supports `subtract: true` (hollow cavities), `mirrorX: true`, `emissive: true`.
+- **Declarative Blueprints (`@aastack/blueprint`):** `compileBlueprint({ id, size: [W,L,H], voxelScale, ops: [box|sphere|ellipsoid|capsule|wedge|torus|paint|sliceGrid], sockets })`. Supports `sliceGrid` (layered ASCII Z-slices with `palette`, `emissiveKeys`, `eraseKeys`, `repeat`), `subtract: true` (hollow cavities), `mirrorX: true`, and `emissive: true`.
+- **Procedural Micro-Voxel (`VoxelCanvas` + `createVolumeAsset`):** Write recessed facades, mullions, eaves, stippled foliage, and tonal noise directly into RGBA + emissive `Uint8Array` grids with `computeSdf: false` for fast crisp `voxel-dda` architecture.
 - **MagicaVoxel `.vox`:** `parseVox(arrayBuffer, { id, voxelScale })`.
 - **Horizontal `slices.png` strips:** `loadSliceStripPixels(rgba, stripW, stripH, { id, slices })`.
 - **4-View Orthographic PNGs (Python CLI):** `python3 skills/aa-sprite-stacking/scripts/aa_views_to_slices.py views.png slices.png --slices 36 --sdf sdf.png --preview check.png`.

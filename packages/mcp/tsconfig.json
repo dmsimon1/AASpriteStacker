@@ -9,7 +9,9 @@
   "references": [
     { "path": "../core" },
     { "path": "../blueprint" },
-    { "path": "../bridge" }
+    { "path": "../bridge" },
+    { "path": "../kernel" },
+    { "path": "../create-aastack" }
   ],
   "include": ["src"]
 }

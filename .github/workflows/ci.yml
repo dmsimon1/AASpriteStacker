@@ -18,6 +18,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: node packages/bench/dist/cli.js --markdown
       - run: npm run build:site
       - name: Verify publishable workspace tarballs
         run: |
@@ -28,7 +29,9 @@ jobs:
           npm pack --dry-run --workspace=@aastack/geofield
           npm pack --dry-run --workspace=@aastack/blueprint
           npm pack --dry-run --workspace=@aastack/bridge
+          npm pack --dry-run --workspace=@aastack/ai
           npm pack --dry-run --workspace=@aastack/mcp
+          npm pack --dry-run --workspace=@aastack/bench
 
   python:
     runs-on: ubuntu-latest
