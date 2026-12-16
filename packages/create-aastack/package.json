@@ -1,0 +1,53 @@
+{
+  "name": "create-aastack",
+  "version": "0.2.0",
+  "description": "Zero-dependency Vite + TypeScript project scaffolder and 1-click Eject generator for AASpriteStacker games.",
+  "license": "MIT",
+  "homepage": "https://aasprite.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dmsimon1/AASpriteStacker.git",
+    "directory": "packages/create-aastack"
+  },
+  "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
+  "keywords": [
+    "create-aastack",
+    "sprite-stacking",
+    "scaffolder",
+    "vite",
+    "typescript",
+    "webgl2",
+    "gamedev",
+    "ai-native"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "bin": {
+    "create-aastack": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./templates": {
+      "types": "./dist/templates.d.ts",
+      "import": "./dist/templates.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}

@@ -9,6 +9,7 @@ export * from "./sim.js";
 export * from "./scene.js";
 export * from "./physics.js";
 export * from "./anim.js";
+export * from "./nav.js";
 
 import {
   AASpriteRenderer,

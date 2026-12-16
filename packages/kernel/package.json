@@ -37,6 +37,10 @@
     "./anim": {
       "types": "./dist/anim.d.ts",
       "import": "./dist/anim.js"
+    },
+    "./nav": {
+      "types": "./dist/nav.d.ts",
+      "import": "./dist/nav.js"
     }
   },
   "dependencies": {

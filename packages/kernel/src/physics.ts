@@ -10,6 +10,7 @@ import {
   quatIdentity,
   quatMul,
   quatNorm,
+  quatRotateVec3,
   vec3Norm,
 } from "@aastack/core/sim";
 import type { EntityState, Quat, SceneWorld, Vec3 } from "@aastack/core/sim";
@@ -53,6 +54,8 @@ export interface PhysicsBody {
   onFloor: boolean;
   lifetime?: number;
   age: number;
+  /** Optional local +Y offset from asset pivot to slice center of mass (for sliceClip unstack slabs). */
+  sliceComOffsetY?: number;
   tag?: string;
   userData?: unknown;
 }
@@ -74,6 +77,8 @@ export interface CreateBodyOptions {
   mask?: number;
   ccd?: boolean;
   lifetime?: number;
+  /** Optional local +Y offset from asset pivot to slice center of mass (for sliceClip unstack slabs). */
+  sliceComOffsetY?: number;
   tag?: string;
   userData?: unknown;
 }
@@ -374,6 +379,7 @@ export class PhysicsWorld {
       onFloor: false,
       lifetime: opts.lifetime,
       age: 0,
+      sliceComOffsetY: opts.sliceComOffsetY,
       tag: opts.tag,
       userData: opts.userData,
     };
@@ -918,7 +924,12 @@ export class PhysicsWorld {
         if (b.kind !== "dynamic" || !b.entityId) continue;
         const ent = world.getEntity(b.entityId);
         if (!ent) continue;
-        ent.pos = [b.pos[0], b.pos[1], b.pos[2]];
+        if (b.sliceComOffsetY) {
+          const off = quatRotateVec3(b.rot, [0, b.sliceComOffsetY, 0]);
+          ent.pos = [b.pos[0] - off[0], b.pos[1] - off[1], b.pos[2] - off[2]];
+        } else {
+          ent.pos = [b.pos[0], b.pos[1], b.pos[2]];
+        }
         ent.rot = [b.rot[0], b.rot[1], b.rot[2], b.rot[3]];
         if (b.lifetime !== undefined && b.age > b.lifetime * 0.72) {
           ent.alpha = clamp(1 - (b.age - b.lifetime * 0.72) / (b.lifetime * 0.28), 0, 1);
@@ -1094,6 +1105,9 @@ export function unstackEntity(
   const lifetime = opts.lifetime === undefined ? 3.5 : opts.lifetime;
   const nextRand = opts.rng ? () => opts.rng!.next() : Math.random;
 
+  const origPos: Vec3 = [ent.pos[0], ent.pos[1], ent.pos[2]];
+  const origRot: Quat = [ent.rot[0], ent.rot[1], ent.rot[2], ent.rot[3]];
+
   if ((opts.originalAction ?? "hide") === "remove") {
     world.applyPatch([{ op: "remove", entityId }], false);
     physics.removeBody(entityId);
@@ -1101,9 +1115,11 @@ export function unstackEntity(
     ent.visible = false;
   }
 
-  const maxSc = typeof ent.scale === "number" ? ent.scale : Math.max(ent.scale[0], ent.scale[1], ent.scale[2]);
-  const slabRadius = Math.max(0.25, Math.min(asset.w, asset.l) * 0.25 * asset.voxelScale * maxSc);
-  const slabHeight = Math.max(0.18, (asset.h / count) * asset.voxelScale * maxSc * 0.5);
+  const scX = typeof ent.scale === "number" ? ent.scale : ent.scale[0];
+  const scY = typeof ent.scale === "number" ? ent.scale : ent.scale[1];
+  const scZ = typeof ent.scale === "number" ? ent.scale : ent.scale[2];
+  const slabRadius = Math.max(0.25, Math.min(asset.w * scX, asset.l * scZ) * 0.25 * asset.voxelScale);
+  const slabHalfThick = Math.max(0.05, (asset.h / count) * asset.voxelScale * scY * 0.5);
 
   const slabIds: string[] = [];
   const spawnOps: Array<{ op: "spawn"; entity: EntityState }> = [];
@@ -1113,6 +1129,9 @@ export function unstackEntity(
     slabIds.push(sid);
     const z0 = i / count;
     const z1 = (i + 1) / count;
+    const sliceMidLocal = (((z0 + z1) * 0.5 * asset.h) - asset.pivot[2]) * asset.voxelScale * scY;
+    const comOff = quatRotateVec3(origRot, [0, sliceMidLocal, 0]);
+    const comPos: Vec3 = [origPos[0] + comOff[0], origPos[1] + comOff[1], origPos[2] + comOff[2]];
     const angle = (i / count) * Math.PI * 2 + (nextRand() - 0.5) * 0.9;
     const speed = burst * (0.55 + nextRand() * 0.75);
     const up = lift * (0.45 + (i / count) * 0.75 + nextRand() * 0.25);
@@ -1122,8 +1141,8 @@ export function unstackEntity(
       entity: {
         id: sid,
         assetId: ent.assetId,
-        pos: [ent.pos[0], ent.pos[1] + 0.05 * i, ent.pos[2]],
-        rot: [...ent.rot],
+        pos: [origPos[0], origPos[1], origPos[2]],
+        rot: [...origRot],
         scale: Array.isArray(ent.scale) ? [...ent.scale] : ent.scale,
         aaMode: ent.aaMode,
         outline: ent.outline,
@@ -1140,21 +1159,22 @@ export function unstackEntity(
       id: sid,
       entityId: sid,
       kind: "dynamic",
-      shape: { type: "aabb", halfExtents: [slabRadius, slabHeight, slabRadius] },
-      pos: [ent.pos[0], ent.pos[1] + slabHeight + 0.05 * i, ent.pos[2]],
+      shape: { type: "aabb", halfExtents: [slabRadius, slabHalfThick, slabRadius] },
+      pos: comPos,
       vel: [Math.cos(angle) * speed, up, Math.sin(angle) * speed],
       angVel: [
         (nextRand() - 0.5) * spin * 2,
         (nextRand() - 0.5) * spin * 2,
         (nextRand() - 0.5) * spin * 2,
       ],
-      rot: [...ent.rot],
+      rot: [...origRot],
       mass: 0.6,
       restitution: 0.36,
       friction: 0.72,
       layer: LAYER_DEBRIS,
       mask: LAYER_WORLD | LAYER_DEBRIS,
       lifetime: lifetime > 0 ? lifetime : undefined,
+      sliceComOffsetY: sliceMidLocal,
       tag: "unstack-slab",
     });
   }
