@@ -1,6 +1,6 @@
 {
   "name": "@aastack/devtools",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "100% opt-in developer tooling for AASpriteStacker (single-draw-call WebGL2 gl.LINES wireframe WorldPass, F3 profiler HUD, 10s binary SimSnapshot time scrubber, and Crash Recovery Overlay with Copy AI Debug Bundle).",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -10,9 +10,21 @@
     "directory": "packages/devtools"
   },
   "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
-  "keywords": ["devtools", "profiler", "wireframe", "time-scrubber", "webgl2", "sprite-stacking", "game-engine"],
-  "engines": { "node": ">=20.0.0" },
-  "publishConfig": { "access": "public" },
+  "keywords": [
+    "devtools",
+    "profiler",
+    "wireframe",
+    "time-scrubber",
+    "webgl2",
+    "sprite-stacking",
+    "game-engine"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -24,11 +36,14 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "0.2.0",
-    "@aastack/kernel": "0.2.0"
+    "@aastack/core": "^0.3.0",
+    "@aastack/kernel": "^0.3.0"
   },
   "scripts": {
     "build": "tsc -b"
   },
-  "files": ["dist", "README.md"]
+  "files": [
+    "dist",
+    "README.md"
+  ]
 }

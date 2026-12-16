@@ -1,6 +1,6 @@
 {
   "name": "@aastack/kernel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency deterministic game runtime kernel for AASpriteStacker (fixed-step sim, scene stack, 3D physics + unstack/forceFields, animation rigs, and GameApp).",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -10,9 +10,21 @@
     "directory": "packages/kernel"
   },
   "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
-  "keywords": ["game-engine", "sprite-stacking", "deterministic", "physics", "animation", "webgl2", "ai-native"],
-  "engines": { "node": ">=18.0.0" },
-  "publishConfig": { "access": "public" },
+  "keywords": [
+    "game-engine",
+    "sprite-stacking",
+    "deterministic",
+    "physics",
+    "animation",
+    "webgl2",
+    "ai-native"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -44,10 +56,13 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "0.2.0"
+    "@aastack/core": "^0.3.0"
   },
   "scripts": {
     "build": "tsc -b"
   },
-  "files": ["dist", "README.md"]
+  "files": [
+    "dist",
+    "README.md"
+  ]
 }

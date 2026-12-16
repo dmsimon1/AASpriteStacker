@@ -348,11 +348,215 @@ export const ENGINE_TOOL_DEFINITIONS: VendorNeutralToolDef[] = [
   },
 ];
 
+export type SchemaCompileTarget = "gemini" | "openai-strict" | "anthropic" | "ollama-compact";
+
+const GEMINI_STRIPPED_KEYS = new Set([
+  "$schema",
+  "additionalProperties",
+  "minLength",
+  "maxLength",
+  "minProperties",
+  "maxProperties",
+  "uniqueItems",
+  "contains",
+  "minContains",
+  "maxContains",
+]);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isNullOnlySchema(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  if (v.type === "null") return true;
+  if (Array.isArray(v.type) && v.type.length === 1 && v.type[0] === "null") return true;
+  return false;
+}
+
+function truncateCompactDescription(text: string, maxLen = 96): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 3).trimEnd()}...`;
+}
+
+function makeOpenAINullable(prop: Record<string, unknown>): Record<string, unknown> {
+  if (prop.type === "null") return prop;
+  if (Array.isArray(prop.type)) {
+    if (prop.type.includes("null")) return prop;
+    const next: Record<string, unknown> = { ...prop, type: [...prop.type, "null"] };
+    if (Array.isArray(prop.enum) && !prop.enum.includes(null)) {
+      next.enum = [...prop.enum, null];
+    }
+    return next;
+  }
+  if (Array.isArray(prop.anyOf)) {
+    if (prop.anyOf.some((b) => isNullOnlySchema(b))) return prop;
+    return { ...prop, anyOf: [...prop.anyOf, { type: "null" }] };
+  }
+  if (typeof prop.type === "string") {
+    if (prop.type === "object" && isPlainObject(prop.properties)) {
+      return { anyOf: [prop, { type: "null" }] };
+    }
+    if ("const" in prop || Array.isArray(prop.oneOf) || Array.isArray(prop.allOf)) {
+      return { anyOf: [prop, { type: "null" }] };
+    }
+    const next: Record<string, unknown> = { ...prop, type: [prop.type, "null"] };
+    if (Array.isArray(prop.enum) && !prop.enum.includes(null)) {
+      next.enum = [...prop.enum, null];
+    }
+    return next;
+  }
+  return { anyOf: [prop, { type: "null" }] };
+}
+
+function compileSchemaNode(node: Record<string, unknown>, target: SchemaCompileTarget): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "$schema") continue;
+    if (target === "gemini" && GEMINI_STRIPPED_KEYS.has(key)) continue;
+
+    if (key === "properties" && isPlainObject(value)) {
+      const nextProps: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(value)) {
+        nextProps[pk] = isPlainObject(pv) ? compileSchemaNode(pv, target) : pv;
+      }
+      out.properties = nextProps;
+      continue;
+    }
+
+    if (key === "additionalProperties") {
+      out.additionalProperties = isPlainObject(value) ? compileSchemaNode(value, target) : value;
+      continue;
+    }
+
+    if (key === "items") {
+      if (isPlainObject(value)) {
+        out.items = compileSchemaNode(value, target);
+      } else if (Array.isArray(value)) {
+        out.items = value.map((item) => (isPlainObject(item) ? compileSchemaNode(item, target) : item));
+      } else {
+        out.items = value;
+      }
+      continue;
+    }
+
+    if ((key === "anyOf" || key === "oneOf" || key === "allOf" || key === "prefixItems") && Array.isArray(value)) {
+      out[key] = value.map((branch) => (isPlainObject(branch) ? compileSchemaNode(branch, target) : branch));
+      continue;
+    }
+
+    if (key === "not" && isPlainObject(value)) {
+      out.not = compileSchemaNode(value, target);
+      continue;
+    }
+
+    if ((key === "$defs" || key === "definitions") && isPlainObject(value)) {
+      const nextDefs: Record<string, unknown> = {};
+      for (const [dk, dv] of Object.entries(value)) {
+        nextDefs[dk] = isPlainObject(dv) ? compileSchemaNode(dv, target) : dv;
+      }
+      out[key] = nextDefs;
+      continue;
+    }
+
+    if (key === "description" && typeof value === "string" && target === "ollama-compact") {
+      out.description = truncateCompactDescription(value, 96);
+      continue;
+    }
+
+    if (Array.isArray(value)) {
+      out[key] = value.map((item) => (isPlainObject(item) ? compileSchemaNode(item, target) : item));
+      continue;
+    }
+
+    out[key] = value;
+  }
+
+  if (target === "gemini") {
+    if (Array.isArray(out.type)) {
+      const types = out.type.filter((t): t is string => typeof t === "string");
+      const hasNull = types.includes("null");
+      const nonNull = types.filter((t) => t !== "null");
+      if (nonNull.length === 1) {
+        out.type = nonNull[0];
+        if (hasNull) out.nullable = true;
+      } else if (nonNull.length > 1) {
+        delete out.type;
+        out.anyOf = nonNull.map((t) => ({ type: t }));
+        if (hasNull) out.nullable = true;
+      } else if (hasNull) {
+        out.type = "null";
+      }
+      if (hasNull && Array.isArray(out.enum)) {
+        out.enum = out.enum.filter((v) => v !== null);
+      }
+    }
+
+    for (const unionKey of ["anyOf", "oneOf"] as const) {
+      const branches = out[unionKey];
+      if (Array.isArray(branches) && branches.some((b) => isNullOnlySchema(b))) {
+        const nonNullBranches = branches.filter((b) => !isNullOnlySchema(b));
+        if (nonNullBranches.length === 1 && isPlainObject(nonNullBranches[0])) {
+          delete out[unionKey];
+          Object.assign(out, nonNullBranches[0], { nullable: true });
+        }
+      }
+    }
+  }
+
+  if (target === "openai-strict") {
+    const isObjectType =
+      out.type === "object" || (Array.isArray(out.type) && out.type.includes("object"));
+    if (isObjectType && isPlainObject(out.properties)) {
+      out.additionalProperties = false;
+      const origRequired = new Set<string>(
+        Array.isArray(node.required) ? node.required.filter((k): k is string => typeof k === "string") : [],
+      );
+      const props = out.properties as Record<string, unknown>;
+      const allKeys = Object.keys(props);
+      for (const pk of allKeys) {
+        if (!origRequired.has(pk) && isPlainObject(props[pk])) {
+          props[pk] = makeOpenAINullable(props[pk] as Record<string, unknown>);
+        }
+      }
+      out.required = allKeys;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Compile a Draft 2020-12 JSON Schema for a specific frontier or local AI provider target:
+ * - "gemini": strips unsupported keywords and flattens nullable union types for Gemini Interactions API.
+ * - "openai-strict": enforces additionalProperties: false, requires all properties, and makes optional fields nullable.
+ * - "anthropic": strips $schema while preserving full Draft 2020-12 semantics for input_schema.
+ * - "ollama-compact": strips $schema and truncates verbose descriptions (>96 chars) for small local context windows.
+ */
+export function compileStrictSchema(
+  schema: Record<string, unknown>,
+  target: SchemaCompileTarget,
+): Record<string, unknown> {
+  return compileSchemaNode(schema, target);
+}
+
 /** Convert vendor-neutral definitions to OpenAI tool-calling schema. */
 export function toOpenAITools(defs = ENGINE_TOOL_DEFINITIONS) {
   return defs.map((d) => ({
     type: "function" as const,
     function: { name: d.name, description: d.description, parameters: d.inputSchema },
+  }));
+}
+
+/** Convert vendor-neutral definitions to OpenAI Responses API strict: true tool definitions. */
+export function toOpenAIResponsesTools(defs = ENGINE_TOOL_DEFINITIONS) {
+  return defs.map((d) => ({
+    type: "function" as const,
+    name: d.name,
+    description: d.description,
+    strict: true as const,
+    parameters: compileStrictSchema(d.inputSchema, "openai-strict"),
   }));
 }
 
@@ -365,11 +569,31 @@ export function toAnthropicTools(defs = ENGINE_TOOL_DEFINITIONS) {
   }));
 }
 
+/** Convert vendor-neutral definitions to Anthropic Claude tool_use schema with an ephemeral prompt cache breakpoint on the final tool. */
+export function toAnthropicCachedTools(defs = ENGINE_TOOL_DEFINITIONS) {
+  return defs.map((d, idx) => ({
+    name: d.name,
+    description: d.description,
+    input_schema: compileStrictSchema(d.inputSchema, "anthropic"),
+    ...(idx === defs.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {}),
+  }));
+}
+
 /** Convert vendor-neutral definitions to Gemini functionDeclarations schema. */
 export function toGeminiFunctionDeclarations(defs = ENGINE_TOOL_DEFINITIONS) {
   return defs.map((d) => ({
     name: d.name,
     description: d.description,
     parameters: d.inputSchema,
+  }));
+}
+
+/** Convert vendor-neutral definitions to Gemini Interactions API tool definitions (@google/genai >= 3.8.0). */
+export function toGeminiInteractionsTools(defs = ENGINE_TOOL_DEFINITIONS) {
+  return defs.map((d) => ({
+    type: "function" as const,
+    name: d.name,
+    description: d.description,
+    parameters: compileStrictSchema(d.inputSchema, "gemini"),
   }));
 }

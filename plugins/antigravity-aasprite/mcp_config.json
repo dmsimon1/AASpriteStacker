@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aasprite": {
+      "command": "npx",
+      "args": ["-y", "@aastack/mcp"]
+    }
+  }
+}

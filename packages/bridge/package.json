@@ -1,6 +1,6 @@
 {
   "name": "@aastack/bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency isomorphic JSON Schemas, 3D geometric linter, vendor-neutral LLM tool dispatcher, and browser dev bridge client for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -10,9 +10,19 @@
     "directory": "packages/bridge"
   },
   "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
-  "keywords": ["sprite-stacking", "mcp", "ai-agents", "voxel-linter", "webgl2"],
-  "engines": { "node": ">=18.0.0" },
-  "publishConfig": { "access": "public" },
+  "keywords": [
+    "sprite-stacking",
+    "mcp",
+    "ai-agents",
+    "voxel-linter",
+    "webgl2"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -44,11 +54,14 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "0.2.0",
-    "@aastack/blueprint": "0.2.0"
+    "@aastack/core": "^0.3.0",
+    "@aastack/blueprint": "^0.3.0"
   },
   "scripts": {
     "build": "tsc -b"
   },
-  "files": ["dist", "README.md"]
+  "files": [
+    "dist",
+    "README.md"
+  ]
 }

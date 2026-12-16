@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "../core" },
+    { "path": "../blueprint" },
+    { "path": "../bridge" },
+    { "path": "../kernel" },
+    { "path": "../devtools" },
+    { "path": "../create-aastack" }
+  ],
+  "include": ["src"]
+}

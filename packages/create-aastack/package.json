@@ -1,6 +1,6 @@
 {
   "name": "create-aastack",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency Vite + TypeScript project scaffolder and 1-click Eject generator for AASpriteStacker games.",
   "license": "MIT",
   "homepage": "https://aasprite.com",

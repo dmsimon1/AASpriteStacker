@@ -1,0 +1,58 @@
+{
+  "name": "@aastack/bench",
+  "version": "0.3.0",
+  "description": "AASprite-Bench: deterministic headless simulation, micro-voxel craft, physics, navigation, and AI-interface benchmark suite for AASpriteStacker.",
+  "license": "MIT",
+  "homepage": "https://aasprite.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dmsimon1/AASpriteStacker.git",
+    "directory": "packages/bench"
+  },
+  "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
+  "keywords": [
+    "aasprite-bench",
+    "benchmark",
+    "deterministic",
+    "headless",
+    "sprite-stacking",
+    "voxel",
+    "physics",
+    "navigation",
+    "ai-eval"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "bin": {
+    "aastack-bench": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@aastack/core": "^0.3.0",
+    "@aastack/blueprint": "^0.3.0",
+    "@aastack/bridge": "^0.3.0",
+    "@aastack/kernel": "^0.3.0",
+    "@aastack/devtools": "^0.3.0",
+    "create-aastack": "^0.3.0"
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}

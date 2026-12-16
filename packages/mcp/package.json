@@ -1,7 +1,7 @@
 {
   "name": "@aastack/mcp",
-  "version": "0.2.0",
-  "description": "Model Context Protocol (MCP) server & zero-dep localhost WebSocket dev bridge for frontier coding agents building games with AASpriteStacker.",
+  "version": "0.3.0",
+  "description": "Model Context Protocol (MCP) stdio + Streamable HTTP daemon (aastackd), Ollama CORS proxy, headless playtest/scaffold tools, and Antigravity MCP App viewport for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
   "repository": {
@@ -10,14 +10,26 @@
     "directory": "packages/mcp"
   },
   "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
-  "keywords": ["mcp", "model-context-protocol", "sprite-stacking", "ai-agents", "gamedev"],
-  "engines": { "node": ">=18.0.0" },
-  "publishConfig": { "access": "public" },
+  "keywords": [
+    "mcp",
+    "mcp-apps",
+    "model-context-protocol",
+    "sprite-stacking",
+    "ai-agents",
+    "gamedev"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",
   "bin": {
-    "aastack-mcp": "./dist/server.js"
+    "aastack-mcp": "./dist/server.js",
+    "aastackd": "./dist/http-daemon.js"
   },
   "exports": {
     ".": {
@@ -27,15 +39,28 @@
     "./relay": {
       "types": "./dist/ws-relay.d.ts",
       "import": "./dist/ws-relay.js"
+    },
+    "./daemon": {
+      "types": "./dist/http-daemon.d.ts",
+      "import": "./dist/http-daemon.js"
+    },
+    "./app": {
+      "types": "./dist/viewport-app.d.ts",
+      "import": "./dist/viewport-app.js"
     }
   },
   "dependencies": {
-    "@aastack/core": "0.2.0",
-    "@aastack/blueprint": "0.2.0",
-    "@aastack/bridge": "0.2.0"
+    "@aastack/core": "^0.3.0",
+    "@aastack/blueprint": "^0.3.0",
+    "@aastack/bridge": "^0.3.0",
+    "@aastack/kernel": "^0.3.0",
+    "create-aastack": "^0.3.0"
   },
   "scripts": {
-    "build": "tsc -b"
+    "build": "tsc -b && node -e \"import('node:fs').then(fs => fs.copyFileSync('../../llms-full.txt', './dist/llms-full.txt'))\""
   },
-  "files": ["dist", "README.md"]
+  "files": [
+    "dist",
+    "README.md"
+  ]
 }
