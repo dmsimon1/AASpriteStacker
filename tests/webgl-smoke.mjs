@@ -122,6 +122,13 @@ try {
     },
     { path: "/iso/", canvas: "#aaCanvas", minColors: 4, label: "2.5D Isometric Transparent Overlay (Car)" },
     { path: "/play/", canvas: "#glCanvas", minColors: 8, label: "SkyStack 6-DOF Sandbox (@aastack/core/terrain)" },
+    {
+      path: "/unstack/?quality=eco&hold=1",
+      canvas: "#c",
+      minColors: 8,
+      waitReady: true,
+      label: "Tokyo Un-Stacking Micro-Voxel City Showcase (@aastack/kernel)",
+    },
     { path: "/studio/", canvas: "#view", minColors: 5, label: "Browser Studio (viewer.html)" },
   ];
 

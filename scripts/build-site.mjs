@@ -25,13 +25,16 @@ mkdirSync(resolve(DIST, "play"), { recursive: true });
 mkdirSync(resolve(DIST, "geofield"), { recursive: true });
 mkdirSync(resolve(DIST, "heli"), { recursive: true });
 mkdirSync(resolve(DIST, "xmas"), { recursive: true });
+mkdirSync(resolve(DIST, "unstack"), { recursive: true });
 mkdirSync(resolve(DIST, "normandy"), { recursive: true });
 mkdirSync(resolve(DIST, "studio"), { recursive: true });
 mkdirSync(resolve(DIST, "docs"), { recursive: true });
 
 const ALIASES = {
   "@aastack/core/terrain": resolve(ROOT, "packages/core/dist/terrain-shader.js"),
+  "@aastack/core/sim": resolve(ROOT, "packages/core/dist/sim.js"),
   "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
+  "@aastack/kernel": resolve(ROOT, "packages/kernel/dist/index.js"),
   "@aastack/geofield": resolve(ROOT, "packages/geofield/dist/index.js"),
   "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
   "@aastack/bridge/client": resolve(ROOT, "packages/bridge/dist/client.js"),
@@ -365,6 +368,40 @@ writeFileSync(resolve(DIST, "xmas/index.html"), xmasHtml, "utf-8");
 await build({
   entryPoints: [resolve(ROOT, "examples/xmas-mainstreet/src/main.ts")],
   outfile: resolve(DIST, "xmas/bundle.js"),
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  minify: true,
+  alias: ALIASES,
+});
+
+// 3a3. Bundle playable Tokyo Un-Stacking Micro-Voxel City Showcase into /unstack/
+let unstackHtml = readFileSync(resolve(ROOT, "examples/unstack-city/index.html"), "utf-8");
+const unstackLayoutPatch = `${GLOBAL_NAV_CSS}
+<style>
+  body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  body.nohud .aa-gnav { display: none !important; }
+  canvas { flex: 1 1 auto; width: 100%; height: auto !important; min-height: 0; }
+  #hintPill, #toolbar { top: 68px !important; }
+</style>`;
+const unstackMeta = renderSocialMeta({
+  title: "Tokyo Un-Stacking: Micro-Voxel Japanese City | AASpriteStacker",
+  description: "Playable micro-voxel Japanese city showcase powered by @aastack/core and @aastack/kernel with 1-draw-call thin-sheet sprite un-stacking, OBB collision recoil, reactive traffic, and GPU rotor downwash.",
+  url: "https://aasprite.com/unstack/",
+  image: "https://aasprite.com/assets/og-card.png",
+  width: 1200,
+  height: 630,
+  alt: "Tokyo Un-Stacking micro-voxel Japanese city with circular saw mech slicing buildings into thin layered sprite sheets",
+});
+unstackHtml = unstackHtml
+  .replace("</title>", `</title>\n${unstackMeta}`)
+  .replace("</head>", `${FAVICON_LINK}\n${unstackLayoutPatch}\n</head>`)
+  .replace("<body>", `<body>\n${renderGlobalNav("unstack", true)}`);
+writeFileSync(resolve(DIST, "unstack/index.html"), unstackHtml, "utf-8");
+
+await build({
+  entryPoints: [resolve(ROOT, "examples/unstack-city/src/main.ts")],
+  outfile: resolve(DIST, "unstack/bundle.js"),
   bundle: true,
   format: "esm",
   target: "es2022",
