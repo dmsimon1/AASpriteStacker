@@ -97,22 +97,3 @@ await build({
 });
 
 console.log("Bundled examples/geofield-showcase/bundle.js");
-
-const STREET_DIR = resolve(ROOT, "examples/miniature-street");
-await build({
-  entryPoints: [resolve(STREET_DIR, "src/main.ts")],
-  outfile: resolve(STREET_DIR, "bundle.js"),
-  bundle: true,
-  format: "esm",
-  target: "es2022",
-  minify: true,
-  sourcemap: true,
-  alias: {
-    "@aastack/core/sim": resolve(ROOT, "packages/core/dist/sim.js"),
-    "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
-    "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
-    "@aastack/kernel": resolve(ROOT, "packages/kernel/dist/index.js"),
-  },
-});
-
-console.log("Bundled examples/miniature-street/bundle.js");
