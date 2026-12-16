@@ -265,12 +265,13 @@ export function lintSceneWorld(world: SceneWorld, checkAssetRegistry = true): Di
         suggestion: "Register or hot-swap the asset before spawning entities referencing it.",
       });
     }
-    if (e.scale <= 0) {
+    const minScale = typeof e.scale === "number" ? e.scale : Math.min(e.scale[0], e.scale[1], e.scale[2]);
+    if (minScale <= 0) {
       diags.push({
         severity: "error",
         code: "INVALID_SCALE",
         path: `${p}.scale`,
-        message: `Entity "${e.id}" has non-positive scale ${e.scale}.`,
+        message: `Entity "${e.id}" has non-positive scale ${JSON.stringify(e.scale)}.`,
       });
     }
   }

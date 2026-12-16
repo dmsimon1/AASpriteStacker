@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitReturns": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "paths": {
+      "@aastack/core": ["./packages/core/src/sim.ts"],
+      "@aastack/core/sim": ["./packages/core/src/sim.ts"]
+    }
+  },
+  "include": [
+    "packages/core/src/sim.ts",
+    "packages/blueprint/src/**/*.ts",
+    "packages/geofield/src/**/*.ts"
+  ]
+}

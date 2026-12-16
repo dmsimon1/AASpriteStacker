@@ -6,12 +6,12 @@
 
 import type { Diagnostic } from "./protocol.js";
 
-export const VALID_RENDER_STYLES = ["arcade-8bit", "hd-2d", "smooth-toy", "retro-raw"] as const;
+export const VALID_RENDER_STYLES = ["arcade-8bit", "hd-2d", "smooth-toy", "retro-raw", "miniature-daylight"] as const;
 export const VALID_AA_MODES = ["legacy", "voxel-dda", "smooth-sdf", "bandlimited"] as const;
 export const VALID_SHADE_STYLES = ["toon-aa", "pbr-lite", "unlit"] as const;
-export const VALID_CAMERA_MODES = ["overhead", "chase", "cockpit", "ortho", "free"] as const;
+export const VALID_CAMERA_MODES = ["overhead", "chase", "cockpit", "ortho", "oblique", "free"] as const;
 export const VALID_DEBUG_OVERLAYS = ["none", "normals", "depth", "object-id", "overdraw"] as const;
-export const VALID_BLUEPRINT_OPS = ["box", "sphere", "ellipsoid", "capsule", "wedge", "torus", "paint"] as const;
+export const VALID_BLUEPRINT_OPS = ["box", "sphere", "ellipsoid", "capsule", "wedge", "torus", "paint", "sliceGrid"] as const;
 
 function isFiniteNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
@@ -23,6 +23,10 @@ function isVec3(v: unknown): v is [number, number, number] {
 
 function isQuat(v: unknown): v is [number, number, number, number] {
   return Array.isArray(v) && v.length === 4 && v.every(isFiniteNum);
+}
+
+function isPositiveScale(v: unknown): boolean {
+  return (isFiniteNum(v) && v > 0) || (isVec3(v) && v[0] > 0 && v[1] > 0 && v[2] > 0);
 }
 
 function isRGB(v: unknown): v is [number, number, number] {
@@ -113,6 +117,19 @@ export function validateBlueprintSpec(raw: unknown): Diagnostic[] {
         if (!isFiniteNum(op.majorRadius) || op.majorRadius <= 0) diags.push({ severity: "error", code: "SCHEMA_RANGE", path: `${p}.majorRadius`, message: "torus.majorRadius must be > 0." });
         if (!isFiniteNum(op.minorRadius) || op.minorRadius <= 0) diags.push({ severity: "error", code: "SCHEMA_RANGE", path: `${p}.minorRadius`, message: "torus.minorRadius must be > 0." });
         if (!["x", "y", "z"].includes(String(op.axis))) diags.push({ severity: "error", code: "SCHEMA_ENUM", path: `${p}.axis`, message: "torus.axis must be x|y|z." });
+      } else if (op.op === "sliceGrid") {
+        if (!op.palette || typeof op.palette !== "object" || Array.isArray(op.palette)) {
+          diags.push({ severity: "error", code: "SCHEMA_REQUIRED", path: `${p}.palette`, message: "sliceGrid.palette must be a map of single-character keys to [r, g, b]." });
+        } else {
+          for (const [k, v] of Object.entries(op.palette as Record<string, unknown>)) {
+            if (!isRGB(v)) {
+              diags.push({ severity: "error", code: "SCHEMA_RGB", path: `${p}.palette.${k}`, message: `sliceGrid palette entry "${k}" must be [r, g, b] in 0..255.` });
+            }
+          }
+        }
+        if (!Array.isArray(op.slices) || op.slices.length === 0) {
+          diags.push({ severity: "error", code: "SCHEMA_REQUIRED", path: `${p}.slices`, message: "sliceGrid.slices must be a non-empty array of { z?, repeat?, rows }." });
+        }
       }
     }
   }
@@ -188,7 +205,7 @@ export function validateScenePatchOps(raw: unknown): Diagnostic[] {
         if (typeof ent.assetId !== "string" || !ent.assetId) diags.push({ severity: "error", code: "SCHEMA_REQUIRED", path: `${p}.entity.assetId`, message: "entity.assetId must be a non-empty string." });
         if (!isVec3(ent.pos)) diags.push({ severity: "error", code: "SCHEMA_VEC3", path: `${p}.entity.pos`, message: "entity.pos must be [x, y, z]." });
         if (!isQuat(ent.rot)) diags.push({ severity: "error", code: "SCHEMA_QUAT", path: `${p}.entity.rot`, message: "entity.rot must be [x, y, z, w] quaternion." });
-        if (!isFiniteNum(ent.scale) || ent.scale <= 0) diags.push({ severity: "error", code: "SCHEMA_RANGE", path: `${p}.entity.scale`, message: "entity.scale must be > 0." });
+        if (!isPositiveScale(ent.scale)) diags.push({ severity: "error", code: "SCHEMA_RANGE", path: `${p}.entity.scale`, message: "entity.scale must be > 0 or [sx, sy, sz] > 0." });
       }
     } else if (op.op === "remove") {
       if (typeof op.entityId !== "string" || !op.entityId) {
@@ -204,8 +221,8 @@ export function validateScenePatchOps(raw: unknown): Diagnostic[] {
       } else {
         if (patch.pos !== undefined && !isVec3(patch.pos)) diags.push({ severity: "error", code: "SCHEMA_VEC3", path: `${p}.patch.pos`, message: "patch.pos must be [x, y, z]." });
         if (patch.rot !== undefined && !isQuat(patch.rot)) diags.push({ severity: "error", code: "SCHEMA_QUAT", path: `${p}.patch.rot`, message: "patch.rot must be [x, y, z, w]." });
-        if (patch.scale !== undefined && (!isFiniteNum(patch.scale) || patch.scale <= 0)) {
-          diags.push({ severity: "error", code: "SCHEMA_RANGE", path: `${p}.patch.scale`, message: "patch.scale must be > 0." });
+        if (patch.scale !== undefined && !isPositiveScale(patch.scale)) {
+          diags.push({ severity: "error", code: "SCHEMA_RANGE", path: `${p}.patch.scale`, message: "patch.scale must be > 0 or [sx, sy, sz] > 0." });
         }
       }
     } else {

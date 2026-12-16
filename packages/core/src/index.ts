@@ -1,5 +1,5 @@
 /**
- * @aastack/core — Zero-dependency, mobile-friendly, AI-first 6-DOF & 2.5D
+ * @aastack/core - Zero-dependency, mobile-friendly, AI-first 6-DOF & 2.5D
  * Anti-Aliased Sprite-Stacking Engine SDK.
  */
 
@@ -12,3 +12,6 @@ export * from "./animation.js";
 export * from "./scene.js";
 export * from "./renderer.js";
 export * from "./mobile.js";
+export * from "./viewport.js";
+export * from "./assets.js";
+export * from "./worker.js";

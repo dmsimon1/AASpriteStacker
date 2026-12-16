@@ -22,9 +22,25 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./sim": {
+      "types": "./dist/sim.d.ts",
+      "import": "./dist/sim.js"
+    },
     "./terrain": {
       "types": "./dist/terrain-shader.d.ts",
       "import": "./dist/terrain-shader.js"
+    },
+    "./viewport": {
+      "types": "./dist/viewport.d.ts",
+      "import": "./dist/viewport.js"
+    },
+    "./assets": {
+      "types": "./dist/assets.d.ts",
+      "import": "./dist/assets.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "import": "./dist/worker.js"
     }
   },
   "scripts": {

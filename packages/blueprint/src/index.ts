@@ -78,6 +78,30 @@ export type BlueprintOp =
       color: RGB;
       emissive?: boolean;
       mirrorX?: boolean;
+    }
+  | {
+      op: "sliceGrid";
+      /** Map of single-character keys (e.g. "W", "R", "#") to [r, g, b] colors. "." and " " are transparent air. */
+      palette: Record<string, RGB>;
+      /** Optional single-character keys treated as glowing emissive voxels. */
+      emissiveKeys?: string[];
+      /** Optional single-character keys that erase existing voxels instead of painting. */
+      eraseKeys?: string[];
+      /** Optional [x, y, z] origin offset in voxels (defaults to [0, 0, 0]). */
+      offset?: Vec3;
+      /** Optional X-axis mirroring across blueprint volume width. */
+      mirrorX?: boolean;
+      /** When true (default), row 0 is north/front (+Y, visual top of ASCII art); false maps row 0 to y=0. */
+      flipY?: boolean;
+      /** Horizontal Z slices ordered bottom-to-top. */
+      slices: Array<{
+        /** Optional explicit Z start layer (defaults to previous slice end Z). */
+        z?: number;
+        /** Number of consecutive Z layers to extrude this slice (default 1). */
+        repeat?: number;
+        /** Rows of single-character palette keys (characters along X, rows along Y). */
+        rows: string[];
+      }>;
     };
 
 export interface BlueprintSpec {
@@ -286,6 +310,42 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
             }
           }
         }
+      }
+    } else if (op.op === "sliceGrid") {
+      const offX = op.offset ? Math.floor(op.offset[0]) : 0;
+      const offY = op.offset ? Math.floor(op.offset[1]) : 0;
+      const offZ = op.offset ? Math.floor(op.offset[2]) : 0;
+      const flipY = op.flipY !== false;
+      const emisSet = new Set(op.emissiveKeys ?? []);
+      const eraseSet = new Set(op.eraseKeys ?? []);
+      let cursorZ = offZ;
+      for (const slice of op.slices) {
+        const zStart = slice.z !== undefined ? Math.floor(slice.z) : cursorZ;
+        const rep = Math.max(1, Math.floor(slice.repeat ?? 1));
+        const rowCount = slice.rows.length;
+        for (let dz = 0; dz < rep; dz++) {
+          const z = zStart + dz;
+          if (z < 0 || z >= h) continue;
+          for (let r = 0; r < rowCount; r++) {
+            const row = slice.rows[r];
+            const y = offY + (flipY ? rowCount - 1 - r : r);
+            if (y < 0 || y >= l) continue;
+            for (let c = 0; c < row.length; c++) {
+              const ch = row[c];
+              if (ch === "." || ch === " ") continue;
+              const x = offX + c;
+              if (eraseSet.has(ch)) {
+                applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, [0, 0, 0], false, true));
+                continue;
+              }
+              const rgb = op.palette[ch];
+              if (!rgb) continue;
+              const chEmis = emisSet.has(ch);
+              applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, rgb, chEmis, false));
+            }
+          }
+        }
+        cursorZ = zStart + rep;
       }
     }
   }

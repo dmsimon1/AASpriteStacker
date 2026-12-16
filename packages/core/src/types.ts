@@ -11,7 +11,7 @@ export type RGB = [number, number, number]; // 0..255
 export type AAMode = "legacy" | "voxel-dda" | "smooth-sdf" | "bandlimited";
 export type AAQuality = "eco" | "balanced" | "ultra";
 export type BackgroundMode = "terrain" | "studio" | "solid" | "transparent";
-export type RenderStyle = "arcade-8bit" | "hd-2d" | "smooth-toy" | "retro-raw";
+export type RenderStyle = "arcade-8bit" | "hd-2d" | "smooth-toy" | "retro-raw" | "miniature-daylight";
 export type ShadeStyle = "toon-aa" | "pbr-lite" | "unlit";
 export type CameraMode = "overhead" | "chase" | "cockpit" | "ortho" | "oblique" | "free";
 export type IsometricPreset = "dimetric-2to1" | "isometric" | "oblique-stack" | "topdown-3quarter";
@@ -67,6 +67,8 @@ export interface SocketDef {
   pos: Vec3;
   /** Optional local forward direction in asset voxel space. */
   dir?: Vec3;
+  /** Optional local rotation quaternion applied to child entities attached to this socket. */
+  rot?: Quat;
 }
 
 export interface AssetProvenance {
@@ -117,7 +119,7 @@ export interface EntityState {
   /** 6-DOF orientation quaternion [x, y, z, w]. */
   rot: Quat;
   /** Uniform or per-axis scale multiplier. */
-  scale: number;
+  scale: number | Vec3;
   /** Optional parent entity ID (inherits parent transform + optional parentSocket). */
   parentId?: string;
   parentSocket?: string;
@@ -135,6 +137,12 @@ export interface EntityState {
   emissiveBoost?: number;
   /** Optional normalized Z-slice clip range [zMin, zMax] in [0..1] for slice-by-slice build, dismantle, or interior wall cutaways. */
   sliceClip?: [number, number];
+  /** Optional parabolic Z-shear bend [bendX, bendY] in asset voxels (0 at base z=0, max at top z=H) for wind/downwash trees and foliage. */
+  bend?: [number, number];
+  /** Optional per-instance color tint & hit-flash [r, g, b, hitFlash], where r,g,b in 0..255 multiply albedo and hitFlash in 0..1 mixes white. */
+  tint?: [number, number, number, number];
+  /** Optional per-instance alpha multiplier in [0..1] (defaults to 1.0). */
+  alpha?: number;
   /** Custom user metadata tag (e.g. "player", "npc", "prop"). */
   tag?: string;
   visible?: boolean;
@@ -225,7 +233,7 @@ export interface SceneDocument {
   seed: number;
   time: number;
   tick: number;
-  /** High-level look-dev softswitch ("arcade-8bit" | "hd-2d" | "smooth-toy" | "retro-raw"). */
+  /** High-level look-dev softswitch ("arcade-8bit" | "hd-2d" | "smooth-toy" | "retro-raw" | "miniature-daylight"). */
   style: RenderStyle;
   aaMode: AAMode;
   samples: 1 | 2 | 4 | 8;
@@ -241,8 +249,27 @@ export interface SceneDocument {
 export type ScenePatchOp =
   | { op: "set"; path: string; value: unknown }
   | { op: "spawn"; entity: EntityState }
-  | { op: "remove"; entityId: string }
+  | { op: "remove"; entityId: string; cascade?: boolean }
   | { op: "updateEntity"; entityId: string; patch: Partial<Omit<EntityState, "id">> };
+
+export interface RaycastFilter {
+  /** Entity IDs to skip during raycasting (e.g. shooter's own ID). */
+  ignoreIds?: Iterable<string>;
+  /** Restrict hits to entities matching this tag. */
+  tag?: string;
+}
+
+export interface RendererErrorEvent {
+  code:
+    | "webgl2-unavailable"
+    | "shader-compile"
+    | "program-link"
+    | "fbo-incomplete"
+    | "context-lost"
+    | "pass-error";
+  message: string;
+  cause?: unknown;
+}
 
 export interface EngineTelemetry {
   fps: number;
@@ -256,6 +283,10 @@ export interface EngineTelemetry {
   drawCalls: number;
   visibleEntities: number;
   totalEntities: number;
+  /** Approximate resident GPU texture + FBO memory in megabytes. */
+  vramMB: number;
+  /** Number of VolumeAssets currently uploaded to GPU 3D textures. */
+  gpuAssets: number;
   isMobile: boolean;
   backend: "webgl2" | "none";
   /** Active runtime AA quality softswitch ("eco" | "balanced" | "ultra"). */
