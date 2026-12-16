@@ -1,0 +1,49 @@
+{
+  "name": "@aastack/kernel",
+  "version": "0.2.0",
+  "description": "Zero-dependency deterministic game runtime kernel for AASpriteStacker (fixed-step sim, scene stack, 3D physics + unstack/forceFields, animation rigs, and GameApp).",
+  "license": "MIT",
+  "homepage": "https://aasprite.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dmsimon1/AASpriteStacker.git",
+    "directory": "packages/kernel"
+  },
+  "bugs": "https://github.com/dmsimon1/AASpriteStacker/issues",
+  "keywords": ["game-engine", "sprite-stacking", "deterministic", "physics", "animation", "webgl2", "ai-native"],
+  "engines": { "node": ">=18.0.0" },
+  "publishConfig": { "access": "public" },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sim": {
+      "types": "./dist/sim.d.ts",
+      "import": "./dist/sim.js"
+    },
+    "./scene": {
+      "types": "./dist/scene.d.ts",
+      "import": "./dist/scene.js"
+    },
+    "./physics": {
+      "types": "./dist/physics.d.ts",
+      "import": "./dist/physics.js"
+    },
+    "./anim": {
+      "types": "./dist/anim.d.ts",
+      "import": "./dist/anim.js"
+    }
+  },
+  "dependencies": {
+    "@aastack/core": "0.2.0"
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "files": ["dist", "README.md"]
+}

@@ -12,12 +12,20 @@
     "skipLibCheck": true,
     "paths": {
       "@aastack/core": ["./packages/core/src/sim.ts"],
-      "@aastack/core/sim": ["./packages/core/src/sim.ts"]
+      "@aastack/core/sim": ["./packages/core/src/sim.ts"],
+      "@aastack/kernel/sim": ["./packages/kernel/src/sim.ts"],
+      "@aastack/kernel/scene": ["./packages/kernel/src/scene.ts"],
+      "@aastack/kernel/physics": ["./packages/kernel/src/physics.ts"],
+      "@aastack/kernel/anim": ["./packages/kernel/src/anim.ts"]
     }
   },
   "include": [
     "packages/core/src/sim.ts",
     "packages/blueprint/src/**/*.ts",
-    "packages/geofield/src/**/*.ts"
+    "packages/geofield/src/**/*.ts",
+    "packages/kernel/src/sim.ts",
+    "packages/kernel/src/scene.ts",
+    "packages/kernel/src/physics.ts",
+    "packages/kernel/src/anim.ts"
   ]
 }
