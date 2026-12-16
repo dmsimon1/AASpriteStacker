@@ -31,7 +31,7 @@ Usage:
 Options:
   -t, --template <name>     unstack-arcade | isometric-rpg | flight-6dof | blank
   -d, --dir <path>          Output directory (default: ./<project-name>)
-      --engine-version <v>  Semver range for @aastack/* packages (default: ^0.2.0)
+      --engine-version <v>  Semver range for @aastack/* packages (default: ^0.3.0)
       --no-devtools         Omit @aastack/devtools dependency and F3 overlay hook
       --no-mcp              Omit .mcp.json coding-agent configuration
   -f, --force               Allow scaffolding into a non-empty directory

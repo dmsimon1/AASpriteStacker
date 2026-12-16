@@ -12,7 +12,7 @@ import {
   type ScaffoldTemplate,
 } from "./index.js";
 
-const CLI_VERSION = "0.2.0";
+const CLI_VERSION = "0.3.0";
 
 export interface ParsedCliArgs {
   help: boolean;
@@ -37,7 +37,7 @@ export function formatHelpText(): string {
     "  -t, --template <name>     Starter template (default: unstack-arcade)",
     `                            Choices: ${SCAFFOLD_TEMPLATES.join(" | ")}`,
     "  -d, --dir <path>          Output directory (default: ./<project-name>)",
-    "      --engine-version <v>  Version range for @aastack/* packages (default: ^0.2.0)",
+    "      --engine-version <v>  Version range for @aastack/* packages (default: ^0.3.0)",
     "      --no-devtools         Omit @aastack/devtools dependency and F3 overlay hook",
     "      --no-mcp              Omit .mcp.json coding-agent configuration",
     "  -f, --force               Allow scaffolding into a non-empty target directory",

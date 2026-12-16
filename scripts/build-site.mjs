@@ -33,7 +33,15 @@ mkdirSync(resolve(DIST, "docs"), { recursive: true });
 const ALIASES = {
   "@aastack/core/terrain": resolve(ROOT, "packages/core/dist/terrain-shader.js"),
   "@aastack/core/sim": resolve(ROOT, "packages/core/dist/sim.js"),
+  "@aastack/core/input": resolve(ROOT, "packages/core/dist/input.js"),
+  "@aastack/core/audio": resolve(ROOT, "packages/core/dist/audio.js"),
+  "@aastack/core/save": resolve(ROOT, "packages/core/dist/save.js"),
+  "@aastack/core/viewport": resolve(ROOT, "packages/core/dist/viewport.js"),
+  "@aastack/core/assets": resolve(ROOT, "packages/core/dist/assets.js"),
+  "@aastack/core/ui": resolve(ROOT, "packages/core/dist/ui.js"),
   "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
+  "@aastack/kernel/physics": resolve(ROOT, "packages/kernel/dist/physics.js"),
+  "@aastack/kernel/nav": resolve(ROOT, "packages/kernel/dist/nav.js"),
   "@aastack/kernel": resolve(ROOT, "packages/kernel/dist/index.js"),
   "@aastack/geofield": resolve(ROOT, "packages/geofield/dist/index.js"),
   "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
@@ -133,10 +141,11 @@ function renderGlobalNav(active, fullbleed = false) {
     </a>
     <div class="aa-glinks">
       <a class="aa-glink aa-ghide-sm" href="/"${cur("home")}>Home</a>
+      <a class="aa-glink" href="/unstack/"${cur("unstack")}>Un-Stack</a>
       <a class="aa-glink" href="/primer/"${cur("primer")}>Primer</a>
       <a class="aa-glink" href="/geofield/"${cur("geofield")}>GeoField</a>
-      <a class="aa-glink" href="/iso/"${cur("iso")}>2.5D Iso</a>
-      <a class="aa-glink" href="/play/"${cur("play")}>6-DOF Demo</a>
+      <a class="aa-glink aa-ghide-sm" href="/iso/"${cur("iso")}>2.5D Iso</a>
+      <a class="aa-glink" href="/play/"${cur("play")}>6-DOF</a>
       <a class="aa-glink aa-ghide-sm" href="/heli/"${cur("heli")}>Airwolf</a>
       <a class="aa-glink aa-ghide-sm" href="/xmas/"${cur("xmas")}>Xmas</a>
       <a class="aa-glink aa-ghide-sm" href="/normandy/"${cur("normandy")}>Normandy</a>
@@ -282,7 +291,7 @@ const geoLayoutPatch = `${GLOBAL_NAV_CSS}
 </style>`;
 const geoMeta = renderSocialMeta({
   title: "AA-GeoField Continuous SDF & Wrapped Surface UVs | AASpriteStacker",
-  description: "Interactive v0.2.0 AA-GeoField showcase: unquantized R16F continuous SDFs, seam-free periodic wrapped surface UVs, amortized 1x shading, live 3D point and spot lights, A/B split vs blocky voxels, and 1-draw-call Exploded 46-Slice inspection.",
+  description: "Interactive AA-GeoField showcase: unquantized R16F continuous SDFs, seam-free periodic wrapped surface UVs, amortized 1x shading, live 3D point and spot lights, A/B split vs blocky voxels, and 1-draw-call Exploded 46-Slice inspection.",
   url: "https://aasprite.com/geofield/",
   image: "https://aasprite.com/assets/og-geofield.jpg",
   width: 1200,
@@ -386,12 +395,12 @@ const unstackLayoutPatch = `${GLOBAL_NAV_CSS}
 </style>`;
 const unstackMeta = renderSocialMeta({
   title: "Tokyo Un-Stacking: Micro-Voxel Japanese City | AASpriteStacker",
-  description: "Playable micro-voxel Japanese city showcase powered by @aastack/core and @aastack/kernel with 1-draw-call thin-sheet sprite un-stacking, OBB collision recoil, reactive traffic, and GPU rotor downwash.",
+  description: "Playable v0.3.0 micro-voxel Japanese city showcase powered by @aastack/core and @aastack/kernel with 1-draw-call Center-of-Mass thin-sheet sprite un-stacking, OBB collision recoil, reactive traffic, and GPU rotor downwash.",
   url: "https://aasprite.com/unstack/",
-  image: "https://aasprite.com/assets/og-card.png",
+  image: "https://aasprite.com/assets/og-unstack.jpg",
   width: 1200,
   height: 630,
-  alt: "Tokyo Un-Stacking micro-voxel Japanese city with circular saw mech slicing buildings into thin layered sprite sheets",
+  alt: "Tokyo Un-Stacking micro-voxel Japanese city diorama rendered with AASpriteStacker miniature-daylight style",
 });
 unstackHtml = unstackHtml
   .replace("</title>", `</title>\n${unstackMeta}`)
@@ -615,7 +624,7 @@ for (const page of DOC_PAGES) {
   const docUrl = page.slug ? `https://aasprite.com/docs/${page.slug}/` : "https://aasprite.com/docs/";
   const docMeta = renderSocialMeta({
     title: `${page.title} | AASpriteStacker Docs`,
-    description: `Documentation for AASpriteStacker (${page.title}): zero-dependency WebGL2 anti-aliased sprite-stacking SDK, shaders, and live MCP bridge.`,
+    description: `Documentation for AASpriteStacker v0.3.0 (${page.title}): zero-dependency WebGL2 anti-aliased sprite-stacking game engine, physics kernel, frontier AI codecs, and live MCP App.`,
     url: docUrl,
     image: "https://aasprite.com/assets/og-card.png",
     width: 1200,
@@ -653,6 +662,7 @@ ${docMeta}
     <div class="container footer-inner">
       <div><strong>AASpriteStacker</strong> · MIT License · <a href="/">aasprite.com</a></div>
       <div class="footer-links">
+        <a href="/unstack/">Tokyo Un-Stacking</a>
         <a href="/geofield/">AA-GeoField</a>
         <a href="/play/">Play Demo</a>
         <a href="/heli/">Airwolf City</a>
@@ -691,7 +701,8 @@ writeFileSync(
       <p style="margin-bottom:20px">That route doesn't exist in this volume. Jump back to the homepage or launch the 6-DOF demo.</p>
       <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
         <a class="btn btn-primary" href="/">← aasprite.com</a>
-        <a class="btn" href="/play/">Play Demo</a>
+        <a class="btn" href="/unstack/">Tokyo Un-Stacking</a>
+        <a class="btn" href="/play/">6-DOF Demo</a>
       </div>
     </div>
   </main>

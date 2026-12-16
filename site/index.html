@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="dark" />
   <title>AASpriteStacker | Anti-Aliased Sprite-Stacking Engine</title>
-  <meta name="description" content="Open-source, zero-dependency WebGL2 sprite-stacking engine. Renders crisp pixel-art volumes at any rotation angle without shimmer, from 2.5D isometric to 6-DOF." />
-  <meta property="og:title" content="AASpriteStacker | Anti-Aliased Sprite-Stacking Engine" />
-  <meta property="og:description" content="MIT open-source, zero-dependency sprite-stacking engine for WebGL2, Godot 4, and Unity URP. Clean pixel art at any angle, from 2.5D isometric to full 6-DOF." />
+  <meta name="description" content="Open-source, zero-dependency, AI-native WebGL2 sprite-stacking game engine. Crisp pixel-art volumes at any rotation angle, swept CCD physics, thin-sheet un-stacking, and native Gemini 4, OpenAI, Anthropic, and Ollama codecs." />
+  <meta property="og:title" content="AASpriteStacker | Anti-Aliased Sprite-Stacking Game Engine" />
+  <meta property="og:description" content="MIT open-source, zero-dependency, AI-native sprite-stacking engine for WebGL2, Godot 4, and Unity URP. Clean pixel art at any angle, from 2.5D isometric to full 6-DOF." />
   <meta property="og:type" content="website" />
   <meta property="og:image" content="https://aasprite.com/assets/og-card.png" />
   <meta property="og:image:width" content="1200" />
@@ -38,14 +38,15 @@
             Just ~36 KB gzipped, 12 triangles per volume, and 1 instanced draw call per asset at 60 fps.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="/play/">Play 6-DOF Demo →</a>
-            <a class="btn" href="/studio/">Open 4-View Studio</a>
+            <a class="btn btn-primary" href="/unstack/">Play Tokyo Un-Stacking →</a>
+            <a class="btn" href="/play/">6-DOF Flight Demo</a>
+            <a class="btn" href="/studio/">4-View Studio</a>
             <a class="btn btn-gh" href="https://github.com/dmsimon1/AASpriteStacker" target="_blank" rel="noopener">
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
               GitHub
             </a>
             <span class="proof-inline">
-              <strong>MIT Open Source</strong> · <strong>−58%</strong> shimmer · <strong>0</strong> runtime deps
+              <strong>v0.3.0 MIT</strong> · <strong>−58%</strong> shimmer · <strong>0</strong> runtime deps
             </span>
           </div>
         </header>
@@ -179,6 +180,26 @@
           <h2>Try it in a live scene, or drop in your own art.</h2>
         </div>
 
+        <div class="demo-card demo-card-featured">
+          <a class="demo-thumb" href="/unstack/">
+            <picture>
+              <source srcset="/assets/unstack-preview.webp" type="image/webp" />
+              <img src="/assets/unstack-preview.png" width="1024" height="640" alt="Tokyo Un-Stacking sunlit micro-voxel Japanese city diorama with circular saw mech slicing buildings into cascading thin sprite layers" loading="lazy" />
+            </picture>
+          </a>
+          <div class="demo-body">
+            <span class="compare-badge cyan">v0.3.0 Flagship Showcase · miniature-daylight</span>
+            <h3>Tokyo Un-Stacking Micro-Voxel City</h3>
+            <p>
+              Drive a circular-saw mech through a sunlit Japanese district built from 27 micro-voxel assets (up to <code>52×44×92</code>). Powered by <code>@aastack/kernel</code> with exact OBB collision recoil, golden spark bursts, reactive braking traffic, Rescue Helicopter GPU downwash (<code>aSliceBend</code>), and 1-draw-call Center-of-Mass thin-sheet building un-stacking.
+            </p>
+            <div class="demo-card-actions">
+              <a class="btn btn-primary btn-sm" href="/unstack/">Play Tokyo Un-Stacking →</a>
+              <a class="btn btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/tree/main/examples/unstack-city" target="_blank" rel="noopener">Source ↗</a>
+            </div>
+          </div>
+        </div>
+
         <div class="grid-2 demo-grid">
           <div class="demo-card">
             <a class="demo-thumb" href="/geofield/">
@@ -188,7 +209,7 @@
               </picture>
             </a>
             <div class="demo-body">
-              <h3>AA-GeoField Continuous SDF (v0.2.0)</h3>
+              <h3>AA-GeoField Continuous SDF</h3>
               <p>
                 New <code>@aastack/geofield</code> procedural SDF engine: unquantized <code>R16F</code> continuous surfaces, seam-free periodic wrapped bricks and roof tiles, amortized 1× shading, live 3D spotlights, and 1-draw-call <code>Exploded 46-Slice</code> mode.
               </p>
@@ -278,31 +299,85 @@
         </div>
 
         <p class="ecosystem-note" style="margin-top: 20px;">
-          Building a 2D or isometric game? Try the <a href="/iso/"><strong>2.5D Isometric &amp; Oblique Overlay Sandbox →</strong></a> with <code>64× Instanced</code> rendering in 1 WebGL2 call, or read the new <a href="/docs/geofield-architecture/"><strong>AA-GeoField SDF Architecture Guide →</strong></a>.
+          Building a 2D or isometric game? Try the <a href="/iso/"><strong>2.5D Isometric &amp; Oblique Overlay Sandbox →</strong></a> with <code>64× Instanced</code> rendering in 1 WebGL2 call, or read the <a href="/docs/geofield-architecture/"><strong>AA-GeoField SDF Architecture Guide →</strong></a>.
         </p>
       </div>
     </section>
 
-    <!-- 4. DROP-IN SDK (15 LINES) -->
+    <!-- 4. v0.3.0 AI-NATIVE PRODUCTION GAME ENGINE -->
+    <section class="band" id="ai-native">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">New in v0.3.0 · AI-Native Production Engine</div>
+          <h2>Built for game developers, coding agents, and frontier models.</h2>
+          <p>
+            Every runtime package stays pure ES2022 with zero external dependencies, separating deterministic headless simulation from WebGL2 rendering so games run identically in browsers, tests, and AI playtest loops.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3>Headless Runtime &amp; Physics Kernel</h3>
+            <p>
+              Fixed-timestep <code>createGameApp()</code>, swept CCD <code>PhysicsWorld</code>, 1-draw-call Center-of-Mass <code>unstackEntity()</code>, zero-GC A* &amp; <code>FlowField</code> nav (<code>@aastack/kernel</code>), auto-recovering <code>SaveSystem</code>, spatial WebAudio synth, and opt-in <code>F3</code> <code>@aastack/devtools</code> (<code>0 KB</code> in prod).
+            </p>
+          </article>
+          <article class="card">
+            <h3>Frontier AI Codecs &amp; Antigravity Plugin</h3>
+            <p>
+              Native zero-dep <code>@aastack/ai</code> codecs for <strong>Gemini 4 Interactions</strong>, <strong>OpenAI Responses strict</strong>, <strong>Anthropic cached</strong>, and <strong>Ollama + ASCII Radar</strong>, paired with the official <strong>Google Antigravity Plugin</strong> and SEP-1865 Live Viewport MCP App (<code>ui://aastack/viewport.html</code>).
+            </p>
+          </article>
+          <article class="card">
+            <h3>1-Command Scaffold &amp; AASprite-Bench</h3>
+            <p>
+              Scaffold a Vite + TypeScript game with <code>npm create aastack@latest</code> across 4 templates, eject scenes cleanly from browsers, and verify simulation invariants with <code>@aastack/bench</code> running at <strong>~2,657× realtime</strong> (<code>100/100</code> score, <code>50/50</code> assertions).
+            </p>
+          </article>
+        </div>
+
+        <div class="oss-bar" style="justify-content: flex-start; margin-top: 20px;">
+          <a class="btn btn-primary btn-sm" href="/docs/ai-integration/">Frontier AI &amp; Antigravity Guide →</a>
+          <a class="btn btn-sm" href="/docs/api-reference/">v0.3.0 API Reference →</a>
+          <a class="btn btn-sm" href="/llms-full.txt">llms-full.txt (Agent Spec)</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. DROP-IN SDK & QUICK START -->
     <section class="band" id="sdk">
       <div class="container">
         <div class="section-head">
-          <div class="section-kicker">Open Source · MIT License</div>
-          <h2>Add anti-aliased sprite stacking in 15 lines.</h2>
-          <p>Zero runtime dependencies. Works directly in WebGL2, or convert standard 4-view art / MagicaVoxel <code>.vox</code> files.</p>
+          <div class="section-kicker">Open Source · MIT License · v0.3.0</div>
+          <h2>Scaffold a full game or drop in the SDK in 15 lines.</h2>
+          <p>Zero runtime dependencies across all 10 workspaces. Works directly in WebGL2, headless Node.js, Godot 4, Unity URP, and coding agents.</p>
         </div>
 
         <div class="code-shell">
           <div class="code-tabs">
             <div class="tab-list" role="tablist">
-              <button class="tab-btn" role="tab" data-code-tab="sdk" aria-selected="true" type="button">WebGL2 SDK (@aastack/core)</button>
-              <button class="tab-btn" role="tab" data-code-tab="clone" aria-selected="false" type="button">Clone &amp; Run (MIT)</button>
+              <button class="tab-btn" role="tab" data-code-tab="scaffold" aria-selected="true" type="button">Scaffold (create-aastack)</button>
+              <button class="tab-btn" role="tab" data-code-tab="sdk" aria-selected="false" type="button">WebGL2 SDK (@aastack/core)</button>
+              <button class="tab-btn" role="tab" data-code-tab="ai" aria-selected="false" type="button">Frontier AI &amp; MCP</button>
               <button class="tab-btn" role="tab" data-code-tab="cli" aria-selected="false" type="button">4-View PNG → AA Slices CLI</button>
             </div>
             <button class="dock-btn" id="copyCodeBtn" type="button">Copy</button>
           </div>
 
-          <pre class="code-panel active" data-code-panel="sdk"><code>import { AASpriteRenderer, SceneWorld, createIsometricCamera, loadSliceStripUrl, quatFromYawPitchRoll } from "@aastack/core";
+          <pre class="code-panel active" data-code-panel="scaffold"><code># 1. Scaffold a standalone Vite + TypeScript game (4 templates: unstack-arcade | isometric-rpg | flight-6dof | blank):
+npm create aastack@latest my-voxel-game
+cd my-voxel-game &amp;&amp; npm install &amp;&amp; npm run dev
+
+# Or clone the MIT monorepo and run all tests + AASprite-Bench (~2,657x realtime):
+git clone https://github.com/dmsimon1/AASpriteStacker.git
+cd AASpriteStacker &amp;&amp; npm install &amp;&amp; npm test &amp;&amp; npm run bench &amp;&amp; npm run dev:serve
+
+# Open locally:
+#   http://127.0.0.1:8765/examples/unstack-city/      (Tokyo Un-Stacking Micro-Voxel City)
+#   http://127.0.0.1:8765/examples/geofield-showcase/ (AA-GeoField Continuous SDF)
+#   http://127.0.0.1:8765/examples/flight-6dof/       (SkyStack 6-DOF Flight Demo)</code></pre>
+
+          <pre class="code-panel" data-code-panel="sdk"><code>import { AASpriteRenderer, SceneWorld, createIsometricCamera, loadSliceStripUrl, quatFromYawPitchRoll } from "@aastack/core";
 
 // Layer over any existing 2D canvas/tilemap with premultiplied transparent alpha:
 const renderer = new AASpriteRenderer(canvas, { background: "transparent", quality: "ultra" });
@@ -315,7 +390,7 @@ const world = new SceneWorld({
 const car = await loadSliceStripUrl("/car_slices.png", { id: "car", slices: 20 });
 world.registerAsset(car);
 world.applyPatch([
-  { op: "set", path: "aaMode", value: "voxel-dda" }, // Crisp pixel-art interior + smooth AA edges
+  { op: "set", path: "style", value: "miniature-daylight" },
   { op: "spawn", entity: { id: "hero", assetId: "car", pos: [0, 2.8, 0], rot: quatFromYawPitchRoll(0.6, 0, 0), scale: 1, outline: true } },
 ]);
 
@@ -323,15 +398,21 @@ world.applyPatch([
 renderer.setQuality("ultra", world);
 renderer.render(world);</code></pre>
 
-          <pre class="code-panel" data-code-panel="clone"><code># Clone the MIT open-source monorepo (zero runtime dependencies):
-git clone https://github.com/dmsimon1/AASpriteStacker.git
-cd AASpriteStacker
-npm install &amp;&amp; npm run build &amp;&amp; npm run dev:serve
+          <pre class="code-panel" data-code-panel="ai"><code>// Zero-dep multi-provider loop: Gemini 4 Interactions, OpenAI Responses strict, Anthropic cached, or Ollama
+import { createAgentDriver } from "@aastack/ai";
+import { createGeminiCodec, GEMINI_MODELS } from "@aastack/ai/gemini";
+import { executeEngineTool } from "@aastack/bridge/tools";
 
-# Open locally:
-#   http://127.0.0.1:8765/examples/geofield-showcase/ (AA-GeoField Continuous SDF)
-#   http://127.0.0.1:8765/examples/minimal-2d/        (2.5D Iso &amp; Oblique Overlay)
-#   http://127.0.0.1:8765/examples/flight-6dof/       (SkyStack 6-DOF Flight Demo)</code></pre>
+const driver = createAgentDriver({
+  codec: createGeminiCodec({ apiKey: process.env.GEMINI_API_KEY!, model: GEMINI_MODELS.hydrogen }),
+  executeTool: (name, args) => executeEngineTool({ world, renderer }, name, args),
+});
+
+await driver.run("Sculpt a sunlit Japanese bakery, lint it, and capture a 2x2 turntable.");
+
+// Or connect Google Antigravity, Gemini CLI, Claude Code, Cursor, or Codex via MCP:
+//   npx -y @aastack/mcp   (includes SEP-1865 Live Viewport MCP App: ui://aastack/viewport.html)
+//   npx aastackd          (loopback Streamable HTTP daemon + /proxy/ollama/*)</code></pre>
 
           <pre class="code-panel" data-code-panel="cli"><code># Convert a 4-view orthographic sprite sheet (Front / Right / Back / Left) into edge-dilated AA slices + 3D SDF:
 .venv/bin/python skills/aa-sprite-stacking/scripts/aa_views_to_slices.py \
@@ -343,16 +424,15 @@ npm install &amp;&amp; npm run build &amp;&amp; npm run dev:serve
         </div>
 
         <div class="oss-bar">
-          <a class="btn btn-primary btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/releases/tag/v0.2.0" target="_blank" rel="noopener">v0.2.0 Release &amp; Tarballs ↗</a>
-          <a class="btn btn-sm" href="/geofield/">Try AA-GeoField →</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/releases/tag/v0.3.0" target="_blank" rel="noopener">v0.3.0 Release &amp; Tarballs ↗</a>
+          <a class="btn btn-sm" href="/unstack/">Play Tokyo Un-Stacking →</a>
           <a class="btn btn-sm" href="/iso/">2.5D Iso + 64× Instanced →</a>
           <a class="btn btn-sm" href="/shaders/godot4/aa_sprite_stack.gdshader">Godot 4 Shader</a>
           <a class="btn btn-sm" href="/shaders/unity-urp/AASpriteStack.shader">Unity URP Shader</a>
         </div>
 
         <p class="ecosystem-note">
-          MIT licensed &amp; zero runtime dependencies across all 5 packages (<code>@aastack/core</code>, <code>@aastack/geofield</code>, <code>@aastack/blueprint</code>, <code>@aastack/bridge</code>, <code>@aastack/mcp</code>). Includes standalone Godot 4 &amp; Unity URP shaders (<a href="/docs/architecture/">Architecture Docs</a> · <a href="/docs/geofield-architecture/">AA-GeoField SDF Docs</a>),
-          and an optional local MCP bridge for AI coding agents (<a href="/docs/ai-integration/">AI &amp; MCP Guide</a> · <a href="/llms-full.txt"><code>llms-full.txt</code></a>).
+          MIT licensed &amp; zero runtime dependencies across all 10 workspaces (<code>@aastack/core</code>, <code>@aastack/kernel</code>, <code>@aastack/geofield</code>, <code>@aastack/blueprint</code>, <code>@aastack/devtools</code>, <code>create-aastack</code>, <code>@aastack/bridge</code>, <code>@aastack/ai</code>, <code>@aastack/mcp</code>, <code>@aastack/bench</code>) plus the official Google Antigravity plugin (<a href="/docs/architecture/">Architecture Docs</a> · <a href="/docs/ai-integration/">Frontier AI &amp; MCP Guide</a> · <a href="/llms-full.txt"><code>llms-full.txt</code></a>).
         </p>
       </div>
     </section>
@@ -360,8 +440,9 @@ npm install &amp;&amp; npm run build &amp;&amp; npm run dev:serve
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div><strong>AASpriteStacker</strong> · MIT License · Zero Runtime Dependencies</div>
+      <div><strong>AASpriteStacker</strong> · v0.3.0 · MIT License · Zero Runtime Dependencies</div>
       <div class="footer-links">
+        <a href="/unstack/">Tokyo Un-Stacking</a>
         <a href="/primer/">Primer</a>
         <a href="/geofield/">AA-GeoField</a>
         <a href="/play/">6-DOF Demo</a>

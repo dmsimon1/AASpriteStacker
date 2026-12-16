@@ -60,7 +60,7 @@ Input Voxels (RGBA8)
 
 ## 4. The 4-Pass WebGL2 ES 3.00 Render Pipeline (`packages/core/src/renderer.ts` & `shaders.ts`)
 
-Every frame runs in 4 deterministic passes using standard WebGL2 ES 3.00 formats (`RGBA8`, `R8`, `DEPTH_COMPONENT24`). No float-FBO extensions are required, so output matches across iOS Safari, Android Chrome, and desktop GPUs:
+Every frame runs in 4 deterministic passes using standard WebGL2 ES 3.00 formats (`RGBA8`, `R8`, `R16F` for optional exact SDFs, `DEPTH_COMPONENT24`). No float-FBO render-target extensions are required, so output matches across iOS Safari, Android Chrome, and desktop GPUs:
 
 ```mermaid
 flowchart LR
@@ -90,6 +90,8 @@ flowchart LR
   - **Continuous 3D SDF Sphere Tracing (`smooth-sdf`):** Raymarches the trilinear-filtered 3D SDF texture with tetrahedral central-difference normals and trilinear halo-free albedo.
 - **Distance-Adaptive RGSS LOD:** Entities with `aaPriority: "hero"` (or `tag === "player"` or `dist < 44`) receive full active `samples`; mid-range entities drop to `≤ 2×`; far entities drop to `1×` automatically.
 - **MRT Aux Buffer (`outAux`):** Packs `(outlineObjectId, emissiveMask, legacyFlag, coverage)` alongside `outColor` in a single pass.
+- **Hardware-Instanced OBBs, Thin-Sheet `sliceClip` & `aSliceBend` (Attribute Location `15`):** Same-asset entities batch into a single `drawElementsInstanced` call. Per-instance `sliceClip` (`[zMin, zMax]`) lets a sliced building split into 8-to-24 independent physical sprite sheets sharing one 3D texture in a single draw call, while `aSliceBend` deforms foliage and vertical structures smoothly under `ForceField` rotor downwash and wind without extra draw calls.
+- **Extensible Render Pass Hooks:** Custom debug overlays (such as `@aastack/devtools`'s 1-draw-call `gl.LINES` 3D wireframe pass) plug cleanly into the depth-tested scene FBO via `renderer.registerWorldPass()`, and custom full-screen effects plug in after Pass 3 via `renderer.registerPostPass()`.
 
 ### Pass 2: Depth-Tested 3D Ribbons (`RIBBON_VS` / `RIBBON_FS`)
 - Camera-facing billboard triangle strips generated dynamically from semantic socket histories.
@@ -112,7 +114,7 @@ Copy-paste single-quad 4× RGSS 3D Voxel DDA reference shaders for non-WebGL2 en
 
 ## 5. How the Live `RenderStyle` Switch Works
 
-`SceneDocument.style` compiles to a single integer uniform (`uStyle`: `0=arcade-8bit`, `1=hd-2d`, `2=smooth-toy`, `3=retro-raw`) shared by `TERRAIN_FS`, `ENTITY_OBB_FS`, and `COMPOSITE_FS`:
+`SceneDocument.style` compiles to a single integer uniform (`uStyle`: `0=arcade-8bit`, `1=hd-2d`, `2=smooth-toy`, `3=retro-raw`, `4=miniature-daylight`) shared by Pass-0 ground/terrain shaders, `ENTITY_OBB_FS`, and `COMPOSITE_FS`:
 
 - **`0` (`arcade-8bit`):**
   - Terrain uses derivative-width `aaBand(edge, val, minW)` (`smoothstep` over `max(fwidth(val) * 0.85, minW)`) so color steps between cobalt ocean, azure, turquoise shallows, surf foam, sand, lime, emerald, and pine stay sharp like 8/16-bit pixel art without sub-pixel shimmer.
@@ -124,11 +126,23 @@ Copy-paste single-quad 4× RGSS 3D Voxel DDA reference shaders for non-WebGL2 en
 - **`2` (`smooth-toy`):**
   - Automatically routes raycasting to continuous 3D SDF sphere tracing (`smooth-sdf`) with curved silhouettes and soft lighting.
 - **`3` (`retro-raw`):**
-  - Quantizes screen rays to low-res pixel blocks (`1×` sampling), enables hard unblended cel thresholds, and switches outlines to classic 4-neighbor pixel checks for pure retro aesthetics or side-by-side `A/B` curtain comparisons.
+  - Quantizes screen rays to low-res pixel blocks (`1x` sampling), enables hard unblended cel thresholds, and switches outlines to classic 4-neighbor pixel checks for pure retro aesthetics or side-by-side `A/B` curtain comparisons.
+- **`4` (`miniature-daylight`):**
+  - Sunlit miniature diorama profile with clean dark ink JFA outlines, crisp daylight bounce lighting, bright pastel masonry and foliage readability, and soft contact shadows (showcased in `examples/unstack-city/`).
 
 ---
 
-## 6. Mobile-First Performance Architecture
+## 6. Headless-First Production Engine & Determinism (`v0.3.0`)
+
+Simulation and physics are strictly decoupled from the browser DOM (enforced in CI via `tsconfig.headless.json` with `lib: ["ES2022"]`, excluding `DOM`):
+
+1. **Deterministic Fixed-Timestep Core (`@aastack/core/sim`):** `createGameApp()` runs a fixed `1/60s` accumulator with `Mulberry32` PRNG (`app.rng`), recorded semantic inputs (`InputRecorder`), and FNV-1a state checksums (`app.checksum()`). Running `app.stepFixed(N)` in Node.js produces bit-identical state to the browser.
+2. **Pure Headless Gameplay Kernel (`@aastack/kernel`):** Swept CCD `PhysicsWorld`, `moveAndSlide` stair/curb step-up, GPU-synchronized `ForceField`s, Center-of-Mass thin-sheet `unstackEntity()` (`sliceComOffsetY` guarantees `0.00 m` vertical slab grounding error), zero-GC typed-array binary-heap A* (`NavGrid`), and O(1) Dijkstra `FlowField` crowds all run at `> 2,500x` realtime in headless Node.js.
+3. **Zero-Overhead Dev & AI Tooling:** `@aastack/devtools` (`F3` profiler, 3D wireframe pass, 10s binary time scrubber, `<dialog>` crash bundle) and `@aastack/bridge/client` (`?bridge=1`) are strictly opt-in (`0 KB` in production builds), while `AASprite-Bench` (`@aastack/bench`) continuously verifies determinism and performance in CI.
+
+---
+
+## 7. Mobile-First Performance Architecture
 
 Mobile browsers are treated as a primary target, not an afterthought:
 

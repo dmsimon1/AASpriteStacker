@@ -113,7 +113,7 @@ export async function runBenchmarkSuite(opts: BenchRunOptions = {}): Promise<Ben
 
   return {
     suite: "AASprite-Bench",
-    version: "0.2.0",
+    version: "0.3.0",
     stage: 1,
     overallScore,
     passedCount,
