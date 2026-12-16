@@ -113,6 +113,7 @@ try {
 
   const checks = [
     { path: "/", canvas: "#heroCanvas", minColors: 6, label: "Homepage Hero (Fighter Jet + Studio BG)" },
+    { path: "/street/", canvas: "#glCanvas", minColors: 8, waitReady: true, label: "Sprite Un-Stacking Street (v0.3 Kernel Showcase)" },
     {
       path: "/geofield/?quality=eco&hold=1",
       canvas: "#c",

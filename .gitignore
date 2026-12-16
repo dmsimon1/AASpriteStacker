@@ -18,5 +18,7 @@ examples/xmas-mainstreet/bundle.js
 examples/xmas-mainstreet/bundle.js.map
 examples/geofield-showcase/bundle.js
 examples/geofield-showcase/bundle.js.map
+examples/miniature-street/bundle.js
+examples/miniature-street/bundle.js.map
 site/dist/
 .cloudflare/

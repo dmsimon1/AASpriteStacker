@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Sprite Un-Stacking Street (v0.3 Kernel Showcase) | AASpriteStacker</title>
+  <style>
+    :root {
+      --ink: #1a1d24;
+      --paper: #faf7f0;
+      --paper-muted: rgba(250, 247, 240, 0.92);
+      --accent: #e04f3e;
+      --accent-blue: #2563eb;
+      --border: rgba(26, 29, 36, 0.22);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: #e8e4dc;
+      font: 600 13px/1.35 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--ink);
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    #glCanvas, #uiCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #glCanvas { cursor: crosshair; }
+    #uiCanvas { pointer-events: none; z-index: 4; }
+
+    .hud-panel {
+      position: absolute;
+      z-index: 10;
+      background: var(--paper-muted);
+      border: 2px solid var(--ink);
+      border-radius: 10px;
+      box-shadow: 0 4px 0 rgba(26, 29, 36, 0.16);
+      backdrop-filter: blur(8px);
+    }
+
+    #topLeft {
+      top: calc(14px + env(safe-area-inset-top, 0px));
+      left: calc(14px + env(safe-area-inset-left, 0px));
+      padding: 10px 13px;
+      max-width: 310px;
+    }
+    #topLeft h1 {
+      margin: 0 0 3px;
+      font-size: 14.5px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .tag {
+      font: 800 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--accent);
+      color: #fff;
+      padding: 3px 6px;
+      border-radius: 5px;
+    }
+    .hint {
+      margin: 0;
+      font-size: 11.5px;
+      color: #464e5d;
+      font-weight: 600;
+    }
+    .hint b { color: var(--ink); }
+
+    #telemetry {
+      margin-top: 7px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+      font: 700 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #2f3644;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+    }
+    #telemetry span b { color: var(--accent-blue); }
+
+    #controls {
+      top: calc(14px + env(safe-area-inset-top, 0px));
+      right: calc(14px + env(safe-area-inset-right, 0px));
+      padding: 10px 12px;
+      width: 248px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ctrl-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .ctrl-label {
+      font-size: 11.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #444d5c;
+    }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    button.btn {
+      appearance: none;
+      border: 2px solid var(--ink);
+      background: #fff;
+      color: var(--ink);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font: 800 11.5px/1.1 inherit;
+      cursor: pointer;
+      box-shadow: 0 2px 0 var(--ink);
+      transition: transform 60ms ease, background-color 100ms ease;
+    }
+    button.btn:hover { background: #f2ede2; }
+    button.btn:active { transform: translateY(2px); box-shadow: none; }
+    button.btn.primary { background: var(--accent); color: #fff; }
+    button.btn.primary:hover { background: #cb3f2e; }
+    button.btn.active { background: var(--ink); color: var(--paper); }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    select.sel {
+      border: 2px solid var(--ink);
+      border-radius: 6px;
+      background: #fff;
+      color: var(--ink);
+      font: 700 11.5px/1.2 inherit;
+      padding: 4px 6px;
+      cursor: pointer;
+    }
+
+    #stickBase {
+      position: absolute;
+      width: 84px;
+      height: 84px;
+      margin: -42px 0 0 -42px;
+      border-radius: 50%;
+      border: 2px solid rgba(26, 29, 36, 0.55);
+      background: rgba(250, 247, 240, 0.45);
+      pointer-events: none;
+      opacity: 0;
+      z-index: 9;
+      display: grid;
+      place-items: center;
+      transition: opacity 100ms ease;
+    }
+    #stickKnob {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid var(--ink);
+    }
+
+    @media (max-width: 720px) {
+      #controls { width: 205px; padding: 8px 9px; gap: 6px; }
+      #topLeft { max-width: calc(100vw - 230px); padding: 8px 10px; }
+      #topLeft h1 { font-size: 13px; }
+    }
+    @media (max-width: 540px) {
+      #controls { top: auto; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); right: 10px; left: 10px; width: auto; }
+      #topLeft { max-width: calc(100vw - 20px); }
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="glCanvas"></canvas>
+    <canvas id="uiCanvas"></canvas>
+    <div id="stickBase"><div id="stickKnob"></div></div>
+
+    <div id="topLeft" class="hud-panel hud-interactive">
+      <h1>Sprite Un-Stacking Street <span class="tag">v0.3</span></h1>
+      <p class="hint"><b>Click</b> any building or van to un-stack in 1 draw call. <b>WASD / Arrows</b> fly helicopter (bends trees with downwash!). <b>Space</b> blast nearest, <b>Q/E</b> orbit, <b>R</b> rebuild, <b>Esc</b> menu.</p>
+      <div id="telemetry">
+        <span>FPS <b id="tFps">--</b></span>
+        <span>DC <b id="tDc">--</b></span>
+        <span>ENT <b id="tEnt">--</b></span>
+        <span>VRAM <b id="tVram">--</b></span>
+      </div>
+    </div>
+
+    <div id="controls" class="hud-panel hud-interactive">
+      <div class="btn-grid">
+        <button id="btnBlast" class="btn primary" type="button">Un-Stack Next</button>
+        <button id="btnRebuild" class="btn" type="button">Rebuild Street</button>
+      </div>
+      <div class="ctrl-row">
+        <span class="ctrl-label">Cutaway</span>
+        <span id="cutawayVal" style="font:800 11px/1 ui-monospace,monospace;">100%</span>
+      </div>
+      <input id="cutawayRange" type="range" min="15" max="100" value="100" />
+      <div class="ctrl-row">
+        <span class="ctrl-label">Style</span>
+        <select id="styleSel" class="sel">
+          <option value="miniature-daylight" selected>Miniature Daylight</option>
+          <option value="arcade-8bit">Arcade 8-Bit</option>
+          <option value="hd-2d">HD-2D</option>
+          <option value="retro-raw">Retro Raw</option>
+        </select>
+      </div>
+      <div class="btn-grid">
+        <button id="btnOrbit" class="btn" type="button">Orbit 90°</button>
+        <button id="btnAudio" class="btn active" type="button">SFX: ON</button>
+      </div>
+      <div class="btn-grid">
+        <button id="btnPause" class="btn" type="button">Pause Menu</button>
+        <button id="btnUnstackAll" class="btn" type="button">Un-Stack All</button>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="./bundle.js"></script>
+</body>
+</html>

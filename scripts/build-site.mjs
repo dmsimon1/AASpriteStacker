@@ -21,6 +21,7 @@ const DIST = resolve(ROOT, "site/dist");
 rmSync(DIST, { recursive: true, force: true });
 mkdirSync(resolve(DIST, "assets"), { recursive: true });
 mkdirSync(resolve(DIST, "iso"), { recursive: true });
+mkdirSync(resolve(DIST, "street"), { recursive: true });
 mkdirSync(resolve(DIST, "play"), { recursive: true });
 mkdirSync(resolve(DIST, "geofield"), { recursive: true });
 mkdirSync(resolve(DIST, "heli"), { recursive: true });
@@ -31,9 +32,11 @@ mkdirSync(resolve(DIST, "docs"), { recursive: true });
 
 const ALIASES = {
   "@aastack/core/terrain": resolve(ROOT, "packages/core/dist/terrain-shader.js"),
+  "@aastack/core/sim": resolve(ROOT, "packages/core/dist/sim.js"),
   "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
   "@aastack/geofield": resolve(ROOT, "packages/geofield/dist/index.js"),
   "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
+  "@aastack/kernel": resolve(ROOT, "packages/kernel/dist/index.js"),
   "@aastack/bridge/client": resolve(ROOT, "packages/bridge/dist/client.js"),
   "@aastack/bridge": resolve(ROOT, "packages/bridge/dist/index.js"),
 };
@@ -131,6 +134,7 @@ function renderGlobalNav(active, fullbleed = false) {
     <div class="aa-glinks">
       <a class="aa-glink aa-ghide-sm" href="/"${cur("home")}>Home</a>
       <a class="aa-glink" href="/primer/"${cur("primer")}>Primer</a>
+      <a class="aa-glink" href="/street/"${cur("street")}>Street</a>
       <a class="aa-glink" href="/geofield/"${cur("geofield")}>GeoField</a>
       <a class="aa-glink" href="/iso/"${cur("iso")}>2.5D Iso</a>
       <a class="aa-glink" href="/play/"${cur("play")}>6-DOF Demo</a>
@@ -226,6 +230,38 @@ writeFileSync(resolve(DIST, "iso/index.html"), isoHtml, "utf-8");
 await build({
   entryPoints: [resolve(ROOT, "examples/minimal-2d/src/main.ts")],
   outfile: resolve(DIST, "iso/bundle.js"),
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  minify: true,
+  alias: ALIASES,
+});
+
+// 2c. Bundle interactive Sprite Un-Stacking Street (v0.3 Kernel + miniature-daylight Showcase) into /street/
+let streetHtml = readFileSync(resolve(ROOT, "examples/miniature-street/index.html"), "utf-8");
+const streetLayoutPatch = `${GLOBAL_NAV_CSS}
+<style>
+  body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  #stage { flex: 1 1 auto; height: auto !important; min-height: 0; }
+</style>`;
+const streetMeta = renderSocialMeta({
+  title: "Sprite Un-Stacking Street (v0.3 Kernel Showcase) | AASpriteStacker",
+  description: "Interactive v0.3 miniature-daylight Japanese street diorama with 1-draw-call Sprite Un-Stacking slab explosions, helicopter rotor-downwash tree bending, sliceGrid interiors, CJK UI, and procedural synth SFX.",
+  url: "https://aasprite.com/street/",
+  image: "https://aasprite.com/assets/og-card.png",
+  width: 1200,
+  height: 630,
+  alt: "AASpriteStacker miniature-daylight Japanese street with 1-draw-call Sprite Un-Stacking and helicopter rotor downwash",
+});
+streetHtml = streetHtml
+  .replace("</title>", `</title>\n${streetMeta}`)
+  .replace("</head>", `${FAVICON_LINK}\n${streetLayoutPatch}\n</head>`)
+  .replace("<body>", `<body>\n${renderGlobalNav("street", true)}`);
+writeFileSync(resolve(DIST, "street/index.html"), streetHtml, "utf-8");
+
+await build({
+  entryPoints: [resolve(ROOT, "examples/miniature-street/src/main.ts")],
+  outfile: resolve(DIST, "street/bundle.js"),
   bundle: true,
   format: "esm",
   target: "es2022",
