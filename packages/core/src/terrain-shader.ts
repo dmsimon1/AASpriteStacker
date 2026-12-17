@@ -3,8 +3,11 @@
  * Pure 2.5D transparent/solid/studio apps do not import this module, keeping bundles compact (~16-20 KB gz).
  */
 
+import { SHADOW_MAP_SAMPLE_GLSL, TILED_LIGHTS_GLSL } from "./gpu-lighting.js";
+
 export const TERRAIN_FS = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec2 uResolution;
 uniform mat4 uViewProj;
@@ -30,9 +33,20 @@ uniform int uRightLegacy;
 uniform int uShadowCount;
 uniform vec4 uShadowCasters[28]; // xyz = world pos, w = radius
 
+${SHADOW_MAP_SAMPLE_GLSL}
+${TILED_LIGHTS_GLSL}
+
 in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outAux;
+
+vec3 srgbToLin(vec3 c) {
+  return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+}
+vec3 linToSrgb(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+  return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+}
 
 float hash21(vec2 p) {
   p = fract(p * vec2(0.1031, 0.1030));
@@ -146,12 +160,22 @@ void main() {
     vec3 stTop = mix(vec3(0.84, 0.89, 0.96), vec3(0.05, 0.08, 0.14), nightW);
     float vy = clamp(gl_FragCoord.y / max(uResolution.y, 1.0), 0.0, 1.0);
     vec3 stCol = mix(stBot, stTop, pow(vy, 0.85));
-    if (rd.y < -0.002 && uShadowCount > 0) {
+    if (rd.y < -0.002 && (uShadowCount > 0 || uShadowParams.x > 0.5 || uTiledLightCount > 0)) {
       float tFloor = (0.0 - ro.y) / rd.y;
       if (tFloor > 0.0 && tFloor < 220.0) {
         vec3 fp = ro + rd * tFloor;
-        float sh = castShadowAt(fp, false);
-        stCol = mix(stCol, stCol * vec3(0.76, 0.81, 0.89), sh * 0.45);
+        if (uShadowParams.x > 0.5) {
+          float sunVis = sampleShadowPcf(fp, vec3(0.0, 1.0, 0.0));
+          stCol = mix(stCol, stCol * vec3(0.76, 0.81, 0.89), 1.0 - sunVis);
+        } else if (uShadowCount > 0) {
+          float sh = castShadowAt(fp, false);
+          stCol = mix(stCol, stCol * vec3(0.76, 0.81, 0.89), sh * 0.45);
+        }
+        if (uTiledLightCount > 0) {
+          vec3 baseLin = srgbToLin(clamp(stCol, 0.0, 1.0));
+          baseLin += evalTiledLights(fp, vec3(0.0, 1.0, 0.0), -rd, 0.86, 0.0, baseLin);
+          stCol = linToSrgb(baseLin);
+        }
       }
     }
     outColor = vec4(stCol, 1.0);
@@ -259,7 +283,7 @@ void main() {
 
       float ndotl = dot(nrm, uSunDir);
       float litBand = aaBand(0.12, ndotl, 0.06);
-      float sh = castShadowAt(hitPos, true);
+      float sh = uShadowParams.x > 0.5 ? (1.0 - sampleShadowPcf(hitPos, nrm)) : castShadowAt(hitPos, true);
       vec3 dayLit = mix(vec3(0.62, 0.72, 0.88), vec3(1.10, 1.07, 0.96), litBand);
       vec3 sunLit = mix(vec3(0.48, 0.44, 0.68), vec3(1.26, 0.92, 0.64), litBand);
       vec3 ngtLit = mix(vec3(0.12, 0.17, 0.32), vec3(0.34, 0.43, 0.66), litBand);
@@ -267,6 +291,10 @@ void main() {
       col = baseCol * tint;
       vec3 shTarget = mix(vec3(0.08, 0.24, 0.32), vec3(0.04, 0.08, 0.18), nightW);
       col = mix(col, mix(col * vec3(0.46, 0.58, 0.78), shTarget, 0.35), sh);
+      if (uTiledLightCount > 0) {
+        vec3 litLin = srgbToLin(clamp(col, 0.0, 1.0)) + evalTiledLights(hitPos, nrm, -rd, 0.84, 0.0, srgbToLin(clamp(baseCol, 0.0, 1.0)));
+        col = linToSrgb(litLin);
+      }
     } else {
       vec3 sand = vec3(0.92, 0.85, 0.64);
       vec3 grass = vec3(0.39, 0.72, 0.30);
@@ -281,12 +309,16 @@ void main() {
       baseCol = mix(cliff, baseCol, smoothstep(0.45, 0.78, nrm.y));
 
       float ndotl = dot(nrm, uSunDir);
-      float sh = castShadowAt(hitPos, false);
+      float sh = uShadowParams.x > 0.5 ? (1.0 - sampleShadowPcf(hitPos, nrm)) : castShadowAt(hitPos, false);
       float lit = mix(smoothstep(-0.2, 0.75, ndotl), 0.28, sh * 0.75);
       vec3 tint = mix(mix(mix(vec3(0.56, 0.65, 0.82), vec3(1.12, 1.08, 0.98), lit),
                           mix(vec3(0.46, 0.42, 0.64), vec3(1.25, 0.94, 0.68), lit), sunsetW),
                       mix(vec3(0.14, 0.18, 0.30), vec3(0.36, 0.44, 0.64), lit), nightW);
       col = baseCol * tint;
+      if (uTiledLightCount > 0) {
+        vec3 litLin = srgbToLin(clamp(col, 0.0, 1.0)) + evalTiledLights(hitPos, nrm, -rd, 0.84, 0.0, srgbToLin(clamp(baseCol, 0.0, 1.0)));
+        col = linToSrgb(litLin);
+      }
     }
   } else {
     float rW;
@@ -311,9 +343,14 @@ void main() {
       float isCrest = dash * step(0.84, wRand) * distFade;
       col = mix(col, surfFoam, isCrest * 0.78);
 
-      float sh = castShadowAt(hitPos, true);
+      float sh = uShadowParams.x > 0.5 ? (1.0 - sampleShadowPcf(hitPos, vec3(0.0, 1.0, 0.0))) : castShadowAt(hitPos, true);
       vec3 indigoSh = mix(mix(vec3(0.06, 0.20, 0.50), vec3(0.09, 0.13, 0.32), sunsetW), vec3(0.01, 0.04, 0.12), nightW);
       col = mix(col, indigoSh, sh * 0.76);
+      if (uTiledLightCount > 0) {
+        vec3 wLin = srgbToLin(clamp(col, 0.0, 1.0));
+        wLin += evalTiledLights(hitPos, vec3(0.0, 1.0, 0.0), -rd, 0.18, 0.0, wLin);
+        col = linToSrgb(wLin);
+      }
     } else {
       float coast = smoothstep(0.36, 0.53, rW);
       float foam = smoothstep(0.505, 0.53, rW);
@@ -325,8 +362,13 @@ void main() {
       float waveFleck = smoothstep(0.79, 0.89, wCell) * (1.0 - smoothstep(65.0, 220.0, tHit));
       col = mix(col, mix(vec3(0.84, 0.94, 1.0), vec3(1.0, 0.82, 0.66), sunsetW), waveFleck * (0.42 - nightW * 0.25));
       col = mix(col, vec3(0.90, 0.96, 1.0) * (1.0 - nightW * 0.65), foam * 0.55);
-      float sh = castShadowAt(hitPos, false);
+      float sh = uShadowParams.x > 0.5 ? (1.0 - sampleShadowPcf(hitPos, vec3(0.0, 1.0, 0.0))) : castShadowAt(hitPos, false);
       col *= mix(1.0, 0.58, sh);
+      if (uTiledLightCount > 0) {
+        vec3 wLin = srgbToLin(clamp(col, 0.0, 1.0));
+        wLin += evalTiledLights(hitPos, vec3(0.0, 1.0, 0.0), -rd, 0.18, 0.0, wLin);
+        col = linToSrgb(wLin);
+      }
     }
   }
 

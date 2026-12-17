@@ -1,28 +1,33 @@
 /**
  * Mobile-first, WebGL2 6-DOF & 2.5D Anti-Aliased Sprite-Stacking Renderer.
  * Built behind a clean RenderBackend contract (WebGPU drop-in ready) with:
- *  - Adaptive DPR & Dynamic Resolution Scaling (DRS) governor for locked 60fps on mobile
- *  - Distance-adaptive RGSS LOD (8x hero -> 4x mid -> 1x distant)
- *  - Tight 12-triangle OBB proxies with back-face rendering (camera can fly INSIDE clouds!)
- *  - True gl_FragDepth occlusion across terrain, clouds, actors, and 3D contrail ribbons
- *  - Object-ID-aware 4-pass 2D JFA SDF outlines + emissive bloom + live A/B split compare
- *  - Built-in introspection: getStats() & captureDataUrl()
+ *  - Compact 96-byte GPU TRS instance stream (6 attribs) + zero-stall single-upload dynamic VBO
+ *  - Immutable static chunk STATIC_DRAW VBO cache (0 B/frame upload & GPU VS frustum cull)
+ *  - 2-level 4x4x4 occupancy mip DDA + piecewise-linear chord bent DDA + volume atlas + 7-bit AO
+ *  - Pass 0.5 directional PCF shadow map + 255 tiled point/spot lights + Dual-Kawase bloom
+ *  - GPU-instanced FoliageField + solid/FX billboards + focus cutouts + GPU blink table
+ *  - Depth-discontinuity + Object-ID 2D JFA SDF outlines + optional weather & world-locked dither
+ *  - Adaptive DPR & Dynamic Resolution Scaling (DRS) governor + getStats() & captureDataUrl()
  */
 
+import { buildOccupancyMips3D } from "./atlas.js";
 import { computeCameraViewProj } from "./camera.js";
+import { GpuBillboardPass, type BillboardRenderContext } from "./gpu-billboards.js";
+import { GpuFoliagePass } from "./gpu-foliage.js";
+import { GpuBloomPyramid, GpuLightTileGrid, GpuShadowMap } from "./gpu-lighting.js";
 import {
   clamp,
   extractFrustumPlanes,
   mat4Identity,
   mat4Invert,
-  mat4Mul,
+  mat4TransformPoint,
+  normalizeScale3,
   sphereInFrustum,
   vec3Cross,
   vec3Norm,
   vec3Sub,
 } from "./math.js";
 import type { SceneWorld } from "./scene.js";
-import { float32ToFloat16Array } from "./volume.js";
 import {
   COMPOSITE_FS,
   ENTITY_OBB_FS,
@@ -33,13 +38,17 @@ import {
   OVERDRAW_HEAT_FS,
   RIBBON_FS,
   RIBBON_VS,
+  SHADOW_OBB_FS,
+  SHADOW_OBB_VS,
   STUDIO_BG_FS,
 } from "./shaders.js";
 import type {
   AAMode,
   AAQuality,
   BackgroundMode,
+  DitherLightingState,
   EngineTelemetry,
+  EntityState,
   OverdrawReport,
   QualityTier,
   RGB,
@@ -48,6 +57,8 @@ import type {
   Vec3,
   VolumeAsset,
 } from "./types.js";
+import { float32ToFloat16Array } from "./volume.js";
+import { MAX_WIND_PUSHERS, packWindUniforms } from "./wind.js";
 
 export type InstanceBatchingMode = "auto" | "aggressive" | "off";
 
@@ -143,15 +154,47 @@ interface GpuAssetTex {
   emis: WebGLTexture;
   emisHasMat: boolean;
   uv: WebGLTexture | null;
+  hasOccMips: boolean;
+  hasEmissiveVoxels: boolean;
   bytes: number;
 }
 
 interface VisibleSlot {
-  ent: SceneWorld["doc"]["entities"][number];
+  ent: EntityState;
   asset: VolumeAsset;
   dist: number;
   sortKey: number;
-  idx: number;
+  entityIndex: number;
+}
+
+interface DynamicBatch {
+  start: number;
+  count: number;
+  asset: VolumeAsset;
+  needSdf: boolean;
+  needNorm: boolean;
+}
+
+interface StaticChunkBatch {
+  start: number;
+  count: number;
+  cx: number;
+  cy: number;
+  cz: number;
+  boundR: number;
+  sortKey: number;
+  asset: VolumeAsset;
+  backingKey: string;
+  needSdf: boolean;
+  needNorm: boolean;
+  hasOutlined: boolean;
+  hasEmissiveBoost: boolean;
+}
+
+interface BoundAssetState {
+  gpuTex: GpuAssetTex | null;
+  hadSdf: boolean;
+  hadNorm: boolean;
 }
 
 function aaModeToInt(m: AAMode): number {
@@ -169,6 +212,13 @@ function styleToInt(s: RenderStyle): number {
   return 0; // arcade-8bit
 }
 
+function ditherModeToInt(d?: DitherLightingState): number {
+  if (!d || d.mode === "none") return 0;
+  if (d.mode === "bayer2") return 1;
+  if (d.mode === "bayer4") return 2;
+  return 3; // noise
+}
+
 function entityMaxScale(scale: number | Vec3): number {
   if (typeof scale === "number") return Math.abs(scale);
   return Math.max(Math.abs(scale[0]), Math.abs(scale[1]), Math.abs(scale[2]));
@@ -180,6 +230,15 @@ function packTint21(tint?: [number, number, number, number]): number {
   const g7 = Math.round((clamp(tint[1], 0, 255) * 127) / 255);
   const b7 = Math.round((clamp(tint[2], 0, 255) * 127) / 255);
   return r7 | (g7 << 7) | (b7 << 14);
+}
+
+function entityObjIdNorm(entityIndex: number): number {
+  return (((entityIndex + 1) % 250) + 1) / 255.0;
+}
+
+function defaultEntityPhase(x: number, z: number): number {
+  const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453;
+  return (s - Math.floor(s)) * Math.PI * 2;
 }
 
 function defaultAAModeForStyle(s: RenderStyle, fallback: AAMode): AAMode {
@@ -201,6 +260,56 @@ function debugOverlayToInt(d: string): number {
   return 0;
 }
 
+function scanEmissiveBytes(emisU8: Uint8Array): boolean {
+  for (let i = 0; i < emisU8.length; i++) {
+    if (emisU8[i] > 8) return true;
+  }
+  return false;
+}
+
+function mat3ToQuat(
+  m00: number, m01: number, m02: number,
+  m10: number, m11: number, m12: number,
+  m20: number, m21: number, m22: number,
+  out: Float32Array,
+): void {
+  const tr = m00 + m11 + m22;
+  let qx: number;
+  let qy: number;
+  let qz: number;
+  let qw: number;
+  if (tr > 0) {
+    const s = Math.sqrt(tr + 1.0) * 2.0;
+    qx = (m21 - m12) / s;
+    qy = (m02 - m20) / s;
+    qz = (m10 - m01) / s;
+    qw = 0.25 * s;
+  } else if (m00 > m11 && m00 > m22) {
+    const s = Math.sqrt(1.0 + m00 - m11 - m22) * 2.0;
+    qx = 0.25 * s;
+    qy = (m01 + m10) / s;
+    qz = (m02 + m20) / s;
+    qw = (m21 - m12) / s;
+  } else if (m11 > m22) {
+    const s = Math.sqrt(1.0 + m11 - m00 - m22) * 2.0;
+    qx = (m01 + m10) / s;
+    qy = 0.25 * s;
+    qz = (m12 + m21) / s;
+    qw = (m02 - m20) / s;
+  } else {
+    const s = Math.sqrt(1.0 + m22 - m00 - m11) * 2.0;
+    qx = (m02 + m20) / s;
+    qy = (m12 + m21) / s;
+    qz = 0.25 * s;
+    qw = (m10 - m01) / s;
+  }
+  const inv = 1 / (Math.hypot(qx, qy, qz, qw) || 1);
+  out[0] = qx * inv;
+  out[1] = qy * inv;
+  out[2] = qz * inv;
+  out[3] = qw * inv;
+}
+
 const UNIT_CUBE_VERTS = new Float32Array([
   0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0,
   0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
@@ -214,16 +323,29 @@ const UNIT_CUBE_INDICES = new Uint16Array([
   3, 7, 6, 3, 6, 2, // +Y
 ]);
 
-// 57 float32 values = 228 bytes per instanced entity OBB:
-// 16 voxToClip + 16 clipToVox + 9 normMat + 4 sunAndScale + 4 meta + 4 packedFlags + 4 sliceBend
-const INSTANCE_FLOATS = 57;
+// Compact 24-float (96-byte, 6-attrib loc 1..6) GPU TRS instance record:
+//   loc 1: aPosScaleX   (worldX, worldY, worldZ, scaleX)
+//   loc 2: aRotQuat     (qx, qy, qz, qw)
+//   loc 3: aScaleYZMeta (scaleY, scaleZ, objIdNorm, emisBoost)
+//   loc 4: aFlags       (packedBits, packedTint21, hitFlash, alphaMul)
+//   loc 5: aSliceSway   (sliceMin, sliceMax, signedSwayAmp, manualBendX)
+//   loc 6: aExtra       (normSmooth, entSamples, phase, manualBendY)
+const INSTANCE_FLOATS = 24;
 const INSTANCE_STRIDE = INSTANCE_FLOATS * 4;
+const STATIC_CHUNK_SIZE = 32;
+const DEFAULT_TREAD_CUT_HEIGHT = 0.35;
 const DRS_STEPS = [1.0, 0.88, 0.78, 0.68] as const;
 const FRUSTUM_EDGES = [
   0, 1, 2, 3, 4, 5, 6, 7,
   0, 2, 1, 3, 4, 6, 5, 7,
   0, 4, 1, 5, 2, 6, 3, 7,
 ] as const;
+const IDENTITY_MAT4 = new Float32Array([
+  1, 0, 0, 0,
+  0, 1, 0, 0,
+  0, 0, 1, 0,
+  0, 0, 0, 1,
+]);
 
 export class AASpriteRenderer {
   public readonly canvas: HTMLCanvasElement;
@@ -255,6 +377,7 @@ export class AASpriteRenderer {
     studioBg: CompiledProg | null;
     terrain: CompiledProg | null;
     overdrawHeat: CompiledProg | null;
+    shadowEntity: CompiledProg | null;
     entity: CompiledProg;
     ribbon: CompiledProg;
     jfaInit: CompiledProg;
@@ -265,6 +388,7 @@ export class AASpriteRenderer {
   private dummySdfTex: WebGLTexture | null = null;
   private dummyNormTex: WebGLTexture | null = null;
   private dummyUvTex: WebGLTexture | null = null;
+  private dummyBlackTex: WebGLTexture | null = null;
 
   private emptyVao: WebGLVertexArrayObject | null = null;
   private cubeVao: WebGLVertexArrayObject | null = null;
@@ -273,30 +397,66 @@ export class AASpriteRenderer {
   private instanceVbo: WebGLBuffer | null = null;
   private instanceCapacity = 256;
   private instanceBuf = new Float32Array(256 * INSTANCE_FLOATS);
+  private staticVbo: WebGLBuffer | null = null;
+  private staticVboBytes = 0;
+  private staticPackBuf = new Float32Array(0);
+  private staticBatches: StaticChunkBatch[] = [];
+  private visibleStaticBatches: StaticChunkBatch[] = [];
+  private staticTranslucentIndices: number[] = [];
+  private staticCacheRevision = -1;
+  private staticCacheEntitiesRef: EntityState[] | null = null;
+  private staticCacheEntitiesLen = -1;
+  private staticCacheStateKey = -1;
+
   private ribbonVao: WebGLVertexArrayObject | null = null;
   private ribbonVbo: WebGLBuffer | null = null;
   private ribbonBuf = new Float32Array(2048 * 5);
+
+  // Core GPU subsystem passes (zero-dep WebGL2 ES 3.00)
+  private shadowMap = new GpuShadowMap();
+  private lightGrid = new GpuLightTileGrid();
+  private bloomPyramid = new GpuBloomPyramid();
+  private foliagePass = new GpuFoliagePass();
+  private billboardPass = new GpuBillboardPass();
 
   // Reusable per-frame scratch buffers (zero heap allocations inside render loop!)
   private viewMat = mat4Identity(new Float32Array(16));
   private projMat = mat4Identity(new Float32Array(16));
   private viewProjMat = new Float32Array(16);
   private invViewProjMat = new Float32Array(16);
-  private v2wMat = new Float32Array(16);
-  private w2vMat = new Float32Array(16);
-  private voxToClipMat = new Float32Array(16);
-  private clipToVoxMat = new Float32Array(16);
+  private invLightViewProjMat = new Float32Array(16);
   private tmpParentMat = new Float32Array(16);
+  private tmpScale3: Vec3 = [1, 1, 1];
+  private tmpQuat4 = new Float32Array(4);
   private frustumPlanes = new Float32Array(24);
+  private lightFrustumPlanes = new Float32Array(24);
   private frustumCorners = new Float32Array(24);
   private queryIndices = new Uint32Array(1024);
   private sunDirBuf = new Float32Array(3);
   private postSunDirTuple: Vec3 = [0, 1, 0];
+  private camRightTuple: Vec3 = [1, 0, 0];
+  private camUpTuple: Vec3 = [0, 1, 0];
+  private camFwdTuple: Vec3 = [0, 0, -1];
   private visiblePool: VisibleSlot[] = [];
   private visibleActive: VisibleSlot[] = [];
+  private dynamicBatchPool: DynamicBatch[] = [];
+  private dynamicBatchCount = 0;
   private activePostPassesBuf: PostPass[] = [];
   private postPassCtx: PostPassContext | null = null;
   private drawFullscreenQuadBound: () => void;
+  private boundAssetState: BoundAssetState = { gpuTex: null, hadSdf: false, hadNorm: false };
+
+  // Wind, Focus Cutout, and Blink Table uniform scratch buffers
+  private windDirStrTime = new Float32Array(4);
+  private windGustParams = new Float32Array(4);
+  private windPushersPos = new Float32Array(MAX_WIND_PUSHERS * 4);
+  private windPushersMeta = new Float32Array(MAX_WIND_PUSHERS * 4);
+  private focusScreenBuf = new Float32Array(8 * 4);
+  private focusParamsBuf = new Float32Array(8 * 4);
+  private blinkTableBuf = new Float32Array(16 * 4);
+  private focusCountActive = 0;
+  private blinkCountActive = 0;
+  private windPusherCountActive = 0;
 
   private cachedCssW = 0;
   private cachedCssH = 0;
@@ -363,7 +523,6 @@ export class AASpriteRenderer {
           ? "eco"
           : "balanced";
     this.jfaScale = this.aaQuality === "ultra" ? 1.0 : 0.5;
-    // Retina-aware default DPR cap: Ultra = 2.0x full Retina + full-res JFA; Balanced = 1.5x; Eco = 1.25x.
     const defaultDpr =
       this.aaQuality === "ultra"
         ? 2.0
@@ -402,6 +561,9 @@ export class AASpriteRenderer {
       this.assetCache.clear();
       this.assetBytes = 0;
       this.fboBytes = 0;
+      this.staticVbo = null;
+      this.staticVboBytes = 0;
+      this.invalidateStaticCache();
       this.activeTimerQueries.length = 0;
       this.fbo.w = 0;
       this.fbo.h = 0;
@@ -424,8 +586,14 @@ export class AASpriteRenderer {
       this.dummySdfTex = null;
       this.dummyNormTex = null;
       this.dummyUvTex = null;
+      this.dummyBlackTex = null;
       this.initGL(this.preserveDrawingBufferOpt, this.powerPreferenceOpt);
       if (this.ready && this.gl) {
+        this.shadowMap.onContextRestored(this.gl);
+        this.lightGrid.onContextRestored(this.gl);
+        this.bloomPyramid.onContextRestored(this.gl);
+        this.foliagePass.onContextRestored(this.gl);
+        this.billboardPass.onContextRestored(this.gl);
         for (const p of this.worldPasses) p.onContextRestored?.(this.gl);
         for (const p of this.postPasses) p.onContextRestored?.(this.gl);
         for (const fn of this.contextListeners) fn("restored");
@@ -434,6 +602,26 @@ export class AASpriteRenderer {
     this.canvas.addEventListener("webglcontextlost", this.onContextLostBound);
     this.canvas.addEventListener("webglcontextrestored", this.onContextRestoredBound);
     this.initGL(this.preserveDrawingBufferOpt, this.powerPreferenceOpt);
+  }
+
+  /** Set or clear the optional 2D sprite atlas texture for `shape: "atlas"` billboards. */
+  setBillboardAtlas(tex: WebGLTexture | null): void {
+    this.billboardPass.setSpriteAtlas(tex);
+  }
+
+  /** Evict cached GPU VAO/VBO buffers for a removed foliage field. */
+  evictFoliageField(fieldId: string): boolean {
+    if (!this.gl) return false;
+    return this.foliagePass.evictField(this.gl, fieldId);
+  }
+
+  private invalidateStaticCache(): void {
+    this.staticCacheRevision = -1;
+    this.staticCacheEntitiesRef = null;
+    this.staticCacheEntitiesLen = -1;
+    this.staticCacheStateKey = -1;
+    this.staticBatches.length = 0;
+    this.staticTranslucentIndices.length = 0;
   }
 
   /** Release all GPU textures, FBOs, buffers, VAOs, programs, and event listeners cleanly. */
@@ -452,6 +640,11 @@ export class AASpriteRenderer {
     }
     const gl = this.gl;
     if (gl) {
+      this.shadowMap.dispose(gl);
+      this.lightGrid.dispose(gl);
+      this.bloomPyramid.dispose(gl);
+      this.foliagePass.dispose(gl);
+      this.billboardPass.dispose(gl);
       for (const p of this.worldPasses) p.dispose?.(gl);
       for (const p of this.postPasses) p.dispose?.(gl);
       for (const q of this.activeTimerQueries) gl.deleteQuery(q);
@@ -476,22 +669,18 @@ export class AASpriteRenderer {
       }
       this.assetCache.clear();
       this.assetBytes = 0;
-      if (this.dummySdfTex) {
-        gl.deleteTexture(this.dummySdfTex);
-        this.dummySdfTex = null;
+      for (const tex of [this.dummySdfTex, this.dummyNormTex, this.dummyUvTex, this.dummyBlackTex]) {
+        if (tex) gl.deleteTexture(tex);
       }
-      if (this.dummyNormTex) {
-        gl.deleteTexture(this.dummyNormTex);
-        this.dummyNormTex = null;
-      }
-      if (this.dummyUvTex) {
-        gl.deleteTexture(this.dummyUvTex);
-        this.dummyUvTex = null;
-      }
+      this.dummySdfTex = this.dummyNormTex = this.dummyUvTex = this.dummyBlackTex = null;
       for (const vao of [this.emptyVao, this.cubeVao, this.ribbonVao]) if (vao) gl.deleteVertexArray(vao);
-      for (const buf of [this.cubeVbo, this.cubeEbo, this.instanceVbo, this.ribbonVbo]) if (buf) gl.deleteBuffer(buf);
+      for (const buf of [this.cubeVbo, this.cubeEbo, this.instanceVbo, this.staticVbo, this.ribbonVbo]) {
+        if (buf) gl.deleteBuffer(buf);
+      }
       this.emptyVao = this.cubeVao = this.ribbonVao = null;
-      this.cubeVbo = this.cubeEbo = this.instanceVbo = this.ribbonVbo = null;
+      this.cubeVbo = this.cubeEbo = this.instanceVbo = this.staticVbo = this.ribbonVbo = null;
+      this.staticVboBytes = 0;
+      this.invalidateStaticCache();
       if (this.progs) {
         for (const p of Object.values(this.progs)) if (p) gl.deleteProgram(p.program);
       }
@@ -514,6 +703,7 @@ export class AASpriteRenderer {
     }
     this.assetBytes = Math.max(0, this.assetBytes - entry.bytes);
     this.assetCache.delete(assetId);
+    this.invalidateStaticCache();
     return true;
   }
 
@@ -534,11 +724,12 @@ export class AASpriteRenderer {
   prewarmAssets(assets: Iterable<VolumeAsset>): void {
     if (!this.ready || !this.gl) return;
     for (const asset of assets) {
+      if (asset.atlasId) continue;
       const voxels = asset.w * asset.l * asset.h;
       const needSdf = Boolean(asset.hasExactSdf && asset.sdfF32.length >= voxels) ||
         asset.sdfU8.length >= voxels;
       const needNorm = asset.normAo.length >= voxels * 4;
-      this.ensureAssetGPU(asset, needSdf, needNorm);
+      this.ensureAssetGPU(asset, needSdf, needNorm, asset.provenance?.source === "volume-atlas");
     }
   }
 
@@ -588,7 +779,6 @@ export class AASpriteRenderer {
       }
     }
     if (entry.emisHasMat && asset.materialU8) {
-      // Pack contiguous sub-box into tight RG8 buffer without skip offsets
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
@@ -618,6 +808,22 @@ export class AASpriteRenderer {
       gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
     }
 
+    // Keep hierarchical occupancy mip levels 1 & 2 synchronized after voxel edits
+    if (entry.hasOccMips && asset.rgba.length >= asset.w * asset.l * asset.h * 4) {
+      const mips = buildOccupancyMips3D(asset.rgba, asset.w, asset.l, asset.h);
+      gl.bindTexture(gl.TEXTURE_3D, entry.albedo);
+      gl.texSubImage3D(
+        gl.TEXTURE_3D, 1, 0, 0, 0,
+        mips.mip1Dims[0], mips.mip1Dims[1], mips.mip1Dims[2],
+        gl.RGBA, gl.UNSIGNED_BYTE, mips.mip1,
+      );
+      gl.texSubImage3D(
+        gl.TEXTURE_3D, 2, 0, 0, 0,
+        mips.mip2Dims[0], mips.mip2Dims[1], mips.mip2Dims[2],
+        gl.RGBA, gl.UNSIGNED_BYTE, mips.mip2,
+      );
+    }
+    entry.hasEmissiveVoxels = scanEmissiveBytes(asset.emisU8);
     entry.hash = asset.hash;
     return true;
   }
@@ -804,9 +1010,10 @@ export class AASpriteRenderer {
 
     try {
       this.progs = {
-        studioBg: null,     // Lazily compiled only when background === "studio" (or terrain fallback)
-        terrain: null,      // Lazily compiled only when background === "terrain" && terrainShader provided
-        overdrawHeat: null, // Lazily compiled only when debugOverlay === "overdraw"
+        studioBg: null,
+        terrain: null,
+        overdrawHeat: null,
+        shadowEntity: null,
         entity: this.link(gl, ENTITY_OBB_VS, ENTITY_OBB_FS),
         ribbon: this.link(gl, RIBBON_VS, RIBBON_FS),
         jfaInit: this.link(gl, FULLSCREEN_VS, JFA_INIT_FS),
@@ -824,24 +1031,33 @@ export class AASpriteRenderer {
       return;
     }
 
-    // Bind constant texture unit indices once at startup instead of per-entity/per-frame
+    // Bind constant texture unit indices once at startup (strictly 8 of 16 guaranteed WebGL2 units)
     gl.useProgram(this.progs.entity.program);
     gl.uniform1i(this.progs.entity.u.uAlbedoTex, 0);
     gl.uniform1i(this.progs.entity.u.uSdfTex, 1);
     gl.uniform1i(this.progs.entity.u.uNormalTex, 2);
     gl.uniform1i(this.progs.entity.u.uEmisTex, 3);
     gl.uniform1i(this.progs.entity.u.uUvTex, 4);
+    gl.uniform1i(this.progs.entity.u.uShadowMap, 5);
+    gl.uniform1i(this.progs.entity.u.uLightTileTex, 6);
+    gl.uniform1i(this.progs.entity.u.uLightDataTex, 7);
+
     gl.useProgram(this.progs.jfaInit.program);
     gl.uniform1i(this.progs.jfaInit.u.uAuxTex, 0);
+    gl.uniform1i(this.progs.jfaInit.u.uDepthTex, 1);
+
     gl.useProgram(this.progs.jfaStep.program);
     gl.uniform1i(this.progs.jfaStep.u.uSeedTex, 0);
+
     gl.useProgram(this.progs.comp.program);
     gl.uniform1i(this.progs.comp.u.uColorTex, 0);
     gl.uniform1i(this.progs.comp.u.uAuxTex, 1);
     gl.uniform1i(this.progs.comp.u.uSeedTex, 2);
+    gl.uniform1i(this.progs.comp.u.uBloomTex, 3);
+    gl.uniform1i(this.progs.comp.u.uDepthTex, 4);
     gl.useProgram(null);
 
-    // 1x1x1 dummy 3D SDF & wrapped-UV textures so assets without SDF/UV skip unused VRAM
+    // 1x1x1 dummy 3D SDF/Normal/UV textures + 1x1 black 2D dummy bloom texture
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const dummy = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_3D, dummy);
@@ -864,9 +1080,18 @@ export class AASpriteRenderer {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     this.dummyUvTex = dummyUv;
 
+    const dummyBlack = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, dummyBlack);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.dummyBlackTex = dummyBlack;
+
     this.emptyVao = gl.createVertexArray();
 
-    // Unit OBB cube VAO + hardware-instanced per-entity attribute stream (locations 1..14)
+    // Unit OBB cube VAO + compact 96-byte (6-attrib loc 1..6) instanced TRS stream
     this.cubeVao = gl.createVertexArray();
     gl.bindVertexArray(this.cubeVao);
     this.cubeVbo = gl.createBuffer();
@@ -880,48 +1105,21 @@ export class AASpriteRenderer {
 
     this.instanceVbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.instanceBuf.byteLength, gl.DYNAMIC_DRAW);
-    // loc 1..4: aVoxToClip0..3 (mat4, 16 floats @ byte offsets 0, 16, 32, 48)
-    for (let c = 0; c < 4; c++) {
-      gl.enableVertexAttribArray(1 + c);
-      gl.vertexAttribPointer(1 + c, 4, gl.FLOAT, false, INSTANCE_STRIDE, c * 16);
-      gl.vertexAttribDivisor(1 + c, 1);
+    gl.bufferData(gl.ARRAY_BUFFER, this.instanceBuf.byteLength, gl.STREAM_DRAW);
+    for (let a = 0; a < 6; a++) {
+      gl.enableVertexAttribArray(1 + a);
+      gl.vertexAttribPointer(1 + a, 4, gl.FLOAT, false, INSTANCE_STRIDE, a * 16);
+      gl.vertexAttribDivisor(1 + a, 1);
     }
-    // loc 5..8: aClipToVox0..3 (mat4, 16 floats @ byte offsets 64, 80, 96, 112)
-    for (let c = 0; c < 4; c++) {
-      gl.enableVertexAttribArray(5 + c);
-      gl.vertexAttribPointer(5 + c, 4, gl.FLOAT, false, INSTANCE_STRIDE, 64 + c * 16);
-      gl.vertexAttribDivisor(5 + c, 1);
-    }
-    // loc 9..11: aNorm0..2 (mat3, 9 floats @ byte offsets 128, 140, 152)
-    for (let c = 0; c < 3; c++) {
-      gl.enableVertexAttribArray(9 + c);
-      gl.vertexAttribPointer(9 + c, 3, gl.FLOAT, false, INSTANCE_STRIDE, 128 + c * 12);
-      gl.vertexAttribDivisor(9 + c, 1);
-    }
-    // loc 12: aSunAndScale (vec4 @ byte offset 164)
-    gl.enableVertexAttribArray(12);
-    gl.vertexAttribPointer(12, 4, gl.FLOAT, false, INSTANCE_STRIDE, 164);
-    gl.vertexAttribDivisor(12, 1);
-    // loc 13: aMeta (vec4 @ byte offset 180)
-    gl.enableVertexAttribArray(13);
-    gl.vertexAttribPointer(13, 4, gl.FLOAT, false, INSTANCE_STRIDE, 180);
-    gl.vertexAttribDivisor(13, 1);
-    // loc 14: aFlags (vec4 @ byte offset 196)
-    gl.enableVertexAttribArray(14);
-    gl.vertexAttribPointer(14, 4, gl.FLOAT, false, INSTANCE_STRIDE, 196);
-    gl.vertexAttribDivisor(14, 1);
-    // loc 15: aSliceBend (vec4 @ byte offset 212: sliceMin, sliceMax, bendX, bendY)
-    gl.enableVertexAttribArray(15);
-    gl.vertexAttribPointer(15, 4, gl.FLOAT, false, INSTANCE_STRIDE, 212);
-    gl.vertexAttribDivisor(15, 1);
+
+    this.staticVbo = gl.createBuffer();
 
     // Dynamic 3D ribbon VAO
     this.ribbonVao = gl.createVertexArray();
     gl.bindVertexArray(this.ribbonVao);
     this.ribbonVbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.ribbonVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.ribbonBuf.byteLength, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, this.ribbonBuf.byteLength, gl.STREAM_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
     gl.enableVertexAttribArray(1);
@@ -961,7 +1159,6 @@ export class AASpriteRenderer {
     }
     const px = f.w * f.h;
     const jfaPx = f.jfaW * f.jfaH;
-    // color (4B) + aux (4B) + DEPTH_COMPONENT24 (4B padded) + seedA/B (4B * 2)
     let bytes = px * 12 + jfaPx * 8;
     if (f.overdrawTex) bytes += px * (this.floatColorExt ? 8 : 4);
     if (f.postTexA) bytes += px * 4;
@@ -994,9 +1191,7 @@ export class AASpriteRenderer {
     f.jfaH = targetJfaH;
     f.color = this.create2DTex(gl, w, h);
     f.aux = this.create2DTex(gl, w, h);
-    // Readable DEPTH_COMPONENT24 texture (core WebGL2, 0 extensions) shared by entities, ribbons, and custom post passes
     f.depth = this.createDepthTex(gl, w, h);
-    // Ultra uses full-res JFA for razor-smooth outlines under zoom; Eco/Balanced use half-res JFA (-75% bandwidth).
     f.seedA = this.create2DTex(gl, f.jfaW, f.jfaH);
     f.seedB = this.create2DTex(gl, f.jfaW, f.jfaH);
 
@@ -1020,6 +1215,7 @@ export class AASpriteRenderer {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, f.seedB, 0);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.bloomPyramid.resize(gl, w, h);
     this.recomputeFboBytes();
   }
 
@@ -1088,9 +1284,306 @@ export class AASpriteRenderer {
     return { fbo, tex, unit, exact };
   }
 
+  private packInstanceRecord(
+    world: SceneWorld,
+    ent: EntityState,
+    entityIndex: number,
+    buf: Float32Array,
+    base: number,
+    mA: number,
+    mB: number,
+    selfShBit: number,
+    entSamples: number,
+  ): void {
+    let wx: number;
+    let wy: number;
+    let wz: number;
+    let sx: number;
+    let sy: number;
+    let sz: number;
+    let qx: number;
+    let qy: number;
+    let qz: number;
+    let qw: number;
+
+    if (ent.parentId) {
+      const wm = world.getEntityWorldMatrix(ent.id, 0, this.tmpParentMat);
+      wx = wm[12];
+      wy = wm[13];
+      wz = wm[14];
+      sx = Math.hypot(wm[0], wm[1], wm[2]) || 1e-5;
+      sy = Math.hypot(wm[4], wm[5], wm[6]) || 1e-5;
+      sz = Math.hypot(wm[8], wm[9], wm[10]) || 1e-5;
+      let m00 = wm[0] / sx, m10 = wm[1] / sx, m20 = wm[2] / sx;
+      const m01 = wm[4] / sy, m11 = wm[5] / sy, m21 = wm[6] / sy;
+      const m02 = wm[8] / sz, m12 = wm[9] / sz, m22 = wm[10] / sz;
+      const det = m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20);
+      if (det < 0) {
+        sx = -sx;
+        m00 = -m00;
+        m10 = -m10;
+        m20 = -m20;
+      }
+      mat3ToQuat(m00, m01, m02, m10, m11, m12, m20, m21, m22, this.tmpQuat4);
+      qx = this.tmpQuat4[0];
+      qy = this.tmpQuat4[1];
+      qz = this.tmpQuat4[2];
+      qw = this.tmpQuat4[3];
+    } else {
+      wx = ent.pos[0];
+      wy = ent.pos[1];
+      wz = ent.pos[2];
+      const sc = normalizeScale3(ent.scale, this.tmpScale3);
+      sx = sc[0];
+      sy = sc[1];
+      sz = sc[2];
+      qx = ent.rot[0];
+      qy = ent.rot[1];
+      qz = ent.rot[2];
+      qw = ent.rot[3];
+    }
+
+    const outlineBit = ent.outline === false ? 0 : 2;
+    const cutoutExemptBit = ent.cutoutExempt ? 64 : 0;
+    const castShadowBit = ent.castShadow === false ? 0 : 128;
+    const packedBits =
+      selfShBit |
+      outlineBit |
+      ((mA & 3) << 2) |
+      ((mB & 3) << 4) |
+      cutoutExemptBit |
+      castShadowBit;
+
+    const sc = ent.sliceClip;
+    const bend = ent.bend;
+    const rawSway = ent.sway ?? 0.0;
+    const signedSway = ent.tread ? -Math.abs(rawSway || 0.35) : rawSway;
+
+    // loc 1: aPosScaleX
+    buf[base + 0] = wx;
+    buf[base + 1] = wy;
+    buf[base + 2] = wz;
+    buf[base + 3] = sx;
+    // loc 2: aRotQuat
+    buf[base + 4] = qx;
+    buf[base + 5] = qy;
+    buf[base + 6] = qz;
+    buf[base + 7] = qw;
+    // loc 3: aScaleYZMeta
+    buf[base + 8] = sy;
+    buf[base + 9] = sz;
+    buf[base + 10] = entityObjIdNorm(entityIndex);
+    buf[base + 11] = ent.emissiveBoost ?? 1.0;
+    // loc 4: aFlags
+    buf[base + 12] = packedBits;
+    buf[base + 13] = packTint21(ent.tint);
+    buf[base + 14] = ent.tint ? clamp(ent.tint[3], 0, 1) : 0.0;
+    buf[base + 15] = ent.alpha !== undefined ? clamp(ent.alpha, 0, 1) : 1.0;
+    // loc 5: aSliceSway
+    buf[base + 16] = sc ? sc[0] : 0.0;
+    buf[base + 17] = sc ? sc[1] : 1.0;
+    buf[base + 18] = signedSway;
+    buf[base + 19] = bend ? bend[0] : 0.0;
+    // loc 6: aExtra
+    buf[base + 20] = ent.normalSmoothness ?? -1.0;
+    buf[base + 21] = entSamples;
+    buf[base + 22] = defaultEntityPhase(wx, wz);
+    buf[base + 23] = bend ? bend[1] : 0.0;
+  }
+
+  private ensureStaticChunkCache(
+    world: SceneWorld,
+    styleInt: number,
+    effectiveMode: AAMode,
+    splitEnabled: boolean,
+    leftMode: AAMode,
+    rightMode: AAMode,
+    maxSamples: number,
+  ): void {
+    const gl = this.gl!;
+    const doc = world.doc;
+    const ents = doc.entities;
+    const grid = world.getStaticGrid();
+
+    if (this.instanceBatching === "off" || grid.items.length === 0) {
+      if (this.staticBatches.length > 0) {
+        this.staticBatches.length = 0;
+        this.staticTranslucentIndices.length = 0;
+      }
+      return;
+    }
+
+    const styleDialHigh = (doc.lighting.styleDial ?? 0.0) >= 0.88 ? 1 : 0;
+    const stateKey =
+      (styleInt & 7) |
+      (aaModeToInt(effectiveMode) << 3) |
+      ((splitEnabled ? 1 : 0) << 5) |
+      (aaModeToInt(leftMode) << 6) |
+      (aaModeToInt(rightMode) << 8) |
+      ((doc.lighting.selfShadow ? 1 : 0) << 10) |
+      ((maxSamples & 15) << 11) |
+      (styleDialHigh << 15);
+
+    if (
+      this.staticCacheRevision === grid.revision &&
+      this.staticCacheEntitiesRef === ents &&
+      this.staticCacheEntitiesLen === ents.length &&
+      this.staticCacheStateKey === stateKey
+    ) {
+      return;
+    }
+
+    this.staticCacheRevision = grid.revision;
+    this.staticCacheEntitiesRef = ents;
+    this.staticCacheEntitiesLen = ents.length;
+    this.staticCacheStateKey = stateKey;
+    this.staticBatches.length = 0;
+    this.staticTranslucentIndices.length = 0;
+
+    interface TempGroup {
+      indices: number[];
+      asset: VolumeAsset;
+      backingKey: string;
+      minX: number; minY: number; minZ: number;
+      maxX: number; maxY: number; maxZ: number;
+      maxItemR: number;
+      needSdf: boolean;
+      needNorm: boolean;
+      hasOutlined: boolean;
+      hasEmissiveBoost: boolean;
+    }
+
+    const groups = new Map<string, TempGroup>();
+    const staticItems = grid.items;
+    let totalStatic = 0;
+
+    for (let si = 0; si < staticItems.length; si++) {
+      const idx = staticItems[si];
+      const ent = ents[idx];
+      if (!ent || ent.visible === false) continue;
+      if (ent.alpha !== undefined && ent.alpha < 0.999) {
+        this.staticTranslucentIndices.push(idx);
+        continue;
+      }
+      const asset = world.getAsset(ent.assetId);
+      if (!asset) continue;
+
+      const cx = Math.floor(ent.pos[0] / STATIC_CHUNK_SIZE);
+      const cz = Math.floor(ent.pos[2] / STATIC_CHUNK_SIZE);
+      const key = `${cx},${cz}|${asset.id}|${asset.hash}`;
+      let grp = groups.get(key);
+      if (!grp) {
+        grp = {
+          indices: [],
+          asset,
+          backingKey: asset.atlasId ?? asset.id,
+          minX: Infinity, minY: Infinity, minZ: Infinity,
+          maxX: -Infinity, maxY: -Infinity, maxZ: -Infinity,
+          maxItemR: 0,
+          needSdf: false,
+          needNorm: !asset.hasExactSdf || styleDialHigh === 1,
+          hasOutlined: false,
+          hasEmissiveBoost: false,
+        };
+        groups.set(key, grp);
+      }
+
+      grp.indices.push(idx);
+      totalStatic++;
+      const ex = ent.pos[0];
+      const ey = ent.pos[1];
+      const ez = ent.pos[2];
+      if (ex < grp.minX) grp.minX = ex;
+      if (ex > grp.maxX) grp.maxX = ex;
+      if (ey < grp.minY) grp.minY = ey;
+      if (ey > grp.maxY) grp.maxY = ey;
+      if (ez < grp.minZ) grp.minZ = ez;
+      if (ez > grp.maxZ) grp.maxZ = ez;
+
+      const maxSc = entityMaxScale(ent.scale);
+      const bendPad = (ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0) + (ent.sway ? Math.abs(ent.sway) * asset.h * 0.6 : 0);
+      const rx = Math.max(Math.abs(asset.pivot[0]), Math.abs(asset.w - asset.pivot[0])) + bendPad;
+      const ry = Math.max(Math.abs(asset.pivot[1]), Math.abs(asset.l - asset.pivot[1])) + bendPad;
+      const rz = Math.max(Math.abs(asset.pivot[2]), Math.abs(asset.h - asset.pivot[2]));
+      const itemR = Math.hypot(rx, ry, rz) * asset.voxelScale * maxSc * 1.15;
+      if (itemR > grp.maxItemR) grp.maxItemR = itemR;
+
+      const mA = aaModeToInt(splitEnabled ? leftMode : ent.aaMode ?? effectiveMode);
+      const mB = aaModeToInt(splitEnabled ? rightMode : ent.aaMode ?? effectiveMode);
+      if (mA === 2 || mB === 2) grp.needSdf = true;
+      if ((mA !== 2 || mB !== 2) && (!asset.aoInAlpha || (ent.normalSmoothness ?? -1) !== 0)) {
+        grp.needNorm = true;
+      }
+      if (ent.outline !== false) grp.hasOutlined = true;
+      if ((ent.emissiveBoost ?? 1.0) > 0.01) grp.hasEmissiveBoost = true;
+    }
+
+    if (totalStatic === 0) return;
+
+    const groupList = Array.from(groups.values());
+    groupList.sort((a, b) => {
+      if (a.backingKey !== b.backingKey) return a.backingKey < b.backingKey ? -1 : 1;
+      if (a.asset.id !== b.asset.id) return a.asset.id < b.asset.id ? -1 : 1;
+      return 0;
+    });
+
+    const neededFloats = totalStatic * INSTANCE_FLOATS;
+    if (this.staticPackBuf.length < neededFloats) {
+      let cap = Math.max(1024 * INSTANCE_FLOATS, this.staticPackBuf.length);
+      while (cap < neededFloats) cap *= 2;
+      this.staticPackBuf = new Float32Array(cap);
+    }
+
+    const buf = this.staticPackBuf;
+    let cursor = 0;
+
+    for (let gi = 0; gi < groupList.length; gi++) {
+      const grp = groupList[gi];
+      const start = cursor;
+      const idxs = grp.indices;
+      for (let i = 0; i < idxs.length; i++) {
+        const entityIdx = idxs[i];
+        const ent = ents[entityIdx];
+        const mA = aaModeToInt(splitEnabled ? leftMode : ent.aaMode ?? effectiveMode);
+        const mB = aaModeToInt(splitEnabled ? rightMode : ent.aaMode ?? effectiveMode);
+        const isHero = ent.aaPriority === "hero" || ent.tag === "player";
+        // Negative entSamples enables live GPU distance-adaptive LOD in ENTITY_OBB_VS!
+        const entSamples = isHero ? maxSamples : -maxSamples;
+        const selfShBit = doc.lighting.selfShadow && ent.receiveSelfShadow !== false ? 1 : 0;
+        this.packInstanceRecord(world, ent, entityIdx, buf, cursor * INSTANCE_FLOATS, mA, mB, selfShBit, entSamples);
+        cursor++;
+      }
+
+      const midX = (grp.minX + grp.maxX) * 0.5;
+      const midY = (grp.minY + grp.maxY) * 0.5;
+      const midZ = (grp.minZ + grp.maxZ) * 0.5;
+      const halfDiag = Math.hypot(grp.maxX - grp.minX, grp.maxY - grp.minY, grp.maxZ - grp.minZ) * 0.5;
+
+      this.staticBatches.push({
+        start,
+        count: idxs.length,
+        cx: midX,
+        cy: midY,
+        cz: midZ,
+        boundR: halfDiag + grp.maxItemR,
+        sortKey: 0,
+        asset: grp.asset,
+        backingKey: grp.backingKey,
+        needSdf: grp.needSdf,
+        needNorm: grp.needNorm,
+        hasOutlined: grp.hasOutlined,
+        hasEmissiveBoost: grp.hasEmissiveBoost,
+      });
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.staticVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buf, gl.STATIC_DRAW, 0, neededFloats);
+    this.staticVboBytes = neededFloats * 4;
+  }
+
   private tryAddVisibleEntity(
     world: SceneWorld,
-    ent: SceneWorld["doc"]["entities"][number],
+    ent: EntityState,
     entityIndex: number,
     frustum: Float32Array,
     camX: number,
@@ -1122,12 +1615,11 @@ export class AASpriteRenderer {
       );
     }
 
-    // Exact rotation-invariant bounding sphere around resolved world position (honors parent hierarchy, non-uniform scale & bend)
-    const bendPad = ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0;
+    const bendPad = (ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0) + (ent.sway ? Math.abs(ent.sway) * asset.h * 0.6 : 0);
     const rx = Math.max(Math.abs(asset.pivot[0]), Math.abs(asset.w - asset.pivot[0])) + bendPad;
     const ry = Math.max(Math.abs(asset.pivot[1]), Math.abs(asset.l - asset.pivot[1])) + bendPad;
     const rz = Math.max(Math.abs(asset.pivot[2]), Math.abs(asset.h - asset.pivot[2]));
-    const boundR = Math.hypot(rx, ry, rz) * asset.voxelScale * maxSc * 1.12;
+    const boundR = Math.hypot(rx, ry, rz) * asset.voxelScale * maxSc * 1.15;
     if (!sphereInFrustum(frustum, ex, ey, ez, boundR)) return slotIdx;
 
     const dx = ex - camX;
@@ -1138,20 +1630,20 @@ export class AASpriteRenderer {
 
     let slot = this.visiblePool[slotIdx];
     if (!slot) {
-      slot = { ent, asset, dist, sortKey, idx: entityIndex + 1 };
+      slot = { ent, asset, dist, sortKey, entityIndex };
       this.visiblePool[slotIdx] = slot;
     } else {
       slot.ent = ent;
       slot.asset = asset;
       slot.dist = dist;
       slot.sortKey = sortKey;
-      slot.idx = entityIndex + 1;
+      slot.entityIndex = entityIndex;
     }
     this.visibleActive.push(slot);
     return slotIdx + 1;
   }
 
-  private collectVisibleEntities(
+  private collectVisibleDynamicEntities(
     world: SceneWorld,
     frustum: Float32Array,
     invViewProj: Float32Array,
@@ -1159,6 +1651,7 @@ export class AASpriteRenderer {
     fwdX: number,
     fwdY: number,
     fwdZ: number,
+    staticHandledByChunks: boolean,
   ): VisibleSlot[] {
     const doc = world.doc;
     const ents = doc.entities;
@@ -1170,7 +1663,24 @@ export class AASpriteRenderer {
     let slotIdx = 0;
 
     const grid = world.getStaticGrid();
-    if (grid.items.length > 0) {
+    if (staticHandledByChunks) {
+      // Static opaque entities live in immutable STATIC_DRAW chunk VBOs -> only iterate movers + translucent statics!
+      const movers = grid.movers;
+      const mc = grid.moverCount;
+      for (let mi = 0; mi < mc; mi++) {
+        const idx = movers[mi];
+        slotIdx = this.tryAddVisibleEntity(
+          world, ents[idx], idx, frustum, camX, camY, camZ, isParallel, fwdX, fwdY, fwdZ, slotIdx,
+        );
+      }
+      const trans = this.staticTranslucentIndices;
+      for (let ti = 0; ti < trans.length; ti++) {
+        const idx = trans[ti];
+        slotIdx = this.tryAddVisibleEntity(
+          world, ents[idx], idx, frustum, camX, camY, camZ, isParallel, fwdX, fwdY, fwdZ, slotIdx,
+        );
+      }
+    } else if (grid.items.length > 0) {
       const pad = grid.maxBoundR;
       const yLo = grid.minY - pad;
       const yHi = grid.maxY + pad;
@@ -1267,7 +1777,6 @@ export class AASpriteRenderer {
             );
           }
         } else {
-          // Camera frustum is strictly above/below all static entities; only check movers
           const movers = grid.movers;
           const mc = grid.moverCount;
           for (let mi = 0; mi < mc; mi++) {
@@ -1298,9 +1807,140 @@ export class AASpriteRenderer {
         return b.sortKey - a.sortKey;
       });
     } else {
-      visibleList.sort((a, b) => b.sortKey - a.sortKey); // back-to-front
+      visibleList.sort((a, b) => b.sortKey - a.sortKey);
     }
     return visibleList;
+  }
+
+  private resolveBackingAssetGPU(
+    world: SceneWorld,
+    asset: VolumeAsset,
+    needSdf: boolean,
+    needNorm: boolean,
+  ): {
+    gpuTex: GpuAssetTex;
+    isAtlasView: boolean;
+    ox: number;
+    oy: number;
+    oz: number;
+    aw: number;
+    al: number;
+    ah: number;
+  } {
+    if (asset.atlasId) {
+      const backing = world.getAsset(asset.atlasId);
+      if (backing) {
+        const gpuTex = this.ensureAssetGPU(backing, needSdf, needNorm, true);
+        const orig = asset.atlasOrigin;
+        const size = asset.atlasSize;
+        return {
+          gpuTex,
+          isAtlasView: true,
+          ox: orig ? orig[0] | 0 : 0,
+          oy: orig ? orig[1] | 0 : 0,
+          oz: orig ? orig[2] | 0 : 0,
+          aw: size ? size[0] : backing.w,
+          al: size ? size[1] : backing.l,
+          ah: size ? size[2] : backing.h,
+        };
+      }
+    }
+    const gpuTex = this.ensureAssetGPU(asset, needSdf, needNorm, false);
+    return {
+      gpuTex,
+      isAtlasView: false,
+      ox: 0,
+      oy: 0,
+      oz: 0,
+      aw: asset.w,
+      al: asset.l,
+      ah: asset.h,
+    };
+  }
+
+  private bindAssetForEntityProg(
+    gl: WebGL2RenderingContext,
+    prog: CompiledProg,
+    world: SceneWorld,
+    asset: VolumeAsset,
+    needSdf: boolean,
+    needNorm: boolean,
+    shadowOnly: boolean,
+  ): GpuAssetTex {
+    const resolved = this.resolveBackingAssetGPU(world, asset, needSdf, needNorm);
+    const gpuTex = resolved.gpuTex;
+    const bs = this.boundAssetState;
+    if (
+      bs.gpuTex !== gpuTex ||
+      (needSdf && !bs.hadSdf) ||
+      (!shadowOnly && needNorm && !bs.hadNorm)
+    ) {
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, gpuTex.albedo);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_3D, gpuTex.sdf ?? this.dummySdfTex);
+      if (!shadowOnly) {
+        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_3D, gpuTex.norm ?? this.dummyNormTex);
+        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_3D, gpuTex.emis);
+        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_3D, gpuTex.uv ?? this.dummyUvTex);
+      }
+      bs.gpuTex = gpuTex;
+      bs.hadSdf = needSdf || bs.hadSdf;
+      bs.hadNorm = needNorm || bs.hadNorm;
+    }
+
+    gl.uniform3f(prog.u.uVolSize, asset.w, asset.l, asset.h);
+    gl.uniform3f(prog.u.uAssetPivot, asset.pivot[0], asset.pivot[1], asset.pivot[2]);
+    gl.uniform1f(prog.u.uVoxelScale, asset.voxelScale);
+    if (prog.u.uAtlasOrigin) gl.uniform3i(prog.u.uAtlasOrigin, resolved.ox, resolved.oy, resolved.oz);
+    if (prog.u.uAtlasSize) gl.uniform3f(prog.u.uAtlasSize, resolved.aw, resolved.al, resolved.ah);
+    if (prog.u.uHasOccMips) gl.uniform1i(prog.u.uHasOccMips, !resolved.isAtlasView && gpuTex.hasOccMips ? 1 : 0);
+    if (prog.u.uSdfRange) gl.uniform1f(prog.u.uSdfRange, asset.sdfRange);
+    if (prog.u.uSdfIsFloat) gl.uniform1f(prog.u.uSdfIsFloat, gpuTex.sdf && gpuTex.sdfIsFloat ? 1.0 : 0.0);
+    if (!shadowOnly) {
+      if (prog.u.uAoInAlpha) gl.uniform1i(prog.u.uAoInAlpha, asset.aoInAlpha ? 1 : 0);
+      if (prog.u.uHasNormTex) gl.uniform1f(prog.u.uHasNormTex, gpuTex.norm ? 1.0 : 0.0);
+      if (prog.u.uHasUvTex) gl.uniform1f(prog.u.uHasUvTex, gpuTex.uv ? 1.0 : 0.0);
+    }
+    return gpuTex;
+  }
+
+  private setInstancePointers(gl: WebGL2RenderingContext, baseInstance: number): void {
+    const byteOff = baseInstance * INSTANCE_STRIDE;
+    for (let a = 0; a < 6; a++) {
+      gl.vertexAttribPointer(1 + a, 4, gl.FLOAT, false, INSTANCE_STRIDE, byteOff + a * 16);
+    }
+  }
+
+  private uploadWindUniformsToProg(gl: WebGL2RenderingContext, prog: CompiledProg): void {
+    if (prog.u.uWindDirStrTime) gl.uniform4fv(prog.u.uWindDirStrTime, this.windDirStrTime);
+    if (prog.u.uWindGustParams) gl.uniform4fv(prog.u.uWindGustParams, this.windGustParams);
+    if (this.windPusherCountActive > 0) {
+      if (prog.u.uPushersPos) gl.uniform4fv(prog.u.uPushersPos, this.windPushersPos);
+      if (prog.u.uPushersMeta) gl.uniform4fv(prog.u.uPushersMeta, this.windPushersMeta);
+    }
+    if (prog.u.uTreadCutHeight) gl.uniform1f(prog.u.uTreadCutHeight, DEFAULT_TREAD_CUT_HEIGHT);
+  }
+
+  private uploadShadowUniformsToProg(
+    gl: WebGL2RenderingContext,
+    prog: CompiledProg,
+    shadowOn: boolean,
+    world: SceneWorld,
+  ): void {
+    if (!prog.u.uShadowParams) return;
+    if (shadowOn && this.shadowMap.mapSize > 0) {
+      const shOpts = world.doc.shadows!;
+      gl.uniformMatrix4fv(prog.u.uLightViewProj, false, this.shadowMap.lightViewProj);
+      gl.uniform4f(
+        prog.u.uShadowParams,
+        1.0,
+        shOpts.strength ?? 0.55,
+        this.shadowMap.texelWorldSize * (shOpts.bias ?? 1.5),
+        1.0 / this.shadowMap.mapSize,
+      );
+    } else {
+      if (prog.u.uLightViewProj) gl.uniformMatrix4fv(prog.u.uLightViewProj, false, IDENTITY_MAT4);
+      gl.uniform4f(prog.u.uShadowParams, 0.0, 0.0, 0.0, 0.0);
+    }
   }
 
   private drawEntityBatches(
@@ -1309,8 +1949,12 @@ export class AASpriteRenderer {
     ch: number,
     viewProj: Float32Array,
     invViewProj: Float32Array,
+    frustum: Float32Array,
     sunDir: Float32Array,
     isParallel: boolean,
+    fwdX: number,
+    fwdY: number,
+    fwdZ: number,
     isTransparent: boolean,
     isSolid: boolean,
     styleInt: number,
@@ -1320,30 +1964,46 @@ export class AASpriteRenderer {
     rightMode: AAMode,
     debugModeInt: number,
     overdrawUnit: number,
-  ): { drawCalls: number; hasOutlinedEntity: boolean } {
+    shadowOn: boolean,
+    staticHandledByChunks: boolean,
+  ): { drawCalls: number; hasOutlinedEntity: boolean; hasEmissive: boolean; visibleCount: number } {
     const gl = this.gl!;
     const doc = world.doc;
-    const visibleList = this.visibleActive;
     const ep = this.progs.entity;
     gl.useProgram(ep.program);
     gl.bindVertexArray(this.cubeVao);
-    gl.uniform2f(ep.u.uResolution, cw, ch);
-    gl.uniform1f(ep.u.uSplitX, splitX);
+
+    gl.uniformMatrix4fv(ep.u.uViewProj, false, viewProj);
     gl.uniformMatrix4fv(ep.u.uInvViewProj, false, invViewProj);
+    gl.uniform2f(ep.u.uResolution, cw, ch);
     gl.uniform3fv(ep.u.uCamPos, doc.camera.pos);
+    gl.uniform3fv(ep.u.uSunDir, sunDir);
+    gl.uniform1f(ep.u.uIsParallel, isParallel ? 1.0 : 0.0);
+    gl.uniform1f(ep.u.uSplitX, splitX);
     gl.uniform1i(ep.u.uStyle, styleInt);
     gl.uniform1i(ep.u.uShadeStyle, shadeStyleToInt(doc.lighting.shadeStyle));
-    gl.uniform3fv(ep.u.uSunDir, sunDir);
     gl.uniform1f(ep.u.uTimeOfDay, doc.lighting.timeOfDay);
     gl.uniform1f(ep.u.uFogDensity, isTransparent || isSolid ? 0.0 : doc.lighting.fogDensity);
     gl.uniform1f(ep.u.uMicroRelief, doc.lighting.microRelief ?? 0.0);
     gl.uniform1f(ep.u.uStyleDial, doc.lighting.styleDial ?? 0.0);
     gl.uniform1i(ep.u.uDebugOverlay, debugModeInt);
     gl.uniform1f(ep.u.uOverdrawUnit, overdrawUnit);
+    gl.uniform1f(ep.u.uTime, doc.time);
 
-    // Upload up to 16 live 3D point & spot lights directly to the entity fragment shader
-    const pCount = this.packPointLights(world);
-    this.uploadPointLightsUniforms(gl, ep, pCount);
+    // Wind, shadows, 255 tiled lights, focus cutouts, GPU blink table
+    this.uploadWindUniformsToProg(gl, ep);
+    this.uploadShadowUniformsToProg(gl, ep, shadowOn, world);
+    gl.uniform1i(ep.u.uTiledLightCount, this.lightGrid.activeCount);
+
+    gl.uniform1i(ep.u.uFocusCount, this.focusCountActive);
+    if (this.focusCountActive > 0) {
+      if (ep.u.uFocusScreen) gl.uniform4fv(ep.u.uFocusScreen, this.focusScreenBuf);
+      if (ep.u.uFocusParams) gl.uniform4fv(ep.u.uFocusParams, this.focusParamsBuf);
+    }
+    gl.uniform1i(ep.u.uBlinkCount, this.blinkCountActive);
+    if (this.blinkCountActive > 0 && ep.u.uBlinkTable) {
+      gl.uniform4fv(ep.u.uBlinkTable, this.blinkTableBuf);
+    }
 
     const maxSamples = debugModeInt >= 4
       ? 1
@@ -1354,15 +2014,250 @@ export class AASpriteRenderer {
 
     let drawCalls = 0;
     let hasOutlinedEntity = false;
-    let lastBoundAssetKey = "";
-    let lastBoundNeedSdf = false;
-    let lastBoundNeedNorm = false;
-    const styleDial = doc.lighting.styleDial ?? 0.0;
+    let hasEmissive = false;
+    let visibleCount = 0;
+    this.boundAssetState.gpuTex = null;
+    this.boundAssetState.hadSdf = false;
+    this.boundAssetState.hadNorm = false;
 
-    for (let vi = 0; vi < visibleList.length; ) {
-      const leadAsset = visibleList[vi].asset;
-      let runEnd = vi + 1;
-      if (this.instanceBatching !== "off") {
+    // 1. Immutable Static Chunk STATIC_DRAW VBOs (0 B/frame uploaded, GPU VS frustum culled!)
+    if (staticHandledByChunks && this.staticBatches.length > 0) {
+      const camX = doc.camera.pos[0];
+      const camY = doc.camera.pos[1];
+      const camZ = doc.camera.pos[2];
+      const visChunks = this.visibleStaticBatches;
+      visChunks.length = 0;
+
+      for (let i = 0; i < this.staticBatches.length; i++) {
+        const b = this.staticBatches[i];
+        if (!sphereInFrustum(frustum, b.cx, b.cy, b.cz, b.boundR)) continue;
+        const dx = b.cx - camX;
+        const dy = b.cy - camY;
+        const dz = b.cz - camZ;
+        b.sortKey = isParallel ? (dx * fwdX + dy * fwdY + dz * fwdZ) : Math.hypot(dx, dy, dz);
+        visChunks.push(b);
+      }
+
+      if (visChunks.length > 0) {
+        if (this.instanceBatching === "aggressive") {
+          visChunks.sort((a, b) => {
+            if (a.backingKey !== b.backingKey) return a.backingKey < b.backingKey ? -1 : 1;
+            return b.sortKey - a.sortKey;
+          });
+        } else {
+          visChunks.sort((a, b) => b.sortKey - a.sortKey);
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.staticVbo);
+        gl.uniform1f(ep.u.uUseVsFrustum, 1.0);
+        gl.uniform4fv(ep.u.uFrustumPlanes, frustum);
+
+        for (let i = 0; i < visChunks.length; i++) {
+          const b = visChunks[i];
+          const gpuTex = this.bindAssetForEntityProg(gl, ep, world, b.asset, b.needSdf, b.needNorm, false);
+          if (b.hasOutlined) hasOutlinedEntity = true;
+          if (b.hasEmissiveBoost && gpuTex.hasEmissiveVoxels) hasEmissive = true;
+          this.setInstancePointers(gl, b.start);
+          gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, b.count);
+          drawCalls++;
+          visibleCount += b.count;
+        }
+      }
+    }
+
+    // 2. Dynamic Entities: pack ALL batches sequentially -> ONE single STREAM_DRAW upload per frame!
+    const visibleList = this.visibleActive;
+    const dynCount = visibleList.length;
+    if (dynCount > 0) {
+      this.ensureInstanceCapacity(dynCount);
+      const ib = this.instanceBuf;
+      const styleDial = doc.lighting.styleDial ?? 0.0;
+      let totalPacked = 0;
+      this.dynamicBatchCount = 0;
+
+      for (let vi = 0; vi < dynCount; ) {
+        const leadAsset = visibleList[vi].asset;
+        let runEnd = vi + 1;
+        if (this.instanceBatching !== "off") {
+          while (
+            runEnd < dynCount &&
+            visibleList[runEnd].asset.id === leadAsset.id &&
+            visibleList[runEnd].asset.hash === leadAsset.hash
+          ) {
+            runEnd++;
+          }
+        }
+
+        const batchStart = totalPacked;
+        let runNeedSdf = false;
+        let runNeedNorm = !leadAsset.hasExactSdf || styleDial >= 0.88;
+
+        for (let k = vi; k < runEnd; k++) {
+          const { ent, dist, entityIndex } = visibleList[k];
+          if (ent.outline !== false) hasOutlinedEntity = true;
+
+          const mA = aaModeToInt(doc.splitCompare.enabled ? leftMode : ent.aaMode ?? effectiveMode);
+          const mB = aaModeToInt(doc.splitCompare.enabled ? rightMode : ent.aaMode ?? effectiveMode);
+          if (mA === 2 || mB === 2) runNeedSdf = true;
+          if ((mA !== 2 || mB !== 2) && (!leadAsset.aoInAlpha || (ent.normalSmoothness ?? -1) !== 0)) {
+            runNeedNorm = true;
+          }
+
+          const isHero = isParallel || ent.aaPriority === "hero" || ent.tag === "player" || dist < 44;
+          const entSamples = debugModeInt >= 4 ? 1 : isHero ? maxSamples : dist < 96 ? Math.min(maxSamples, 2) : 1;
+          const selfShBit = doc.lighting.selfShadow && ent.receiveSelfShadow !== false && isHero ? 1 : 0;
+
+          this.packInstanceRecord(
+            world, ent, entityIndex, ib, totalPacked * INSTANCE_FLOATS, mA, mB, selfShBit, entSamples,
+          );
+          totalPacked++;
+        }
+
+        const batchLen = totalPacked - batchStart;
+        if (batchLen > 0) {
+          let b = this.dynamicBatchPool[this.dynamicBatchCount];
+          if (!b) {
+            b = { start: batchStart, count: batchLen, asset: leadAsset, needSdf: runNeedSdf, needNorm: runNeedNorm };
+            this.dynamicBatchPool[this.dynamicBatchCount] = b;
+          } else {
+            b.start = batchStart;
+            b.count = batchLen;
+            b.asset = leadAsset;
+            b.needSdf = runNeedSdf;
+            b.needNorm = runNeedNorm;
+          }
+          this.dynamicBatchCount++;
+        }
+        vi = runEnd;
+      }
+
+      if (totalPacked > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
+        // Single orphan + upload for all dynamic batches -> zero pipeline stalls & zero .subarray() alloc!
+        gl.bufferData(gl.ARRAY_BUFFER, ib, gl.STREAM_DRAW, 0, totalPacked * INSTANCE_FLOATS);
+        gl.uniform1f(ep.u.uUseVsFrustum, 0.0);
+
+        for (let bi = 0; bi < this.dynamicBatchCount; bi++) {
+          const b = this.dynamicBatchPool[bi];
+          const gpuTex = this.bindAssetForEntityProg(gl, ep, world, b.asset, b.needSdf, b.needNorm, false);
+          if (gpuTex.hasEmissiveVoxels) {
+            for (let k = b.start; k < b.start + b.count; k++) {
+              if (ib[k * INSTANCE_FLOATS + 11] > 0.01) {
+                hasEmissive = true;
+                break;
+              }
+            }
+          }
+          this.setInstancePointers(gl, b.start);
+          gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, b.count);
+          drawCalls++;
+        }
+        visibleCount += totalPacked;
+      }
+    }
+
+    return { drawCalls, hasOutlinedEntity, hasEmissive, visibleCount };
+  }
+
+  private renderShadowMapPass(
+    world: SceneWorld,
+    effectiveMode: AAMode,
+    staticHandledByChunks: boolean,
+  ): number {
+    const gl = this.gl!;
+    const doc = world.doc;
+    const shOpts = doc.shadows!;
+    this.shadowMap.beginPass(
+      gl,
+      doc.camera.target,
+      this.postSunDirTuple,
+      shOpts.extent ?? 42,
+      this.aaQuality,
+    );
+
+    if (!this.progs.shadowEntity) {
+      this.progs.shadowEntity = this.link(gl, SHADOW_OBB_VS, SHADOW_OBB_FS);
+      gl.useProgram(this.progs.shadowEntity.program);
+      gl.uniform1i(this.progs.shadowEntity.u.uAlbedoTex, 0);
+      gl.uniform1i(this.progs.shadowEntity.u.uSdfTex, 1);
+    }
+
+    const sp = this.progs.shadowEntity;
+    const lightVp = this.shadowMap.lightViewProj;
+    const invLightVp = mat4Invert(lightVp, this.invLightViewProjMat);
+    const lightFrustum = extractFrustumPlanes(lightVp, this.lightFrustumPlanes);
+    const mapSize = this.shadowMap.mapSize;
+
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.FRONT);
+    gl.useProgram(sp.program);
+    gl.bindVertexArray(this.cubeVao);
+    gl.uniformMatrix4fv(sp.u.uViewProj, false, lightVp);
+    gl.uniformMatrix4fv(sp.u.uInvViewProj, false, invLightVp);
+    gl.uniform2f(sp.u.uResolution, mapSize, mapSize);
+    gl.uniform1f(sp.u.uStyleDial, doc.lighting.styleDial ?? 0.0);
+    this.uploadWindUniformsToProg(gl, sp);
+
+    let drawCalls = 0;
+    this.boundAssetState.gpuTex = null;
+    this.boundAssetState.hadSdf = false;
+    this.boundAssetState.hadNorm = false;
+
+    // 1. Static shadow-casting chunks culled against light ortho frustum (0 B/frame upload!)
+    if (staticHandledByChunks && this.staticBatches.length > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.staticVbo);
+      gl.uniform1f(sp.u.uUseVsFrustum, 1.0);
+      gl.uniform4fv(sp.u.uFrustumPlanes, lightFrustum);
+
+      for (let i = 0; i < this.staticBatches.length; i++) {
+        const b = this.staticBatches[i];
+        if (!sphereInFrustum(lightFrustum, b.cx, b.cy, b.cz, b.boundR)) continue;
+        this.bindAssetForEntityProg(gl, sp, world, b.asset, b.needSdf, false, true);
+        this.setInstancePointers(gl, b.start);
+        gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, b.count);
+        drawCalls++;
+      }
+    }
+
+    // 2. Dynamic / mover shadow casters inside light ortho frustum
+    const ents = doc.entities;
+    const grid = world.getStaticGrid();
+    const visibleList = this.visibleActive;
+    visibleList.length = 0;
+    let slotIdx = 0;
+    const camPos = doc.camera.pos;
+
+    if (staticHandledByChunks) {
+      const movers = grid.movers;
+      const mc = grid.moverCount;
+      for (let mi = 0; mi < mc; mi++) {
+        const idx = movers[mi];
+        const ent = ents[idx];
+        if (ent.castShadow === false) continue;
+        slotIdx = this.tryAddVisibleEntity(
+          world, ent, idx, lightFrustum, camPos[0], camPos[1], camPos[2], true, 0, -1, 0, slotIdx,
+        );
+      }
+    } else {
+      for (let i = 0; i < ents.length; i++) {
+        const ent = ents[i];
+        if (ent.castShadow === false) continue;
+        slotIdx = this.tryAddVisibleEntity(
+          world, ent, i, lightFrustum, camPos[0], camPos[1], camPos[2], true, 0, -1, 0, slotIdx,
+        );
+      }
+    }
+
+    if (visibleList.length > 0) {
+      visibleList.sort((a, b) => (a.asset.id < b.asset.id ? -1 : a.asset.id > b.asset.id ? 1 : 0));
+      this.ensureInstanceCapacity(visibleList.length);
+      const ib = this.instanceBuf;
+      let totalPacked = 0;
+      this.dynamicBatchCount = 0;
+
+      for (let vi = 0; vi < visibleList.length; ) {
+        const leadAsset = visibleList[vi].asset;
+        let runEnd = vi + 1;
         while (
           runEnd < visibleList.length &&
           visibleList[runEnd].asset.id === leadAsset.id &&
@@ -1370,120 +2265,66 @@ export class AASpriteRenderer {
         ) {
           runEnd++;
         }
+        const batchStart = totalPacked;
+        let runNeedSdf = false;
+        for (let k = vi; k < runEnd; k++) {
+          const { ent, entityIndex } = visibleList[k];
+          const m = aaModeToInt(ent.aaMode ?? effectiveMode);
+          if (m === 2) runNeedSdf = true;
+          this.packInstanceRecord(world, ent, entityIndex, ib, totalPacked * INSTANCE_FLOATS, m, m, 0, 1);
+          totalPacked++;
+        }
+        const batchLen = totalPacked - batchStart;
+        if (batchLen > 0) {
+          let b = this.dynamicBatchPool[this.dynamicBatchCount];
+          if (!b) {
+            b = { start: batchStart, count: batchLen, asset: leadAsset, needSdf: runNeedSdf, needNorm: false };
+            this.dynamicBatchPool[this.dynamicBatchCount] = b;
+          } else {
+            b.start = batchStart;
+            b.count = batchLen;
+            b.asset = leadAsset;
+            b.needSdf = runNeedSdf;
+            b.needNorm = false;
+          }
+          this.dynamicBatchCount++;
+        }
+        vi = runEnd;
       }
 
-      const runMax = runEnd - vi;
-      this.ensureInstanceCapacity(runMax);
-      const ib = this.instanceBuf;
-      let instCount = 0;
-      let runNeedSdf = false;
-      let runNeedNorm = !leadAsset.hasExactSdf || styleDial >= 0.88;
-
-      for (let k = vi; k < runEnd; k++) {
-        const { ent, dist, idx } = visibleList[k];
-        const v2w = world.getVoxelToWorldMatrix(ent, this.v2wMat);
-        if (!v2w) continue;
-        if (ent.outline !== false) hasOutlinedEntity = true;
-        const w2v = mat4Invert(v2w, this.w2vMat);
-        const voxToClip = mat4Mul(viewProj, v2w, this.voxToClipMat);
-        const clipToVox = mat4Mul(w2v, invViewProj, this.clipToVoxMat);
-
-        const mA = aaModeToInt(doc.splitCompare.enabled ? leftMode : ent.aaMode ?? effectiveMode);
-        const mB = aaModeToInt(doc.splitCompare.enabled ? rightMode : ent.aaMode ?? effectiveMode);
-        if (mA === 2 || mB === 2) runNeedSdf = true;
-        if (mA !== 2 || mB !== 2) runNeedNorm = true;
-
-        const sx = Math.hypot(v2w[0], v2w[1], v2w[2]) || 1;
-        const sy = Math.hypot(v2w[4], v2w[5], v2w[6]) || 1;
-        const sz = Math.hypot(v2w[8], v2w[9], v2w[10]) || 1;
-
-        // True inverse-transpose normal matrix (rows of w2v as GLSL mat3 columns, uniformly normalized to preserve scale ratios)
-        const n0x = w2v[0], n0y = w2v[4], n0z = w2v[8];
-        const n1x = w2v[1], n1y = w2v[5], n1z = w2v[9];
-        const n2x = w2v[2], n2y = w2v[6], n2z = w2v[10];
-        const nInv = 1 / Math.max(
-          Math.hypot(n0x, n0y, n0z),
-          Math.hypot(n1x, n1y, n1z),
-          Math.hypot(n2x, n2y, n2z),
-          1e-8,
-        );
-
-        const slx = w2v[0] * sunDir[0] + w2v[4] * sunDir[1] + w2v[8] * sunDir[2];
-        const sly = w2v[1] * sunDir[0] + w2v[5] * sunDir[1] + w2v[9] * sunDir[2];
-        const slz = w2v[2] * sunDir[0] + w2v[6] * sunDir[1] + w2v[10] * sunDir[2];
-        const slInv = 1 / (Math.hypot(slx, sly, slz) || 1);
-
-        // Distance-adaptive RGSS LOD (parallel ortho/isometric/oblique projections keep full samples across depth!)
-        const isHero = isParallel || ent.aaPriority === "hero" || ent.tag === "player" || dist < 44;
-        const entSamples = debugModeInt >= 4 ? 1 : isHero ? maxSamples : dist < 96 ? Math.min(maxSamples, 2) : 1;
-        const sc = ent.sliceClip;
-        const bend = ent.bend;
-        const selfShBit = doc.lighting.selfShadow && ent.receiveSelfShadow !== false && isHero ? 1 : 0;
-        const outlineBit = ent.outline === false ? 0 : 2;
-        const packedFlags = selfShBit | outlineBit | ((mA & 3) << 2) | ((mB & 3) << 4);
-        const packedTint = packTint21(ent.tint);
-        const hitFlash = ent.tint ? clamp(ent.tint[3], 0, 1) : 0.0;
-        const alphaMul = ent.alpha !== undefined ? clamp(ent.alpha, 0, 1) : 1.0;
-
-        const base = instCount * INSTANCE_FLOATS;
-        // 0..15: aVoxToClip0..3
-        ib.set(voxToClip, base);
-        // 16..31: aClipToVox0..3
-        ib.set(clipToVox, base + 16);
-        // 32..40: aNorm0..2 (inverse-transpose of v2w)
-        ib[base + 32] = n0x * nInv; ib[base + 33] = n0y * nInv; ib[base + 34] = n0z * nInv;
-        ib[base + 35] = n1x * nInv; ib[base + 36] = n1y * nInv; ib[base + 37] = n1z * nInv;
-        ib[base + 38] = n2x * nInv; ib[base + 39] = n2y * nInv; ib[base + 40] = n2z * nInv;
-        // 41..44: aSunAndScale
-        ib[base + 41] = slx * slInv;
-        ib[base + 42] = sly * slInv;
-        ib[base + 43] = slz * slInv;
-        ib[base + 44] = Math.min(sx, sy, sz);
-        // 45..48: aMeta
-        ib[base + 45] = ((idx % 250) + 1) / 255.0;
-        ib[base + 46] = ent.emissiveBoost ?? 1.0;
-        ib[base + 47] = ent.normalSmoothness ?? -1.0;
-        ib[base + 48] = entSamples;
-        // 49..52: aFlags (packedBits, tint21, hitFlash, alphaMul)
-        ib[base + 49] = packedFlags;
-        ib[base + 50] = packedTint;
-        ib[base + 51] = hitFlash;
-        ib[base + 52] = alphaMul;
-        // 53..56: aSliceBend (sliceMin, sliceMax, bendX, bendY)
-        ib[base + 53] = sc ? sc[0] : 0.0;
-        ib[base + 54] = sc ? sc[1] : 1.0;
-        ib[base + 55] = bend ? bend[0] : 0.0;
-        ib[base + 56] = bend ? bend[1] : 0.0;
-        instCount++;
+      if (totalPacked > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, ib, gl.STREAM_DRAW, 0, totalPacked * INSTANCE_FLOATS);
+        gl.uniform1f(sp.u.uUseVsFrustum, 0.0);
+        for (let bi = 0; bi < this.dynamicBatchCount; bi++) {
+          const b = this.dynamicBatchPool[bi];
+          this.bindAssetForEntityProg(gl, sp, world, b.asset, b.needSdf, false, true);
+          this.setInstancePointers(gl, b.start);
+          gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, b.count);
+          drawCalls++;
+        }
       }
-
-      vi = runEnd;
-      if (instCount === 0) continue;
-
-      const gpuTex = this.ensureAssetGPU(leadAsset, runNeedSdf, runNeedNorm);
-      const assetKey = `${leadAsset.id}:${leadAsset.hash}`;
-      if (assetKey !== lastBoundAssetKey || (runNeedSdf && !lastBoundNeedSdf) || (runNeedNorm && !lastBoundNeedNorm)) {
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, gpuTex.albedo);
-        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_3D, gpuTex.sdf ?? this.dummySdfTex);
-        gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_3D, gpuTex.norm ?? this.dummyNormTex);
-        gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_3D, gpuTex.emis);
-        gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_3D, gpuTex.uv ?? this.dummyUvTex);
-        lastBoundAssetKey = assetKey;
-        lastBoundNeedSdf = runNeedSdf;
-        lastBoundNeedNorm = runNeedNorm;
-      }
-
-      gl.uniform3f(ep.u.uVolSize, leadAsset.w, leadAsset.l, leadAsset.h);
-      gl.uniform1f(ep.u.uSdfRange, leadAsset.sdfRange);
-      gl.uniform1f(ep.u.uSdfIsFloat, gpuTex.sdf && gpuTex.sdfIsFloat ? 1.0 : 0.0);
-      gl.uniform1f(ep.u.uHasUvTex, gpuTex.uv ? 1.0 : 0.0);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, ib.subarray(0, instCount * INSTANCE_FLOATS));
-      gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, instCount);
-      drawCalls++;
     }
 
-    return { drawCalls, hasOutlinedEntity };
+    // 3. Animated swaying foliage shadow silhouettes
+    if (doc.foliageFields && doc.foliageFields.length > 0) {
+      drawCalls += this.foliagePass.renderShadowDepth(gl, doc.foliageFields, {
+        lightViewProj: lightVp,
+        time: doc.time,
+        wind: doc.wind,
+        pushers: doc.pushers,
+        treadCutHeight: DEFAULT_TREAD_CUT_HEIGHT,
+        resolveAsset: (assetId) => {
+          const a = world.getAsset(assetId);
+          if (!a) return null;
+          const res = this.resolveBackingAssetGPU(world, a, false, false);
+          return { asset: a, albedoTex: res.gpuTex.albedo };
+        },
+      });
+    }
+
+    this.shadowMap.endPass(gl);
+    return drawCalls;
   }
 
   private runOverdrawPass(
@@ -1492,8 +2333,12 @@ export class AASpriteRenderer {
     ch: number,
     viewProj: Float32Array,
     invViewProj: Float32Array,
+    frustum: Float32Array,
     sunDir: Float32Array,
     isParallel: boolean,
+    fwdX: number,
+    fwdY: number,
+    fwdZ: number,
     isTransparent: boolean,
     isSolid: boolean,
     styleInt: number,
@@ -1501,9 +2346,12 @@ export class AASpriteRenderer {
     splitX: number,
     leftMode: AAMode,
     rightMode: AAMode,
-  ): { tex: WebGLTexture; fbo: WebGLFramebuffer; unit: number; exact: boolean; drawCalls: number } {
+    staticHandledByChunks: boolean,
+  ): { tex: WebGLTexture; fbo: WebGLFramebuffer; unit: number; exact: boolean; drawCalls: number; visibleCount: number } {
     const gl = this.gl!;
     const od = this.ensureOverdrawFbo(cw, ch);
+    this.shadowMap.bind(gl, 5);
+    this.lightGrid.bind(gl, 6, 7);
     gl.viewport(0, 0, cw, ch);
     gl.bindFramebuffer(gl.FRAMEBUFFER, od.fbo);
     gl.clearDepth(1.0);
@@ -1519,20 +2367,22 @@ export class AASpriteRenderer {
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
     const writtenRes = this.drawEntityBatches(
-      world, cw, ch, viewProj, invViewProj, sunDir, isParallel, isTransparent, isSolid,
-      styleInt, effectiveMode, splitX, leftMode, rightMode, 4, od.unit,
+      world, cw, ch, viewProj, invViewProj, frustum, sunDir, isParallel, fwdX, fwdY, fwdZ,
+      isTransparent, isSolid, styleInt, effectiveMode, splitX, leftMode, rightMode, 4, od.unit,
+      false, staticHandledByChunks,
     );
 
     // Channel G: fragments covered (all rasterized OBB proxy fragments, depth test disabled)
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     this.drawEntityBatches(
-      world, cw, ch, viewProj, invViewProj, sunDir, isParallel, isTransparent, isSolid,
-      styleInt, effectiveMode, splitX, leftMode, rightMode, 5, od.unit,
+      world, cw, ch, viewProj, invViewProj, frustum, sunDir, isParallel, fwdX, fwdY, fwdZ,
+      isTransparent, isSolid, styleInt, effectiveMode, splitX, leftMode, rightMode, 5, od.unit,
+      false, staticHandledByChunks,
     );
     gl.depthMask(true);
 
-    return { ...od, drawCalls: writtenRes.drawCalls };
+    return { ...od, drawCalls: writtenRes.drawCalls, visibleCount: writtenRes.visibleCount };
   }
 
   private make3DTex(
@@ -1548,12 +2398,55 @@ export class AASpriteRenderer {
     const t = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_3D, t);
     gl.texImage3D(gl.TEXTURE_3D, 0, intFmt, w, l, h, 0, fmt, gl.UNSIGNED_BYTE, data);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_BASE_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAX_LEVEL, 0);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
     return t;
+  }
+
+  private make3DAlbedoTex(
+    gl: WebGL2RenderingContext,
+    w: number,
+    l: number,
+    h: number,
+    rgbaData: Uint8Array,
+    buildOccMips: boolean,
+  ): { tex: WebGLTexture; hasOccMips: boolean; extraBytes: number } {
+    const t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_3D, t);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, w, l, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaData);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+
+    if (buildOccMips && w >= 4 && l >= 4 && h >= 4) {
+      const mips = buildOccupancyMips3D(rgbaData, w, l, h);
+      gl.texImage3D(
+        gl.TEXTURE_3D, 1, gl.RGBA8,
+        mips.mip1Dims[0], mips.mip1Dims[1], mips.mip1Dims[2],
+        0, gl.RGBA, gl.UNSIGNED_BYTE, mips.mip1,
+      );
+      gl.texImage3D(
+        gl.TEXTURE_3D, 2, gl.RGBA8,
+        mips.mip2Dims[0], mips.mip2Dims[1], mips.mip2Dims[2],
+        0, gl.RGBA, gl.UNSIGNED_BYTE, mips.mip2,
+      );
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_BASE_LEVEL, 0);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAX_LEVEL, 2);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return { tex: t, hasOccMips: true, extraBytes: mips.mip1.byteLength + mips.mip2.byteLength };
+    }
+
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_BASE_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAX_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    return { tex: t, hasOccMips: false, extraBytes: 0 };
   }
 
   private make3DTexF16(
@@ -1567,6 +2460,8 @@ export class AASpriteRenderer {
     const t = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_3D, t);
     gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, w, l, h, 0, gl.RED, gl.HALF_FLOAT, f16);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_BASE_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAX_LEVEL, 0);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1616,7 +2511,6 @@ export class AASpriteRenderer {
         this.pointLightPosBuf[b + 1] = l.pos[1];
         this.pointLightPosBuf[b + 2] = l.pos[2];
         this.pointLightPosBuf[b + 3] = Math.max(0.1, l.radius);
-        // Convert sRGB color to approximate linear intensity for accurate additive lighting
         this.pointLightColBuf[b + 0] = Math.pow(l.color[0] / 255, 2.2) * inten;
         this.pointLightColBuf[b + 1] = Math.pow(l.color[1] / 255, 2.2) * inten;
         this.pointLightColBuf[b + 2] = Math.pow(l.color[2] / 255, 2.2) * inten;
@@ -1648,7 +2542,103 @@ export class AASpriteRenderer {
     }
   }
 
-  private ensureAssetGPU(asset: VolumeAsset, needSdf: boolean, needNorm: boolean): GpuAssetTex {
+  private packFocusCutouts(
+    world: SceneWorld,
+    viewProj: Float32Array,
+    cw: number,
+    ch: number,
+  ): number {
+    const cutouts = world.doc.focusCutouts;
+    if (!cutouts || cutouts.length === 0) return 0;
+    const count = Math.min(cutouts.length, 8);
+    const rX = this.camRightTuple[0], rY = this.camRightTuple[1], rZ = this.camRightTuple[2];
+    const uX = this.camUpTuple[0], uY = this.camUpTuple[1], uZ = this.camUpTuple[2];
+    const ents = world.doc.entities;
+    let active = 0;
+
+    for (let i = 0; i < count; i++) {
+      const fc = cutouts[i];
+      const cx = fc.pos[0];
+      const cy = fc.pos[1];
+      const cz = fc.pos[2];
+      const clipX = viewProj[0] * cx + viewProj[4] * cy + viewProj[8] * cz + viewProj[12];
+      const clipY = viewProj[1] * cx + viewProj[5] * cy + viewProj[9] * cz + viewProj[13];
+      const clipZ = viewProj[2] * cx + viewProj[6] * cy + viewProj[10] * cz + viewProj[14];
+      const clipW = viewProj[3] * cx + viewProj[7] * cy + viewProj[11] * cz + viewProj[15];
+      if (clipW <= 1e-4) continue;
+
+      const invW = 1 / clipW;
+      const ndcX = clipX * invW;
+      const ndcY = clipY * invW;
+      const ndcZ = clipZ * invW;
+      const pxX = (ndcX * 0.5 + 0.5) * cw;
+      const pxY = (ndcY * 0.5 + 0.5) * ch;
+      const depth01 = clamp(ndcZ * 0.5 + 0.5, 0.0, 1.0);
+
+      const rad = Math.max(fc.radius ?? 1.6, 0.05);
+      const hh = Math.max(fc.halfHeight ?? 2.2, 0.05);
+
+      const rxW = cx + rX * rad;
+      const ryW = cy + rY * rad;
+      const rzW = cz + rZ * rad;
+      const rClipW = Math.max(viewProj[3] * rxW + viewProj[7] * ryW + viewProj[11] * rzW + viewProj[15], 1e-4);
+      const rPxX = ((viewProj[0] * rxW + viewProj[4] * ryW + viewProj[8] * rzW + viewProj[12]) / rClipW * 0.5 + 0.5) * cw;
+      const rPxY = ((viewProj[1] * rxW + viewProj[5] * ryW + viewProj[9] * rzW + viewProj[13]) / rClipW * 0.5 + 0.5) * ch;
+      const rxPx = Math.max(Math.hypot(rPxX - pxX, rPxY - pxY), 6.0);
+
+      const uxW = cx + uX * hh;
+      const uyW = cy + uY * hh;
+      const uzW = cz + uZ * hh;
+      const uClipW = Math.max(viewProj[3] * uxW + viewProj[7] * uyW + viewProj[11] * uzW + viewProj[15], 1e-4);
+      const uPxX = ((viewProj[0] * uxW + viewProj[4] * uyW + viewProj[8] * uzW + viewProj[12]) / uClipW * 0.5 + 0.5) * cw;
+      const uPxY = ((viewProj[1] * uxW + viewProj[5] * uyW + viewProj[9] * uzW + viewProj[13]) / uClipW * 0.5 + 0.5) * ch;
+      const ryPx = Math.max(Math.hypot(uPxX - pxX, uPxY - pxY), 6.0);
+
+      let excludeObjId = -1.0;
+      if (fc.excludeEntityId) {
+        for (let ei = 0; ei < ents.length; ei++) {
+          if (ents[ei].id === fc.excludeEntityId) {
+            excludeObjId = entityObjIdNorm(ei);
+            break;
+          }
+        }
+      }
+
+      const b = active * 4;
+      this.focusScreenBuf[b + 0] = pxX;
+      this.focusScreenBuf[b + 1] = pxY;
+      this.focusScreenBuf[b + 2] = depth01;
+      this.focusScreenBuf[b + 3] = rxPx;
+      this.focusParamsBuf[b + 0] = ryPx;
+      this.focusParamsBuf[b + 1] = clamp(fc.innerKeep ?? 0.25, 0.0, 1.0);
+      this.focusParamsBuf[b + 2] = fc.mode === "smooth" ? 1.0 : 0.0;
+      this.focusParamsBuf[b + 3] = excludeObjId;
+      active++;
+    }
+    return active;
+  }
+
+  private packBlinkTable(world: SceneWorld): number {
+    const table = world.doc.blinkTable;
+    if (!table || table.length === 0) return 0;
+    const count = Math.min(table.length, 16);
+    for (let i = 0; i < count; i++) {
+      const r = table[i];
+      const b = i * 4;
+      this.blinkTableBuf[b + 0] = Math.max(0.0, r.period);
+      this.blinkTableBuf[b + 1] = r.phase ?? 0.0;
+      this.blinkTableBuf[b + 2] = clamp(r.dutyCycle ?? 0.5, 0.0, 1.0);
+      this.blinkTableBuf[b + 3] = clamp(r.offDim ?? 0.12, 0.0, 1.0);
+    }
+    return count;
+  }
+
+  private ensureAssetGPU(
+    asset: VolumeAsset,
+    needSdf: boolean,
+    needNorm: boolean,
+    isAtlasBacking = false,
+  ): GpuAssetTex {
     const gl = this.gl!;
     const voxels = asset.w * asset.l * asset.h;
     const existing = this.assetCache.get(asset.id);
@@ -1691,9 +2681,13 @@ export class AASpriteRenderer {
       ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.uvPhaseU8, gl.LINEAR)
       : null;
     const rgbaData = asset.rgba.length >= voxels * 4 ? asset.rgba : new Uint8Array(voxels * 4);
+    const buildMips = !isAtlasBacking && !asset.atlasId && asset.provenance?.source !== "volume-atlas";
+    const albedoRes = this.make3DAlbedoTex(gl, asset.w, asset.l, asset.h, rgbaData, buildMips);
     const emisHasMat = Boolean(asset.materialU8 && asset.materialU8.length === voxels && asset.emisU8.length === voxels);
-    let bytes = voxels * 4; // albedo RGBA8
-    bytes += voxels * (emisHasMat ? 2 : 1); // emis RG8 or R8
+    const hasEmissiveVoxels = scanEmissiveBytes(asset.emisU8);
+
+    let bytes = voxels * 4 + albedoRes.extraBytes;
+    bytes += voxels * (emisHasMat ? 2 : 1);
     if (upSdf) bytes += voxels * (upSdf.isFloat ? 2 : 1);
     if (normTex) bytes += voxels * 4;
     if (uvTex) bytes += voxels * 4;
@@ -1703,13 +2697,15 @@ export class AASpriteRenderer {
       w: asset.w,
       l: asset.l,
       h: asset.h,
-      albedo: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, rgbaData, gl.LINEAR),
+      albedo: albedoRes.tex,
       sdf: upSdf ? upSdf.tex : null,
       sdfIsFloat: upSdf ? upSdf.isFloat : false,
       norm: normTex,
       emis: this.uploadEmisMatTex(gl, asset),
       emisHasMat,
       uv: uvTex,
+      hasOccMips: albedoRes.hasOccMips,
+      hasEmissiveVoxels,
       bytes,
     };
     this.assetCache.set(asset.id, entry);
@@ -1723,11 +2719,28 @@ export class AASpriteRenderer {
     while (cap < count) cap *= 2;
     this.instanceCapacity = cap;
     this.instanceBuf = new Float32Array(cap * INSTANCE_FLOATS);
-    const gl = this.gl;
-    if (gl && this.instanceVbo) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, this.instanceBuf.byteLength, gl.DYNAMIC_DRAW);
+  }
+
+  private resolveCameraBasis(camMode: string, invViewProj: Float32Array): void {
+    if (camMode !== "oblique") {
+      const vm = this.viewMat;
+      this.camRightTuple[0] = vm[0]; this.camRightTuple[1] = vm[4]; this.camRightTuple[2] = vm[8];
+      this.camUpTuple[0] = vm[1];    this.camUpTuple[1] = vm[5];    this.camUpTuple[2] = vm[9];
+      this.camFwdTuple[0] = -vm[2];  this.camFwdTuple[1] = -vm[6];  this.camFwdTuple[2] = -vm[10];
+      return;
     }
+    const nearC = mat4TransformPoint(invViewProj, [0, 0, -1]);
+    const farC = mat4TransformPoint(invViewProj, [0, 0, 1]);
+    const pL = mat4TransformPoint(invViewProj, [-1, 0, 0]);
+    const pR = mat4TransformPoint(invViewProj, [1, 0, 0]);
+    const pB = mat4TransformPoint(invViewProj, [0, -1, 0]);
+    const pT = mat4TransformPoint(invViewProj, [0, 1, 0]);
+    const r = vec3Norm(vec3Sub(pR, pL));
+    const u = vec3Norm(vec3Sub(pT, pB));
+    const f = vec3Norm(vec3Sub(farC, nearC));
+    this.camRightTuple[0] = r[0]; this.camRightTuple[1] = r[1]; this.camRightTuple[2] = r[2];
+    this.camUpTuple[0] = u[0];    this.camUpTuple[1] = u[1];    this.camUpTuple[2] = u[2];
+    this.camFwdTuple[0] = f[0];   this.camFwdTuple[1] = f[1];   this.camFwdTuple[2] = f[2];
   }
 
   /** Resize canvas cleanly respecting container CSS size (cached via ResizeObserver), DPR cap, and adaptive mobile DRS. */
@@ -1774,7 +2787,6 @@ export class AASpriteRenderer {
     const gl = this.gl;
     const doc = world.doc;
 
-    // Drain any finished non-blocking GPU timer queries to surface true GPU frame time
     if (this.timerExt && this.activeTimerQueries.length > 0) {
       const disjoint = gl.getParameter(this.timerExt.GPU_DISJOINT_EXT);
       while (this.activeTimerQueries.length > 0) {
@@ -1807,8 +2819,8 @@ export class AASpriteRenderer {
     const viewProj = computeCameraViewProj(cam, aspect, this.viewMat, this.projMat, this.viewProjMat);
     const invViewProj = mat4Invert(viewProj, this.invViewProjMat);
     const frustum = extractFrustumPlanes(viewProj, this.frustumPlanes);
+    this.resolveCameraBasis(cam.mode, invViewProj);
 
-    // Camera forward unit vector for exact back-to-front painter's sorting in parallel projections
     const fxRaw = cam.target[0] - cam.pos[0];
     const fyRaw = cam.target[1] - cam.pos[1];
     const fzRaw = cam.target[2] - cam.pos[2];
@@ -1817,45 +2829,15 @@ export class AASpriteRenderer {
     const fwdY = fyRaw * fInv;
     const fwdZ = fzRaw * fInv;
 
-    // World sun direction (reused scratch buffer)
     const az = (doc.lighting.sunAzimuthDeg * Math.PI) / 180;
     const el = (doc.lighting.sunElevationDeg * Math.PI) / 180;
     const sunDir = this.sunDirBuf;
     sunDir[0] = Math.cos(az) * Math.cos(el);
     sunDir[1] = Math.sin(el);
     sunDir[2] = Math.sin(az) * Math.cos(el);
-
-    // Collect shadow casters (clouds + hero actors) using resolved world positions & max scale
-    let shCount = 0;
-    for (const ent of doc.entities) {
-      if (shCount >= 28) break;
-      if (ent.visible === false || !ent.castShadow) continue;
-      const asset = world.getAsset(ent.assetId);
-      if (!asset) continue;
-      let wx = ent.pos[0];
-      let wy = ent.pos[1];
-      let wz = ent.pos[2];
-      let maxSc = entityMaxScale(ent.scale);
-      if (ent.parentId) {
-        const wm = world.getEntityWorldMatrix(ent.id, 0, this.v2wMat);
-        wx = wm[12];
-        wy = wm[13];
-        wz = wm[14];
-        maxSc = Math.max(
-          Math.hypot(wm[0], wm[1], wm[2]),
-          Math.hypot(wm[4], wm[5], wm[6]),
-          Math.hypot(wm[8], wm[9], wm[10]),
-        );
-      }
-      const radius = Math.max(asset.w, asset.l) * 0.52 * asset.voxelScale * maxSc;
-      // Lift ground-pivoted entities (pivotZ < h/2) to their vertical midpoint so grounded buildings & trees cast drop shadows!
-      const centerLift = Math.max(0, asset.h * 0.5 - asset.pivot[2]) * asset.voxelScale * maxSc;
-      this.shadowBuf[shCount * 4 + 0] = wx;
-      this.shadowBuf[shCount * 4 + 1] = wy + centerLift;
-      this.shadowBuf[shCount * 4 + 2] = wz;
-      this.shadowBuf[shCount * 4 + 3] = radius;
-      shCount++;
-    }
+    this.postSunDirTuple[0] = sunDir[0];
+    this.postSunDirTuple[1] = sunDir[1];
+    this.postSunDirTuple[2] = sunDir[2];
 
     const styleInt = styleToInt(doc.style ?? "arcade-8bit");
     const effectiveMode = defaultAAModeForStyle(doc.style ?? "arcade-8bit", doc.aaMode);
@@ -1863,15 +2845,43 @@ export class AASpriteRenderer {
     const leftMode = doc.splitCompare.enabled ? doc.splitCompare.leftMode : effectiveMode;
     const rightMode = doc.splitCompare.enabled ? doc.splitCompare.rightMode : effectiveMode;
 
+    const maxSamples = this.isMobile && this.aaQuality !== "ultra" ? Math.min(doc.samples, 4) : doc.samples;
+    this.ensureStaticChunkCache(
+      world, styleInt, effectiveMode, doc.splitCompare.enabled, leftMode, rightMode, maxSamples,
+    );
+    const staticHandledByChunks = this.instanceBatching !== "off" && this.staticBatches.length > 0;
+
+    // Pack traveling wind, pushers, focus cutouts, blink rules, and 255 tiled lights once/frame
+    this.windPusherCountActive = packWindUniforms(
+      doc.wind,
+      doc.time,
+      doc.pushers,
+      this.windDirStrTime,
+      this.windGustParams,
+      this.windPushersPos,
+      this.windPushersMeta,
+    );
+    this.focusCountActive = this.packFocusCutouts(world, viewProj, cw, ch);
+    this.blinkCountActive = this.packBlinkTable(world);
+
+    const pLights = doc.lighting.pointLights;
+    if (pLights && pLights.length > 0) {
+      this.lightGrid.update(gl, pLights, viewProj, cw, ch);
+    } else {
+      this.lightGrid.activeCount = 0;
+    }
+
     const isTransparent = this.background === "transparent";
     const isSolid = this.background === "solid";
     let drawCalls = 0;
 
     if (doc.debugOverlay === "overdraw") {
-      const visibleList = this.collectVisibleEntities(world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ);
+      this.collectVisibleDynamicEntities(
+        world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ, staticHandledByChunks,
+      );
       const od = this.runOverdrawPass(
-        world, cw, ch, viewProj, invViewProj, sunDir, isParallel, isTransparent, isSolid,
-        styleInt, effectiveMode, splitX, leftMode, rightMode,
+        world, cw, ch, viewProj, invViewProj, frustum, sunDir, isParallel, fwdX, fwdY, fwdZ,
+        isTransparent, isSolid, styleInt, effectiveMode, splitX, leftMode, rightMode, staticHandledByChunks,
       );
       if (!this.progs.overdrawHeat) {
         this.progs.overdrawHeat = this.link(gl, FULLSCREEN_VS, OVERDRAW_HEAT_FS);
@@ -1900,15 +2910,61 @@ export class AASpriteRenderer {
       const dtMs = performance.now() - t0;
       this.rollingMs = this.rollingMs * 0.88 + dtMs * 0.12;
       this.lastDrawCalls = drawCalls;
-      this.lastVisible = visibleList.length;
+      this.lastVisible = od.visibleCount;
       this.lastTotal = doc.entities.length;
       this.lastTick = doc.tick;
       this.lastTime = doc.time;
       return;
     }
 
+    // ------------------------------------------------------------
+    // PASS 0.5: Optional Directional PCF Shadow Map (when world.doc.shadows?.enabled === true)
+    // ------------------------------------------------------------
+    const shadowOn = Boolean(doc.shadows?.enabled);
+    if (shadowOn) {
+      drawCalls += this.renderShadowMapPass(world, effectiveMode, staticHandledByChunks);
+    }
+
+    // Bind shadow map (or 1x1 dummy) on TEXTURE5 and tiled light textures on TEXTURE6 & TEXTURE7
+    this.shadowMap.bind(gl, 5);
+    this.lightGrid.bind(gl, 6, 7);
+
+    // Collect legacy analytic shadow casters ONLY when directional shadow map is off
+    let shCount = 0;
+    if (!shadowOn) {
+      for (const ent of doc.entities) {
+        if (shCount >= 28) break;
+        if (ent.visible === false || !ent.castShadow) continue;
+        const asset = world.getAsset(ent.assetId);
+        if (!asset) continue;
+        let wx = ent.pos[0];
+        let wy = ent.pos[1];
+        let wz = ent.pos[2];
+        let maxSc = entityMaxScale(ent.scale);
+        if (ent.parentId) {
+          const wm = world.getEntityWorldMatrix(ent.id, 0, this.tmpParentMat);
+          wx = wm[12];
+          wy = wm[13];
+          wz = wm[14];
+          maxSc = Math.max(
+            Math.hypot(wm[0], wm[1], wm[2]),
+            Math.hypot(wm[4], wm[5], wm[6]),
+            Math.hypot(wm[8], wm[9], wm[10]),
+          );
+        }
+        const radius = Math.max(asset.w, asset.l) * 0.52 * asset.voxelScale * maxSc;
+        const centerLift = Math.max(0, asset.h * 0.5 - asset.pivot[2]) * asset.voxelScale * maxSc;
+        this.shadowBuf[shCount * 4 + 0] = wx;
+        this.shadowBuf[shCount * 4 + 1] = wy + centerLift;
+        this.shadowBuf[shCount * 4 + 2] = wz;
+        this.shadowBuf[shCount * 4 + 3] = radius;
+        shCount++;
+      }
+    }
+
     gl.viewport(0, 0, cw, ch);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo.scene);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     gl.clearDepth(1.0);
     if (isTransparent) {
       gl.clearColor(0, 0, 0, 0);
@@ -1942,6 +2998,11 @@ export class AASpriteRenderer {
       if (useTerrain) {
         if (!this.progs.terrain) {
           this.progs.terrain = this.link(gl, FULLSCREEN_VS, this.terrainShaderSrc!);
+          const tpInit = this.progs.terrain;
+          gl.useProgram(tpInit.program);
+          if (tpInit.u.uShadowMap) gl.uniform1i(tpInit.u.uShadowMap, 5);
+          if (tpInit.u.uLightTileTex) gl.uniform1i(tpInit.u.uLightTileTex, 6);
+          if (tpInit.u.uLightDataTex) gl.uniform1i(tpInit.u.uLightDataTex, 7);
         }
         const tp = this.progs.terrain;
         gl.useProgram(tp.program);
@@ -1965,7 +3026,10 @@ export class AASpriteRenderer {
         gl.uniform1i(tp.u.uLeftLegacy, leftMode === "legacy" ? 1 : 0);
         gl.uniform1i(tp.u.uRightLegacy, rightMode === "legacy" ? 1 : 0);
         gl.uniform1i(tp.u.uShadowCount, shCount);
-        if (shCount > 0) gl.uniform4fv(tp.u.uShadowCasters, this.shadowBuf);
+        if (shCount > 0 && tp.u.uShadowCasters) gl.uniform4fv(tp.u.uShadowCasters, this.shadowBuf);
+        this.uploadShadowUniformsToProg(gl, tp, shadowOn, world);
+        if (tp.u.uTiledLightCount) gl.uniform1i(tp.u.uTiledLightCount, this.lightGrid.activeCount);
+        // Preserve legacy 16-light uniform upload for custom Pass-0 ground shaders (CITY_GROUND_FS, GEOFIELD_GROUND_FS)
         if (tp.u.uPointLightCount) {
           const pCountBg = this.packPointLights(world);
           this.uploadPointLightsUniforms(gl, tp, pCountBg);
@@ -1973,6 +3037,11 @@ export class AASpriteRenderer {
       } else {
         if (!this.progs.studioBg) {
           this.progs.studioBg = this.link(gl, FULLSCREEN_VS, STUDIO_BG_FS);
+          const spInit = this.progs.studioBg;
+          gl.useProgram(spInit.program);
+          gl.uniform1i(spInit.u.uShadowMap, 5);
+          gl.uniform1i(spInit.u.uLightTileTex, 6);
+          gl.uniform1i(spInit.u.uLightDataTex, 7);
         }
         const sp = this.progs.studioBg;
         gl.useProgram(sp.program);
@@ -1987,6 +3056,8 @@ export class AASpriteRenderer {
         gl.uniform1i(sp.u.uRightLegacy, rightMode === "legacy" ? 1 : 0);
         gl.uniform1i(sp.u.uShadowCount, shCount);
         if (shCount > 0) gl.uniform4fv(sp.u.uShadowCasters, this.shadowBuf);
+        this.uploadShadowUniformsToProg(gl, sp, shadowOn, world);
+        gl.uniform1i(sp.u.uTiledLightCount, this.lightGrid.activeCount);
       }
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       drawCalls++;
@@ -2016,36 +3087,103 @@ export class AASpriteRenderer {
             cause,
           });
         }
-        // Restore expected scene FBO & viewport so subsequent built-in passes stay rock-solid
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo.scene);
         gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
         gl.viewport(0, 0, cw, ch);
       }
+      this.shadowMap.bind(gl, 5);
+      this.lightGrid.bind(gl, 6, 7);
     };
 
     runWorldPasses("beforeEntities");
 
     // ------------------------------------------------------------
-    // PASS 1: Hardware-Instanced 6-DOF & 2.5D Anti-Aliased Entities (OBB Proxies)
-    // 6-plane Gribb-Hartmann frustum culled + back-to-front sorted + contiguous
-    // same-asset batching via WebGL2 drawElementsInstanced, with exact gl_FragDepth!
+    // PASS 1: Compact 96B GPU TRS Entities (Static Chunks + Zero-Stall Dynamic VBO)
     // ------------------------------------------------------------
-    const visibleList = this.collectVisibleEntities(world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ);
+    this.collectVisibleDynamicEntities(
+      world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ, staticHandledByChunks,
+    );
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
     gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.FRONT); // Render BACK faces of OBB so camera can fly INSIDE volumetric clouds!
+    gl.cullFace(gl.FRONT);
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
     const batchRes = this.drawEntityBatches(
-      world, cw, ch, viewProj, invViewProj, sunDir, isParallel, isTransparent, isSolid,
-      styleInt, effectiveMode, splitX, leftMode, rightMode, debugOverlayToInt(doc.debugOverlay), 1.0,
+      world, cw, ch, viewProj, invViewProj, frustum, sunDir, isParallel, fwdX, fwdY, fwdZ,
+      isTransparent, isSolid, styleInt, effectiveMode, splitX, leftMode, rightMode,
+      debugOverlayToInt(doc.debugOverlay), 1.0, shadowOn, staticHandledByChunks,
     );
     drawCalls += batchRes.drawCalls;
-    const hasOutlinedEntity = batchRes.hasOutlinedEntity;
+    let hasOutlinedEntity = batchRes.hasOutlinedEntity;
+    let hasEmissive = batchRes.hasEmissive || this.worldPasses.length > 0;
+    const shadeStyleInt = shadeStyleToInt(doc.lighting.shadeStyle);
+    const fogDense = isTransparent || isSolid ? 0.0 : doc.lighting.fogDensity;
+
+    // ------------------------------------------------------------
+    // PASS 1.2: GPU-Instanced FoliageFields (0 B/frame CPU upload!)
+    // ------------------------------------------------------------
+    if (doc.foliageFields && doc.foliageFields.length > 0) {
+      drawCalls += this.foliagePass.render(gl, doc.foliageFields, {
+        viewProj,
+        camPos: cam.pos,
+        sunDir: this.postSunDirTuple,
+        time: doc.time,
+        timeOfDay: doc.lighting.timeOfDay,
+        fogDensity: fogDense,
+        style: styleInt,
+        shadeStyle: shadeStyleInt,
+        wind: doc.wind,
+        pushers: doc.pushers,
+        shadowMap: this.shadowMap,
+        shadowEnabled: shadowOn,
+        shadowStrength: doc.shadows?.strength,
+        shadowBias: doc.shadows?.bias,
+        lightGrid: this.lightGrid,
+        treadCutHeight: DEFAULT_TREAD_CUT_HEIGHT,
+        resolveAsset: (assetId) => {
+          const a = world.getAsset(assetId);
+          if (!a) return null;
+          const res = this.resolveBackingAssetGPU(world, a, false, false);
+          return { asset: a, albedoTex: res.gpuTex.albedo };
+        },
+      });
+    }
+
+    // ------------------------------------------------------------
+    // PASS 1.5: Solid GPU-Instanced Billboards (depth-write + JFA outlines + shadows + lights)
+    // ------------------------------------------------------------
+    let billboardCtx: BillboardRenderContext | null = null;
+    if (doc.billboards && doc.billboards.length > 0) {
+      for (let i = 0; i < doc.billboards.length; i++) {
+        const b = doc.billboards[i];
+        if (b.solid && b.outline !== false) hasOutlinedEntity = true;
+        if ((b.glow ?? 0) > 0.001) hasEmissive = true;
+      }
+      billboardCtx = {
+        viewProj,
+        invViewProj,
+        camPos: cam.pos,
+        camRight: this.camRightTuple,
+        camUp: this.camUpTuple,
+        camForward: this.camFwdTuple,
+        isParallel,
+        sunDir: this.postSunDirTuple,
+        timeOfDay: doc.lighting.timeOfDay,
+        fogDensity: fogDense,
+        style: styleInt,
+        shadeStyle: shadeStyleInt,
+        shadowMap: this.shadowMap,
+        shadowEnabled: shadowOn,
+        shadowStrength: doc.shadows?.strength,
+        shadowBias: doc.shadows?.bias,
+        lightGrid: this.lightGrid,
+      };
+      drawCalls += this.billboardPass.renderSolid(gl, doc.billboards, billboardCtx);
+    }
 
     runWorldPasses("afterEntities");
 
@@ -2065,6 +3203,7 @@ export class AASpriteRenderer {
       for (const rib of doc.ribbons) {
         const pts = rib.points;
         if (pts.length < 2) continue;
+        if (rib.emissive) hasEmissive = true;
         let vCount = 0;
         const maxPts = Math.min(pts.length, 900);
         for (let i = 0; i < maxPts; i++) {
@@ -2091,7 +3230,7 @@ export class AASpriteRenderer {
           vCount += 2;
         }
         gl.bindBuffer(gl.ARRAY_BUFFER, this.ribbonVbo);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.ribbonBuf.subarray(0, vCount * 5));
+        gl.bufferData(gl.ARRAY_BUFFER, this.ribbonBuf, gl.STREAM_DRAW, 0, vCount * 5);
         gl.uniform3f(rp.u.uColor, rib.color[0] / 255, rib.color[1] / 255, rib.color[2] / 255);
         gl.uniform1f(rp.u.uAlpha, rib.alpha);
         gl.uniform1f(rp.u.uEmissive, rib.emissive ? 1.0 : 0.0);
@@ -2101,10 +3240,17 @@ export class AASpriteRenderer {
       gl.depthMask(true);
     }
 
+    // ------------------------------------------------------------
+    // PASS 2.5: Blended & Additive FX Billboards (1 draw call!)
+    // ------------------------------------------------------------
+    if (billboardCtx && doc.billboards && doc.billboards.length > 0) {
+      drawCalls += this.billboardPass.renderFx(gl, doc.billboards, billboardCtx);
+    }
+
     runWorldPasses("afterRibbons");
 
     // ------------------------------------------------------------
-    // PASS 3: Object-ID-Aware 2D JFA SDF Outlines + Bloom Composite
+    // PASS 3: Depth-Discontinuity JFA Outlines + Dual-Kawase Bloom + Weather/Dither Composite
     // ------------------------------------------------------------
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
@@ -2122,8 +3268,11 @@ export class AASpriteRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo.jfaA);
       gl.useProgram(ji.program);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.fbo.aux);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.fbo.depth);
       gl.uniform2f(ji.u.uResolution, jw, jh);
+      gl.uniform2f(ji.u.uSceneResolution, cw, ch);
       gl.uniform1f(ji.u.uJfaScale, this.jfaScale);
+      gl.uniform4f(ji.u.uDepthParams, cam.near, cam.far, isParallel ? 1.0 : 0.0, 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       drawCalls++;
 
@@ -2153,6 +3302,17 @@ export class AASpriteRenderer {
       gl.viewport(0, 0, cw, ch);
     }
 
+    const nightW = Math.max(0, (doc.lighting.timeOfDay - 0.48) / 0.52);
+    const bloomStrength = styleInt === 4 ? (0.28 + nightW * 0.85) : (0.75 + nightW * 0.85);
+    const bloomTex = this.bloomPyramid.render(
+      gl,
+      this.fbo.color!,
+      this.fbo.aux!,
+      this.emptyVao,
+      hasEmissive && bloomStrength > 0.001,
+    );
+    if (bloomTex) drawCalls++;
+
     const activePostPasses = this.activePostPassesBuf;
     activePostPasses.length = 0;
     if (this.postPasses.length > 0) {
@@ -2169,31 +3329,69 @@ export class AASpriteRenderer {
     const cp = this.progs.comp;
     gl.bindFramebuffer(gl.FRAMEBUFFER, hasPostPasses ? this.fbo.postFboA : null);
     gl.viewport(0, 0, cw, ch);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.bindVertexArray(this.emptyVao);
     gl.useProgram(cp.program);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.fbo.color);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.fbo.aux);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, finalSeed);
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, bloomTex ?? this.dummyBlackTex);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, this.fbo.depth);
+
     gl.uniform2f(cp.u.uResolution, cw, ch);
     gl.uniform1f(cp.u.uOutlinePx, outlinePx);
-    const nightW = Math.max(0, (doc.lighting.timeOfDay - 0.48) / 0.52);
     if (styleInt === 4) {
-      // Miniature-daylight: crisp dark charcoal ink outline + restrained daylight bloom
       gl.uniform3f(cp.u.uOutlineSrgb, 0.11 * (1 - nightW * 0.45), 0.125 * (1 - nightW * 0.45), 0.155 * (1 - nightW * 0.35));
-      gl.uniform1f(cp.u.uBloomStrength, 0.28 + nightW * 0.85);
     } else {
       gl.uniform3f(cp.u.uOutlineSrgb, 0.08 * (1 - nightW * 0.6), 0.10 * (1 - nightW * 0.6), 0.14 * (1 - nightW * 0.4));
-      gl.uniform1f(cp.u.uBloomStrength, 0.75 + nightW * 0.85);
     }
+    gl.uniform1f(cp.u.uBloomStrength, bloomStrength);
+    gl.uniform1i(cp.u.uUseBloomPyramid, bloomTex ? 1 : 0);
     gl.uniform1i(cp.u.uStyle, styleInt);
     gl.uniform1i(cp.u.uTransparent, isTransparent ? 1 : 0);
+    gl.uniform4f(cp.u.uDepthParams, cam.near, cam.far, isParallel ? 1.0 : 0.0, 0.0);
+    gl.uniformMatrix4fv(cp.u.uViewProj, false, viewProj);
+    gl.uniformMatrix4fv(cp.u.uInvViewProj, false, invViewProj);
+    gl.uniform3fv(cp.u.uCamPos, cam.pos);
+
+    const weather = doc.weather;
+    gl.uniform4f(
+      cp.u.uWeatherParams,
+      weather ? clamp(weather.wetness, 0, 1) : 0.0,
+      weather ? clamp(weather.rain, 0, 1) : 0.0,
+      weather ? clamp(weather.mist, 0, 1) : 0.0,
+      doc.time,
+    );
+    gl.uniform4f(
+      cp.u.uWeatherHeights,
+      weather?.groundY ?? 0.0,
+      weather?.mistBaseY ?? 0.0,
+      weather?.mistFalloff ?? 0.12,
+      doc.lighting.timeOfDay,
+    );
+    gl.uniform4f(
+      cp.u.uWeatherWind,
+      this.windDirStrTime[0],
+      this.windDirStrTime[1],
+      this.windDirStrTime[2],
+      this.windGustParams[1],
+    );
+    const dither = doc.lighting.dither;
+    gl.uniform4f(
+      cp.u.uDitherParams,
+      ditherModeToInt(dither),
+      dither?.steps ?? 6,
+      dither?.melt ?? 0.85,
+      dither?.applyToEntities ? 1.0 : 0.0,
+    );
+
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     drawCalls++;
 
     // Optional user-registered Post-Processing Ping-Pong Chain (0 overhead when empty!)
     if (hasPostPasses) {
-      this.postSunDirTuple[0] = sunDir[0];
-      this.postSunDirTuple[1] = sunDir[1];
-      this.postSunDirTuple[2] = sunDir[2];
       let readTex = this.fbo.postTexA!;
       let writeFbo = this.fbo.postFboB;
       let writeTex = this.fbo.postTexB;
@@ -2271,7 +3469,7 @@ export class AASpriteRenderer {
       this.activeTimerQueries.push(curGpuQuery);
     }
 
-    // Quantized Adaptive DRS Governor with Hysteresis (zero frame-to-frame FBO reallocation thrash!)
+    // Quantized Adaptive DRS Governor with Hysteresis
     const dtMs = performance.now() - t0;
     this.rollingMs = this.rollingMs * 0.88 + dtMs * 0.12;
     const workloadMs = Math.max(this.rollingMs, this.rollingGpuMs ?? 0);
@@ -2302,7 +3500,7 @@ export class AASpriteRenderer {
     }
 
     this.lastDrawCalls = drawCalls;
-    this.lastVisible = visibleList.length;
+    this.lastVisible = batchRes.visibleCount;
     this.lastTotal = doc.entities.length;
     this.lastTick = doc.tick;
     this.lastTime = doc.time;
@@ -2310,7 +3508,16 @@ export class AASpriteRenderer {
 
   /** First-class introspection telemetry for profiler HUD & AI agents. */
   getStats(): EngineTelemetry {
-    const vramMB = (this.assetBytes + this.fboBytes) / (1024 * 1024);
+    const totalBytes =
+      this.assetBytes +
+      this.fboBytes +
+      this.staticVboBytes +
+      this.shadowMap.vramBytes +
+      this.lightGrid.vramBytes +
+      this.bloomPyramid.vramBytes +
+      this.foliagePass.vramBytes +
+      this.billboardPass.vramBytes;
+    const vramMB = totalBytes / (1024 * 1024);
     return {
       fps: Math.min(120, Math.round(1000 / Math.max(this.rollingCadenceMs, 4.0))),
       frameMs: Number(this.rollingMs.toFixed(2)),
@@ -2376,11 +3583,23 @@ export class AASpriteRenderer {
     const leftMode = doc.splitCompare.enabled ? doc.splitCompare.leftMode : effectiveMode;
     const rightMode = doc.splitCompare.enabled ? doc.splitCompare.rightMode : effectiveMode;
 
-    const visibleList = this.collectVisibleEntities(world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ);
+    const maxSamples = this.isMobile && this.aaQuality !== "ultra" ? Math.min(doc.samples, 4) : doc.samples;
+    this.ensureStaticChunkCache(
+      world, styleInt, effectiveMode, doc.splitCompare.enabled, leftMode, rightMode, maxSamples,
+    );
+    const staticHandledByChunks = this.instanceBatching !== "off" && this.staticBatches.length > 0;
+    this.windPusherCountActive = packWindUniforms(
+      doc.wind, doc.time, doc.pushers,
+      this.windDirStrTime, this.windGustParams, this.windPushersPos, this.windPushersMeta,
+    );
+
+    this.collectVisibleDynamicEntities(
+      world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ, staticHandledByChunks,
+    );
     const od = this.runOverdrawPass(
-      world, cw, ch, viewProj, invViewProj, sunDir, isParallel,
+      world, cw, ch, viewProj, invViewProj, frustum, sunDir, isParallel, fwdX, fwdY, fwdZ,
       this.background === "transparent", this.background === "solid",
-      styleInt, effectiveMode, splitX, leftMode, rightMode,
+      styleInt, effectiveMode, splitX, leftMode, rightMode, staticHandledByChunks,
     );
 
     const pixels = cw * ch;
@@ -2420,7 +3639,7 @@ export class AASpriteRenderer {
       coveredAvg: Number((cSum / Math.max(pixels, 1)).toFixed(3)),
       coveredMax: Math.round(cMax),
       drawCalls: od.drawCalls,
-      visibleEntities: visibleList.length,
+      visibleEntities: od.visibleCount,
       pixels,
       exact: od.exact,
     };
