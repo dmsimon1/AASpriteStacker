@@ -54,6 +54,10 @@
       "types": "./dist/nav.d.ts",
       "import": "./dist/nav.js"
     },
+    "./combat": {
+      "types": "./dist/combat.d.ts",
+      "import": "./dist/combat.js"
+    },
     "./pilot": {
       "types": "./dist/pilot.d.ts",
       "import": "./dist/pilot.js"

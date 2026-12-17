@@ -6,7 +6,7 @@
 
 import { clamp, vec3ClampLen } from "@aastack/core/sim";
 import type { SceneWorld, Vec3 } from "@aastack/core/sim";
-import { LAYER_WORLD, type PhysicsWorld } from "./physics.js";
+import { LAYER_WORLD, resolveObb2DYaw, type PhysicsWorld } from "./physics.js";
 
 const SQRT2 = Math.SQRT2;
 const COST_SCALE = 100;
@@ -249,6 +249,62 @@ export class NavGrid {
   }
 
   /**
+   * Rasterize a rotated 2D XZ oriented bounding box (OBB) onto the grid.
+   * Tests every cell center inside the world-space AABB in the OBB local frame (`|lx| <= hx + inflate && |lz| <= hz + inflate`).
+   */
+  stampObb(
+    cx: number,
+    cz: number,
+    hx: number,
+    hz: number,
+    cosY: number,
+    sinY: number,
+    inflate = 0,
+    blocked = true,
+  ): void {
+    if (hx < 0 || hz < 0) return;
+    const inf = Math.max(0, inflate);
+    const ihx = hx + inf;
+    const ihz = hz + inf;
+    const len = Math.hypot(cosY, sinY);
+    const c = len > 1e-8 ? cosY / len : 1;
+    const s = len > 1e-8 ? sinY / len : 0;
+
+    const worldHx = Math.abs(c) * ihx + Math.abs(s) * ihz;
+    const worldHz = Math.abs(s) * ihx + Math.abs(c) * ihz;
+
+    const inv = 1 / this.cellSize;
+    const rawCx0 = Math.floor((cx - worldHx - this.originX) * inv);
+    const rawCx1 = Math.floor((cx + worldHx - this.originX) * inv);
+    const rawCz0 = Math.floor((cz - worldHz - this.originZ) * inv);
+    const rawCz1 = Math.floor((cz + worldHz - this.originZ) * inv);
+
+    if (rawCx1 < 0 || rawCx0 >= this.width || rawCz1 < 0 || rawCz0 >= this.depth) return;
+
+    const gx0 = Math.max(0, rawCx0);
+    const gx1 = Math.min(this.width - 1, rawCx1);
+    const gz0 = Math.max(0, rawCz0);
+    const gz1 = Math.min(this.depth - 1, rawCz1);
+    const val = blocked ? 0 : 1;
+    const cs = this.cellSize;
+
+    for (let gz = gz0; gz <= gz1; gz++) {
+      const wz = this.originZ + (gz + 0.5) * cs;
+      const dz = wz - cz;
+      const row = gz * this.width;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const wx = this.originX + (gx + 0.5) * cs;
+        const dx = wx - cx;
+        const lx = dx * c - dz * s;
+        const lz = dx * s + dz * c;
+        if (Math.abs(lx) <= ihx && Math.abs(lz) <= ihz) {
+          this.costs[row + gx] = val;
+        }
+      }
+    }
+  }
+
+  /**
    * Reset grid to walkable (cost 1), rasterize static colliders matching `mask` inflated by `inflate`,
    * and when `world?.doc.terrain.enabled`, block cells whose surface slope exceeds `maxSlopeDeg`.
    */
@@ -256,6 +312,7 @@ export class NavGrid {
     this.costs.fill(1);
     const mask = opts.mask ?? LAYER_WORLD;
     const inflate = Math.max(0, opts.inflate ?? 0.35);
+    const obbAxes: [number, number] = [1, 0];
 
     for (const b of physics.listBodies()) {
       if (b.kind !== "static") continue;
@@ -265,6 +322,18 @@ export class NavGrid {
         const hx = b.shape.halfExtents[0] + inflate;
         const hz = b.shape.halfExtents[2] + inflate;
         this.stampBox(b.pos[0] - hx, b.pos[2] - hz, b.pos[0] + hx, b.pos[2] + hz, true);
+      } else if (b.shape.type === "obb2d") {
+        resolveObb2DYaw(b.shape, b.rot, obbAxes);
+        this.stampObb(
+          b.pos[0],
+          b.pos[2],
+          b.shape.halfExtents[0],
+          b.shape.halfExtents[2],
+          obbAxes[0],
+          obbAxes[1],
+          inflate,
+          true,
+        );
       } else {
         this.stampCircle(b.pos[0], b.pos[2], b.shape.radius + inflate, true);
       }

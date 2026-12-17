@@ -14,7 +14,7 @@ import {
   quatRotateVec3,
   vec3Norm,
 } from "@aastack/core/sim";
-import type { EntityState, Quat, SceneWorld, Vec3 } from "@aastack/core/sim";
+import type { EntityState, Quat, SceneWorld, Vec3, VolumeAsset } from "@aastack/core/sim";
 import type { SeededRng } from "./sim.js";
 
 export const LAYER_WORLD = 1 << 0;
@@ -30,6 +30,7 @@ export type BodyKind = "static" | "kinematic" | "dynamic" | "sensor";
 
 export type ColliderShape =
   | { type: "aabb"; halfExtents: Vec3 }
+  | { type: "obb2d"; halfExtents: Vec3; yaw?: number; cosYaw?: number; sinYaw?: number }
   | { type: "sphere"; radius: number }
   | { type: "capsule"; radius: number; halfHeight: number };
 
@@ -111,6 +112,44 @@ export interface RaycastHit {
   normal: Vec3;
 }
 
+export interface SectorQuery {
+  origin: Vec3;
+  dirXZ: [number, number];
+  radius: number;
+  halfAngleRad: number;
+  yRange?: [number, number];
+  mask?: number;
+  ignoreId?: string;
+  includeStatic?: boolean;
+}
+
+export interface SectorHit {
+  body: PhysicsBody;
+  distance: number;
+  angleRad: number;
+  closestPoint: Vec3;
+}
+
+export interface MoveCircle2DOptions {
+  radius?: number;
+  mask?: number;
+  maxSlideIters?: number;
+  stepSize?: number;
+  clampY?: boolean;
+}
+
+export interface MoveCircle2DResult {
+  pos: Vec3;
+  collided: boolean;
+  hits: PhysicsBody[];
+}
+
+export interface PushOutResult {
+  pos: Vec3;
+  pushed: boolean;
+  depth: number;
+}
+
 export interface PhysicsWorldSnapshot {
   gravity: Vec3;
   groundY: number | null;
@@ -166,20 +205,167 @@ export interface PhysicsWorldOptions {
   useTerrain?: boolean;
 }
 
-function shapeHalfX(shape: ColliderShape): number {
-  return shape.type === "aabb" ? shape.halfExtents[0] : shape.radius;
+const _obbAxesA: [number, number] = [1, 0];
+const _obbAxesB: [number, number] = [1, 0];
+const _obbAxesTmp: [number, number] = [1, 0];
+
+/**
+ * Resolve unit `(cosYaw, sinYaw)` for an `"obb2d"` collider shape.
+ * Prefers explicit `cosYaw`/`sinYaw`, else `shape.yaw`, else yaw extracted from `bodyRot` (right-handed Y-up).
+ */
+export function resolveObb2DYaw(
+  shape: Extract<ColliderShape, { type: "obb2d" }>,
+  bodyRot?: Quat,
+  out: [number, number] = [1, 0],
+): [number, number] {
+  if (shape.cosYaw !== undefined && shape.sinYaw !== undefined) {
+    const len = Math.hypot(shape.cosYaw, shape.sinYaw);
+    if (len > 1e-6) {
+      out[0] = shape.cosYaw / len;
+      out[1] = shape.sinYaw / len;
+      return out;
+    }
+  }
+  if (shape.yaw !== undefined) {
+    out[0] = Math.cos(shape.yaw);
+    out[1] = Math.sin(shape.yaw);
+    return out;
+  }
+  if (bodyRot) {
+    const [qx, qy, qz, qw] = bodyRot;
+    // Rotated local +X = (cosYaw, _, -sinYaw) in right-handed Y-up
+    const rx = 1 - 2 * (qy * qy + qz * qz);
+    const rz = 2 * (qx * qz - qw * qy);
+    const rLen = Math.hypot(rx, rz);
+    if (rLen > 1e-6) {
+      out[0] = rx / rLen;
+      out[1] = -rz / rLen;
+      return out;
+    }
+    // Fallback to rotated local +Z = (sinYaw, _, cosYaw)
+    const vx = 2 * (qx * qz + qw * qy);
+    const vz = 1 - 2 * (qx * qx + qy * qy);
+    const vLen = Math.hypot(vx, vz);
+    if (vLen > 1e-6) {
+      out[0] = vz / vLen;
+      out[1] = vx / vLen;
+      return out;
+    }
+  }
+  out[0] = 1;
+  out[1] = 0;
+  return out;
+}
+
+/**
+ * Compute a tight ground-footprint `"obb2d"` collider by scanning occupied voxels of a VolumeAsset
+ * within `sliceRange` (defaults to the lower 45% of Z slices so canopies/eaves do not bloat trunk/wall footprints).
+ * Supports both live `asset.rgba` and CPU-released `asset.occupancyBits`.
+ */
+export function computeAssetFootprintCollider(
+  asset: VolumeAsset,
+  sliceRange?: [number, number],
+): { type: "obb2d"; halfExtents: Vec3 } {
+  const w = asset.w;
+  const l = asset.l;
+  const h = asset.h;
+  const s = asset.voxelScale;
+  const area = w * l;
+  const total = area * h;
+  const hasRgba = asset.rgba && asset.rgba.length >= total * 4;
+  const bits = asset.occupancyBits;
+  const hasBits = !hasRgba && Boolean(bits && bits.length > 0);
+
+  const scanRange = (zLo: number, zHi: number): [number, number, number] | null => {
+    let minX = w;
+    let maxX = -1;
+    let minY = l;
+    let maxY = -1;
+    let minZ = h;
+    let maxZ = -1;
+
+    for (let z = zLo; z <= zHi; z++) {
+      const zBase = z * area;
+      for (let y = 0; y < l; y++) {
+        const rowBase = zBase + y * w;
+        for (let x = 0; x < w; x++) {
+          const idx = rowBase + x;
+          const solid = hasRgba
+            ? asset.rgba[idx * 4 + 3] >= 128
+            : hasBits
+              ? (((bits![idx >>> 5] >>> (idx & 31)) & 1) !== 0)
+              : false;
+          if (!solid) continue;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+      }
+    }
+
+    if (maxX < minX) return null;
+    // Voxel X -> world X, voxel Z -> world Y, voxel Y -> world Z
+    return [
+      Math.max(1e-4, (maxX - minX + 1) * 0.5 * s),
+      Math.max(1e-4, (maxZ - minZ + 1) * 0.5 * s),
+      Math.max(1e-4, (maxY - minY + 1) * 0.5 * s),
+    ];
+  };
+
+  if (w > 0 && l > 0 && h > 0 && (hasRgba || hasBits)) {
+    const maxZIdx = h - 1;
+    const zLo = sliceRange ? clamp(Math.floor(sliceRange[0]), 0, maxZIdx) : 0;
+    const zHi = sliceRange
+      ? clamp(Math.floor(sliceRange[1]), zLo, maxZIdx)
+      : Math.min(maxZIdx, Math.max(0, Math.floor(h * 0.45)));
+    const found = scanRange(zLo, zHi) ?? (zLo > 0 || zHi < maxZIdx ? scanRange(0, maxZIdx) : null);
+    if (found) {
+      return { type: "obb2d", halfExtents: found };
+    }
+  }
+
+  return {
+    type: "obb2d",
+    halfExtents: [
+      Math.max(1e-4, w * 0.5 * s),
+      Math.max(1e-4, h * 0.5 * s),
+      Math.max(1e-4, l * 0.5 * s),
+    ],
+  };
+}
+
+function shapeHalfX(shape: ColliderShape, rot?: Quat): number {
+  if (shape.type === "aabb") return shape.halfExtents[0];
+  if (shape.type === "obb2d") {
+    const axes = resolveObb2DYaw(shape, rot, _obbAxesTmp);
+    return Math.abs(axes[0]) * shape.halfExtents[0] + Math.abs(axes[1]) * shape.halfExtents[2];
+  }
+  return shape.radius;
 }
 
 function shapeHalfY(shape: ColliderShape): number {
-  return shape.type === "aabb"
+  return shape.type === "aabb" || shape.type === "obb2d"
     ? shape.halfExtents[1]
     : shape.type === "sphere"
       ? shape.radius
       : shape.halfHeight + shape.radius;
 }
 
-function shapeHalfZ(shape: ColliderShape): number {
-  return shape.type === "aabb" ? shape.halfExtents[2] : shape.radius;
+function shapeHalfZ(shape: ColliderShape, rot?: Quat): number {
+  if (shape.type === "aabb") return shape.halfExtents[2];
+  if (shape.type === "obb2d") {
+    const axes = resolveObb2DYaw(shape, rot, _obbAxesTmp);
+    return Math.abs(axes[1]) * shape.halfExtents[0] + Math.abs(axes[0]) * shape.halfExtents[2];
+  }
+  return shape.radius;
+}
+
+function bodyCircleRadiusXZ(shape: ColliderShape): number {
+  if (shape.type === "sphere" || shape.type === "capsule") return shape.radius;
+  return (shape.halfExtents[0] + shape.halfExtents[2]) * 0.5;
 }
 
 function cloneShape(shape: ColliderShape): ColliderShape {
@@ -187,6 +373,15 @@ function cloneShape(shape: ColliderShape): ColliderShape {
     return {
       type: "aabb",
       halfExtents: [shape.halfExtents[0], shape.halfExtents[1], shape.halfExtents[2]],
+    };
+  }
+  if (shape.type === "obb2d") {
+    return {
+      type: "obb2d",
+      halfExtents: [shape.halfExtents[0], shape.halfExtents[1], shape.halfExtents[2]],
+      yaw: shape.yaw,
+      cosYaw: shape.cosYaw,
+      sinYaw: shape.sinYaw,
     };
   }
   if (shape.type === "sphere") {
@@ -357,6 +552,199 @@ function testOverlap(a: PhysicsBody, b: PhysicsBody): { normal: Vec3; penetratio
     return clamp((minY + maxY) * 0.5, Math.max(segMin, minY), Math.min(segMax, maxY));
   };
 
+  // Sphere or Capsule vs OBB2D
+  const testSphereObb2D = (
+    spPos: Vec3,
+    r: number,
+    boxPos: Vec3,
+    he: Vec3,
+    cosY: number,
+    sinY: number,
+  ): { normal: Vec3; penetration: number; point: Vec3 } | null => {
+    const dx = spPos[0] - boxPos[0];
+    const dy = spPos[1] - boxPos[1];
+    const dz = spPos[2] - boxPos[2];
+    const lx = dx * cosY - dz * sinY;
+    const lz = dx * sinY + dz * cosY;
+    const clx = clamp(lx, -he[0], he[0]);
+    const cly = clamp(dy, -he[1], he[1]);
+    const clz = clamp(lz, -he[2], he[2]);
+    const dlx = lx - clx;
+    const dly = dy - cly;
+    const dlz = lz - clz;
+    const d2 = dlx * dlx + dly * dly + dlz * dlz;
+    if (d2 >= r * r) return null;
+    const px = boxPos[0] + clx * cosY + clz * sinY;
+    const py = boxPos[1] + cly;
+    const pz = boxPos[2] - clx * sinY + clz * cosY;
+    if (d2 > 1e-10) {
+      const d = Math.sqrt(d2);
+      const nlx = dlx / d;
+      const nly = dly / d;
+      const nlz = dlz / d;
+      return {
+        normal: [nlx * cosY + nlz * sinY, nly, -nlx * sinY + nlz * cosY],
+        penetration: r - d,
+        point: [px, py, pz],
+      };
+    }
+    const penX = he[0] - Math.abs(lx);
+    const penY = he[1] - Math.abs(dy);
+    const penZ = he[2] - Math.abs(lz);
+    if (penY <= penX && penY <= penZ) {
+      const sy = dy >= 0 ? 1 : -1;
+      return { normal: [0, sy, 0], penetration: penY + r, point: [px, boxPos[1] + sy * he[1], pz] };
+    }
+    if (penX <= penZ) {
+      const sx = lx >= 0 ? 1 : -1;
+      const fx = sx * he[0];
+      return {
+        normal: [sx * cosY, 0, -sx * sinY],
+        penetration: penX + r,
+        point: [boxPos[0] + fx * cosY + clz * sinY, py, boxPos[2] - fx * sinY + clz * cosY],
+      };
+    }
+    const sz = lz >= 0 ? 1 : -1;
+    const fz = sz * he[2];
+    return {
+      normal: [sz * sinY, 0, sz * cosY],
+      penetration: penZ + r,
+      point: [boxPos[0] + clx * cosY + fz * sinY, py, boxPos[2] - clx * sinY + fz * cosY],
+    };
+  };
+
+  // OBB2D vs OBB2D (and OBB2D vs AABB) via 4-axis 2D SAT + Y-interval overlap
+  const testObb2DObb2D = (
+    posA: Vec3,
+    heA: Vec3,
+    cA: number,
+    sA: number,
+    posB: Vec3,
+    heB: Vec3,
+    cB: number,
+    sB: number,
+  ): { normal: Vec3; penetration: number; point: Vec3 } | null => {
+    const dy = posA[1] - posB[1];
+    const oy = heA[1] + heB[1] - Math.abs(dy);
+    if (oy <= 0) return null;
+
+    const dx = posA[0] - posB[0];
+    const dz = posA[2] - posB[2];
+
+    const dotUU = Math.abs(cA * cB + sA * sB);
+    const dotUV = Math.abs(cA * sB - sA * cB);
+
+    let bestPen = Infinity;
+    let bestNx = 1;
+    let bestNz = 0;
+    let bestRb = 0;
+
+    // Axis 0: A local +X = (cA, -sA)
+    {
+      const dist = dx * cA - dz * sA;
+      const rA = heA[0];
+      const rB = dotUU * heB[0] + dotUV * heB[2];
+      const ov = rA + rB - Math.abs(dist);
+      if (ov <= 0) return null;
+      if (ov < bestPen) {
+        const sign = dist >= 0 ? 1 : -1;
+        bestPen = ov;
+        bestNx = cA * sign;
+        bestNz = -sA * sign;
+        bestRb = rB;
+      }
+    }
+
+    // Axis 1: A local +Z = (sA, cA)
+    {
+      const dist = dx * sA + dz * cA;
+      const rA = heA[2];
+      const rB = dotUV * heB[0] + dotUU * heB[2];
+      const ov = rA + rB - Math.abs(dist);
+      if (ov <= 0) return null;
+      if (ov < bestPen) {
+        const sign = dist >= 0 ? 1 : -1;
+        bestPen = ov;
+        bestNx = sA * sign;
+        bestNz = cA * sign;
+        bestRb = rB;
+      }
+    }
+
+    // Axis 2: B local +X = (cB, -sB)
+    {
+      const dist = dx * cB - dz * sB;
+      const rA = dotUU * heA[0] + dotUV * heA[2];
+      const rB = heB[0];
+      const ov = rA + rB - Math.abs(dist);
+      if (ov <= 0) return null;
+      if (ov < bestPen) {
+        const sign = dist >= 0 ? 1 : -1;
+        bestPen = ov;
+        bestNx = cB * sign;
+        bestNz = -sB * sign;
+        bestRb = rB;
+      }
+    }
+
+    // Axis 3: B local +Z = (sB, cB)
+    {
+      const dist = dx * sB + dz * cB;
+      const rA = dotUV * heA[0] + dotUU * heA[2];
+      const rB = heB[2];
+      const ov = rA + rB - Math.abs(dist);
+      if (ov <= 0) return null;
+      if (ov < bestPen) {
+        const sign = dist >= 0 ? 1 : -1;
+        bestPen = ov;
+        bestNx = sB * sign;
+        bestNz = cB * sign;
+        bestRb = rB;
+      }
+    }
+
+    if (oy <= bestPen) {
+      const sy = dy >= 0 ? 1 : -1;
+      return {
+        normal: [0, sy, 0],
+        penetration: oy,
+        point: [posA[0], posB[1] + sy * heB[1], posA[2]],
+      };
+    }
+
+    const cy = clamp(posA[1], posB[1] - heB[1], posB[1] + heB[1]);
+    return {
+      normal: [bestNx, 0, bestNz],
+      penetration: bestPen,
+      point: [posB[0] + bestNx * bestRb, cy, posB[2] + bestNz * bestRb],
+    };
+  };
+
+  if ((sa.type === "obb2d" || sa.type === "aabb") && (sb.type === "obb2d" || sb.type === "aabb")) {
+    const axesA = sa.type === "obb2d" ? resolveObb2DYaw(sa, a.rot, _obbAxesA) : ((_obbAxesA[0] = 1), (_obbAxesA[1] = 0), _obbAxesA);
+    const axesB = sb.type === "obb2d" ? resolveObb2DYaw(sb, b.rot, _obbAxesB) : ((_obbAxesB[0] = 1), (_obbAxesB[1] = 0), _obbAxesB);
+    return testObb2DObb2D(a.pos, sa.halfExtents, axesA[0], axesA[1], b.pos, sb.halfExtents, axesB[0], axesB[1]);
+  }
+
+  if ((sa.type === "sphere" || sa.type === "capsule") && sb.type === "obb2d") {
+    const axesB = resolveObb2DYaw(sb, b.rot, _obbAxesB);
+    const sy =
+      sa.type === "capsule"
+        ? capsuleClosestY(a.pos, sa.halfHeight, b.pos[1] - sb.halfExtents[1], b.pos[1] + sb.halfExtents[1])
+        : a.pos[1];
+    return testSphereObb2D([a.pos[0], sy, a.pos[2]], sa.radius, b.pos, sb.halfExtents, axesB[0], axesB[1]);
+  }
+  if (sa.type === "obb2d" && (sb.type === "sphere" || sb.type === "capsule")) {
+    const axesA = resolveObb2DYaw(sa, a.rot, _obbAxesA);
+    const sy =
+      sb.type === "capsule"
+        ? capsuleClosestY(b.pos, sb.halfHeight, a.pos[1] - sa.halfExtents[1], a.pos[1] + sa.halfExtents[1])
+        : b.pos[1];
+    const hit = testSphereObb2D([b.pos[0], sy, b.pos[2]], sb.radius, a.pos, sa.halfExtents, axesA[0], axesA[1]);
+    if (!hit) return null;
+    return { normal: [-hit.normal[0], -hit.normal[1], -hit.normal[2]], penetration: hit.penetration, point: hit.point };
+  }
+
   if ((sa.type === "sphere" || sa.type === "capsule") && sb.type === "aabb") {
     const sy =
       sa.type === "capsule"
@@ -384,7 +772,9 @@ function testOverlap(a: PhysicsBody, b: PhysicsBody): { normal: Vec3; penetratio
   const dx = a.pos[0] - b.pos[0];
   const dy = ay - by;
   const dz = a.pos[2] - b.pos[2];
-  const rSum = (sa.type === "aabb" ? 0 : sa.radius) + (sb.type === "aabb" ? 0 : sb.radius);
+  const rSum =
+    (sa.type === "sphere" || sa.type === "capsule" ? sa.radius : 0) +
+    (sb.type === "sphere" || sb.type === "capsule" ? sb.radius : 0);
   const d2 = dx * dx + dy * dy + dz * dz;
   if (d2 >= rSum * rSum) return null;
   const d = Math.sqrt(d2);
@@ -624,6 +1014,100 @@ function intersectRayCapsuleScalar(
   return bestT;
 }
 
+/** Exact analytical ray-vs-rotated-OBB2D slab intersection returning t in [0, maxT], or -1 on miss. */
+function intersectRayObb2DScalar(
+  rox: number,
+  roy: number,
+  roz: number,
+  rdx: number,
+  rdy: number,
+  rdz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  hx: number,
+  hy: number,
+  hz: number,
+  cosY: number,
+  sinY: number,
+  maxT: number,
+  allowInside: boolean,
+): number {
+  const dx = rox - cx;
+  const dz = roz - cz;
+  const lrox = dx * cosY - dz * sinY;
+  const lroy = roy - cy;
+  const lroz = dx * sinY + dz * cosY;
+  const lrdx = rdx * cosY - rdz * sinY;
+  const lrdz = rdx * sinY + rdz * cosY;
+  const t = intersectRayAabbScalar(
+    lrox, lroy, lroz,
+    lrdx, rdy, lrdz,
+    -hx, -hy, -hz,
+    hx, hy, hz,
+    maxT,
+    allowInside,
+  );
+  if (t < 0) return -1;
+  const wx = _hitNx * cosY + _hitNz * sinY;
+  const wz = -_hitNx * sinY + _hitNz * cosY;
+  _hitNx = wx;
+  _hitNz = wz;
+  return t;
+}
+
+/** Exact 2D ray-vs-rotated-OBB slab intersection in XZ returning t in [0, maxT], or -1 on miss. */
+function intersectRay2DObbScalar(
+  ox: number,
+  oz: number,
+  rx: number,
+  rz: number,
+  cx: number,
+  cz: number,
+  hx: number,
+  hz: number,
+  cosY: number,
+  sinY: number,
+  maxT: number,
+): number {
+  const dx = ox - cx;
+  const dz = oz - cz;
+  const lox = dx * cosY - dz * sinY;
+  const loz = dx * sinY + dz * cosY;
+  const lrx = rx * cosY - rz * sinY;
+  const lrz = rx * sinY + rz * cosY;
+
+  let tMin = 0;
+  let tMax = maxT;
+  if (Math.abs(lrx) < 1e-8) {
+    if (lox < -hx || lox > hx) return -1;
+  } else {
+    const inv = 1 / lrx;
+    let t1 = (-hx - lox) * inv;
+    let t2 = (hx - lox) * inv;
+    if (t1 > t2) {
+      const tmp = t1; t1 = t2; t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+  if (Math.abs(lrz) < 1e-8) {
+    if (loz < -hz || loz > hz) return -1;
+  } else {
+    const inv = 1 / lrz;
+    let t1 = (-hz - loz) * inv;
+    let t2 = (hz - loz) * inv;
+    if (t1 > t2) {
+      const tmp = t1; t1 = t2; t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+  return tMin;
+}
+
 /** Exact analytical unit-ray vs PhysicsBody collider intersection returning distance in [0, maxT], or -1 on miss. */
 function intersectRayBodyScalar(
   rox: number,
@@ -643,6 +1127,18 @@ function intersectRayBodyScalar(
       ux, uy, uz,
       b.pos[0] - he[0], b.pos[1] - he[1], b.pos[2] - he[2],
       b.pos[0] + he[0], b.pos[1] + he[1], b.pos[2] + he[2],
+      maxT,
+      true,
+    );
+  }
+  if (s.type === "obb2d") {
+    const axes = resolveObb2DYaw(s, b.rot, _obbAxesTmp);
+    return intersectRayObb2DScalar(
+      rox, roy, roz,
+      ux, uy, uz,
+      b.pos[0], b.pos[1], b.pos[2],
+      s.halfExtents[0], s.halfExtents[1], s.halfExtents[2],
+      axes[0], axes[1],
       maxT,
       true,
     );
@@ -683,12 +1179,338 @@ function testSphereBodyOverlap(
     const dz = cz - qz;
     return dx * dx + dy * dy + dz * dz <= radius * radius;
   }
+  if (s.type === "obb2d") {
+    const axes = resolveObb2DYaw(s, b.rot, _obbAxesTmp);
+    const he = s.halfExtents;
+    const dx0 = cx - b.pos[0];
+    const dz0 = cz - b.pos[2];
+    const lx = dx0 * axes[0] - dz0 * axes[1];
+    const ly = cy - b.pos[1];
+    const lz = dx0 * axes[1] + dz0 * axes[0];
+    const dlx = lx - clamp(lx, -he[0], he[0]);
+    const dly = ly - clamp(ly, -he[1], he[1]);
+    const dlz = lz - clamp(lz, -he[2], he[2]);
+    return dlx * dlx + dly * dly + dlz * dlz <= radius * radius;
+  }
   const qy = clamp(cy, b.pos[1] - s.halfHeight, b.pos[1] + s.halfHeight);
   const dx = cx - b.pos[0];
   const dy = cy - qy;
   const dz = cz - b.pos[2];
   const rSum = radius + s.radius;
   return dx * dx + dy * dy + dz * dz <= rSum * rSum;
+}
+
+// Module-level scratch for zero-GC 2D XZ circle-vs-body depenetration
+let _c2dNx = 0;
+let _c2dNz = 0;
+let _c2dPen = 0;
+
+/** Exact 2D XZ circle-vs-body depenetration MTV (normal points from body -> circle). */
+function testCircle2DBodyScalar(cx: number, cz: number, radius: number, b: PhysicsBody): boolean {
+  const s = b.shape;
+  if (s.type === "sphere" || s.type === "capsule") {
+    const dx = cx - b.pos[0];
+    const dz = cz - b.pos[2];
+    const rSum = radius + s.radius;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= rSum * rSum) return false;
+    if (d2 > 1e-10) {
+      const d = Math.sqrt(d2);
+      _c2dNx = dx / d;
+      _c2dNz = dz / d;
+      _c2dPen = rSum - d;
+    } else {
+      _c2dNx = 1;
+      _c2dNz = 0;
+      _c2dPen = rSum;
+    }
+    return true;
+  }
+  if (s.type === "aabb") {
+    const hx = s.halfExtents[0];
+    const hz = s.halfExtents[2];
+    const qx = clamp(cx, b.pos[0] - hx, b.pos[0] + hx);
+    const qz = clamp(cz, b.pos[2] - hz, b.pos[2] + hz);
+    const dx = cx - qx;
+    const dz = cz - qz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= radius * radius) return false;
+    if (d2 > 1e-10) {
+      const d = Math.sqrt(d2);
+      _c2dNx = dx / d;
+      _c2dNz = dz / d;
+      _c2dPen = radius - d;
+    } else {
+      const px = hx - Math.abs(cx - b.pos[0]);
+      const pz = hz - Math.abs(cz - b.pos[2]);
+      if (px <= pz) {
+        _c2dNx = cx >= b.pos[0] ? 1 : -1;
+        _c2dNz = 0;
+        _c2dPen = px + radius;
+      } else {
+        _c2dNx = 0;
+        _c2dNz = cz >= b.pos[2] ? 1 : -1;
+        _c2dPen = pz + radius;
+      }
+    }
+    return true;
+  }
+  // obb2d
+  const axes = resolveObb2DYaw(s, b.rot, _obbAxesTmp);
+  const c = axes[0];
+  const sn = axes[1];
+  const hx = s.halfExtents[0];
+  const hz = s.halfExtents[2];
+  const dx = cx - b.pos[0];
+  const dz = cz - b.pos[2];
+  const lx = dx * c - dz * sn;
+  const lz = dx * sn + dz * c;
+  const clx = clamp(lx, -hx, hx);
+  const clz = clamp(lz, -hz, hz);
+  const dlx = lx - clx;
+  const dlz = lz - clz;
+  const d2 = dlx * dlx + dlz * dlz;
+  if (d2 >= radius * radius) return false;
+  if (d2 > 1e-10) {
+    const d = Math.sqrt(d2);
+    const nlx = dlx / d;
+    const nlz = dlz / d;
+    _c2dNx = nlx * c + nlz * sn;
+    _c2dNz = -nlx * sn + nlz * c;
+    _c2dPen = radius - d;
+  } else {
+    const px = hx - Math.abs(lx);
+    const pz = hz - Math.abs(lz);
+    if (px <= pz) {
+      const sx = lx >= 0 ? 1 : -1;
+      _c2dNx = sx * c;
+      _c2dNz = -sx * sn;
+      _c2dPen = px + radius;
+    } else {
+      const sz = lz >= 0 ? 1 : -1;
+      _c2dNx = sz * sn;
+      _c2dNz = sz * c;
+      _c2dPen = pz + radius;
+    }
+  }
+  return true;
+}
+
+/** Exact 2D sector-vs-circle test in XZ. */
+function testSectorCircle2D(
+  ox: number,
+  oz: number,
+  fx: number,
+  fz: number,
+  radius: number,
+  halfAngle: number,
+  cosHalf: number,
+  r1x: number,
+  r1z: number,
+  r2x: number,
+  r2z: number,
+  cx: number,
+  cz: number,
+  r: number,
+  hitY: number,
+): { distance: number; angleRad: number; closestPoint: Vec3 } | null {
+  const dx = cx - ox;
+  const dz = cz - oz;
+  const d2 = dx * dx + dz * dz;
+  const maxR = radius + r;
+  if (d2 > maxR * maxR + 1e-9) return null;
+
+  const d = Math.sqrt(d2);
+  if (d <= r + 1e-8) {
+    return { distance: 0, angleRad: 0, closestPoint: [ox, hitY, oz] };
+  }
+
+  const invD = 1 / d;
+  const cosC = clamp((dx * fx + dz * fz) * invD, -1, 1);
+  if (halfAngle >= Math.PI - 1e-6 || cosC >= cosHalf - 1e-7) {
+    const dist = Math.max(0, d - r);
+    return {
+      distance: dist,
+      angleRad: Math.acos(cosC),
+      closestPoint: [ox + dx * invD * dist, hitY, oz + dz * invD * dist],
+    };
+  }
+
+  // Circle center is outside angular cone: test intersection with both sector boundary segments [0, radius]
+  let bestT = Infinity;
+  let bestRx = 0;
+  let bestRz = 0;
+
+  for (let side = 0; side < 2; side++) {
+    const rx = side === 0 ? r1x : r2x;
+    const rz = side === 0 ? r1z : r2z;
+    const proj = clamp(dx * rx + dz * rz, 0, radius);
+    const ex = dx - rx * proj;
+    const ez = dz - rz * proj;
+    if (ex * ex + ez * ez <= r * r + 1e-7) {
+      const b = dx * rx + dz * rz;
+      const c = d2 - r * r;
+      const disc = Math.max(0, b * b - c);
+      const tHit = clamp(b - Math.sqrt(disc), 0, radius);
+      if (tHit < bestT) {
+        bestT = tHit;
+        bestRx = rx;
+        bestRz = rz;
+      }
+    }
+  }
+
+  if (bestT <= radius + 1e-6) {
+    return {
+      distance: bestT,
+      angleRad: halfAngle,
+      closestPoint: [ox + bestRx * bestT, hitY, oz + bestRz * bestT],
+    };
+  }
+  return null;
+}
+
+/** Exact 2D sector-vs-rotated-OBB test in XZ (closest point, boundary rays, corners, and edge-arc crossings). */
+function testSectorObb2D(
+  ox: number,
+  oz: number,
+  fx: number,
+  fz: number,
+  radius: number,
+  halfAngle: number,
+  cosHalf: number,
+  r1x: number,
+  r1z: number,
+  r2x: number,
+  r2z: number,
+  cx: number,
+  cz: number,
+  hx: number,
+  hz: number,
+  cosY: number,
+  sinY: number,
+  hitY: number,
+): { distance: number; angleRad: number; closestPoint: Vec3 } | null {
+  // 1. Closest point on OBB to sector origin
+  const dox = ox - cx;
+  const doz = oz - cz;
+  const lox = dox * cosY - doz * sinY;
+  const loz = dox * sinY + doz * cosY;
+  const clx = clamp(lox, -hx, hx);
+  const clz = clamp(loz, -hz, hz);
+  const px = cx + clx * cosY + clz * sinY;
+  const pz = cz - clx * sinY + clz * cosY;
+  const dpx = px - ox;
+  const dpz = pz - oz;
+  const minD2 = dpx * dpx + dpz * dpz;
+  const r2 = radius * radius;
+  if (minD2 > r2 + 1e-9) return null;
+  if (minD2 <= 1e-10) {
+    return { distance: 0, angleRad: 0, closestPoint: [ox, hitY, oz] };
+  }
+
+  const minD = Math.sqrt(minD2);
+  const cosP = clamp((dpx * fx + dpz * fz) / minD, -1, 1);
+  if (halfAngle >= Math.PI - 1e-6 || cosP >= cosHalf - 1e-7) {
+    return {
+      distance: minD,
+      angleRad: Math.acos(cosP),
+      closestPoint: [px, hitY, pz],
+    };
+  }
+
+  // 2. Closest point lies outside angular cone: check boundary ray intersections, corners, and edge/arc crossings
+  let bestDist = Infinity;
+  let bestX = 0;
+  let bestZ = 0;
+  let bestAngle = 0;
+
+  const considerPoint = (qx: number, qz: number): void => {
+    const dx = qx - ox;
+    const dz = qz - oz;
+    const d2 = dx * dx + dz * dz;
+    if (d2 > r2 + 1e-6) return;
+    const d = Math.sqrt(d2);
+    const cosA = d > 1e-8 ? clamp((dx * fx + dz * fz) / d, -1, 1) : 1;
+    if (cosA < cosHalf - 1e-6) return;
+    if (d < bestDist) {
+      bestDist = d;
+      bestX = qx;
+      bestZ = qz;
+      bestAngle = d > 1e-8 ? Math.acos(cosA) : 0;
+    }
+  };
+
+  // Sector boundary rays vs OBB
+  const t1 = intersectRay2DObbScalar(ox, oz, r1x, r1z, cx, cz, hx, hz, cosY, sinY, radius);
+  if (t1 >= 0 && t1 <= radius + 1e-6 && t1 < bestDist) {
+    bestDist = t1;
+    bestX = ox + r1x * t1;
+    bestZ = oz + r1z * t1;
+    bestAngle = halfAngle;
+  }
+  const t2 = intersectRay2DObbScalar(ox, oz, r2x, r2z, cx, cz, hx, hz, cosY, sinY, radius);
+  if (t2 >= 0 && t2 <= radius + 1e-6 && t2 < bestDist) {
+    bestDist = t2;
+    bestX = ox + r2x * t2;
+    bestZ = oz + r2z * t2;
+    bestAngle = halfAngle;
+  }
+
+  // 4 OBB corners & 4 edges vs sector cone + outer arc
+  const ux = cosY * hx;
+  const uz = -sinY * hx;
+  const vx = sinY * hz;
+  const vz = cosY * hz;
+
+  const c0x = cx - ux - vx;
+  const c0z = cz - uz - vz;
+  const c1x = cx + ux - vx;
+  const c1z = cz + uz - vz;
+  const c2x = cx + ux + vx;
+  const c2z = cz + uz + vz;
+  const c3x = cx - ux + vx;
+  const c3z = cz - uz + vz;
+
+  considerPoint(c0x, c0z);
+  considerPoint(c1x, c1z);
+  considerPoint(c2x, c2z);
+  considerPoint(c3x, c3z);
+
+  const testEdge = (ax: number, az: number, bx: number, bz: number): void => {
+    const sax = ax - ox;
+    const saz = az - oz;
+    const ex = bx - ax;
+    const ez = bz - az;
+    const ea = ex * ex + ez * ez;
+    if (ea < 1e-12) return;
+    const eb = sax * ex + saz * ez;
+    const tc = clamp(-eb / ea, 0, 1);
+    considerPoint(ax + ex * tc, az + ez * tc);
+    const ec = sax * sax + saz * saz - r2;
+    const disc = eb * eb - ea * ec;
+    if (disc >= 0) {
+      const sq = Math.sqrt(disc);
+      const tA = (-eb - sq) / ea;
+      if (tA >= 0 && tA <= 1) considerPoint(ax + ex * tA, az + ez * tA);
+      const tB = (-eb + sq) / ea;
+      if (tB >= 0 && tB <= 1) considerPoint(ax + ex * tB, az + ez * tB);
+    }
+  };
+
+  testEdge(c0x, c0z, c1x, c1z);
+  testEdge(c1x, c1z, c2x, c2z);
+  testEdge(c2x, c2z, c3x, c3z);
+  testEdge(c3x, c3z, c0x, c0z);
+
+  if (bestDist <= radius + 1e-6) {
+    return {
+      distance: bestDist,
+      angleRad: bestAngle,
+      closestPoint: [bestX, hitY, bestZ],
+    };
+  }
+  return null;
 }
 
 export class PhysicsWorld {
@@ -727,6 +1549,26 @@ export class PhysicsWorld {
   private candMoveStaticCount = 0;
   private candMoveDyn = new Int32Array(32);
   private candMoveDynCount = 0;
+
+  // Reusable scratch CSR grid & buffers for large-crowd separateCircles (N > 24)
+  private crowdGrid = new CsrAabbGridXZ();
+  private crowdMinX = new Float32Array(32);
+  private crowdMinZ = new Float32Array(32);
+  private crowdMaxX = new Float32Array(32);
+  private crowdMaxZ = new Float32Array(32);
+  private candCrowd = new Int32Array(32);
+  private candCrowdCount = 0;
+  private crowdQueryMinIdx = -1;
+
+  private readonly onCrowdCand = (idx: number): void => {
+    if (idx <= this.crowdQueryMinIdx) return;
+    if (this.candCrowdCount >= this.candCrowd.length) {
+      const next = new Int32Array(this.candCrowd.length * 2);
+      next.set(this.candCrowd);
+      this.candCrowd = next;
+    }
+    this.candCrowd[this.candCrowdCount++] = idx;
+  };
 
   private expiredIds: string[] = [];
   private nextTriggers = new Map<string, TriggerEvent>();
@@ -1031,8 +1873,8 @@ export class PhysicsWorld {
     const maxZ = this.staticMaxZ;
     for (let i = 0; i < count; i++) {
       const b = this.staticBodies[i];
-      const hx = shapeHalfX(b.shape);
-      const hz = shapeHalfZ(b.shape);
+      const hx = shapeHalfX(b.shape, b.rot);
+      const hz = shapeHalfZ(b.shape, b.rot);
       const epsX = Math.max(1e-4, Math.abs(b.pos[0]) * 1e-6);
       const epsZ = Math.max(1e-4, Math.abs(b.pos[2]) * 1e-6);
       minX[i] = b.pos[0] - hx - epsX;
@@ -1059,8 +1901,8 @@ export class PhysicsWorld {
     const maxZ = this.dynMaxZ;
     for (let i = 0; i < count; i++) {
       const b = this.dynamicBodies[i];
-      const hx = shapeHalfX(b.shape);
-      const hz = shapeHalfZ(b.shape);
+      const hx = shapeHalfX(b.shape, b.rot);
+      const hz = shapeHalfZ(b.shape, b.rot);
       const epsX = Math.max(1e-4, Math.abs(b.pos[0]) * 1e-6);
       const epsZ = Math.max(1e-4, Math.abs(b.pos[2]) * 1e-6);
       minX[i] = b.pos[0] - hx - epsX;
@@ -1085,6 +1927,7 @@ export class PhysicsWorld {
     shape: ColliderShape,
     mask = LAYER_ALL,
     ignoreId?: string,
+    rot?: Quat,
   ): SweepHit | null {
     this.ensureStaticGrid();
     this.ensureDynamicGrid();
@@ -1095,9 +1938,17 @@ export class PhysicsWorld {
     const rdx = delta[0];
     const rdy = delta[1];
     const rdz = delta[2];
-    const hx = shapeHalfX(shape);
+    const hx = shapeHalfX(shape, rot);
     const hy = shapeHalfY(shape);
-    const hz = shapeHalfZ(shape);
+    const hz = shapeHalfZ(shape, rot);
+
+    let shapeCos = 1;
+    let shapeSin = 0;
+    if (shape.type === "obb2d") {
+      const ax = resolveObb2DYaw(shape, rot, _obbAxesA);
+      shapeCos = ax[0];
+      shapeSin = ax[1];
+    }
 
     let bestBody: PhysicsBody | null = null;
     let bestT = 2;
@@ -1108,17 +1959,50 @@ export class PhysicsWorld {
     const testCandidate = (other: PhysicsBody): void => {
       if (other.id === ignoreId || other.kind === "sensor") return;
       if ((other.layer & mask) === 0) return;
-      const ohx = shapeHalfX(other.shape) + hx;
-      const ohy = shapeHalfY(other.shape) + hy;
-      const ohz = shapeHalfZ(other.shape) + hz;
-      const t = intersectRayAabbScalar(
-        rox, roy, roz,
-        rdx, rdy, rdz,
-        other.pos[0] - ohx, other.pos[1] - ohy, other.pos[2] - ohz,
-        other.pos[0] + ohx, other.pos[1] + ohy, other.pos[2] + ohz,
-        1,
-        false,
-      );
+
+      let t: number;
+      if (other.shape.type === "obb2d") {
+        const oAxes = resolveObb2DYaw(other.shape, other.rot, _obbAxesB);
+        const oc = oAxes[0];
+        const os = oAxes[1];
+        let expX: number;
+        let expZ: number;
+        if (shape.type === "sphere" || shape.type === "capsule") {
+          expX = shape.radius;
+          expZ = shape.radius;
+        } else if (shape.type === "aabb") {
+          expX = Math.abs(oc) * shape.halfExtents[0] + Math.abs(os) * shape.halfExtents[2];
+          expZ = Math.abs(os) * shape.halfExtents[0] + Math.abs(oc) * shape.halfExtents[2];
+        } else {
+          const dUU = Math.abs(oc * shapeCos + os * shapeSin);
+          const dUV = Math.abs(oc * shapeSin - os * shapeCos);
+          expX = dUU * shape.halfExtents[0] + dUV * shape.halfExtents[2];
+          expZ = dUV * shape.halfExtents[0] + dUU * shape.halfExtents[2];
+        }
+        t = intersectRayObb2DScalar(
+          rox, roy, roz,
+          rdx, rdy, rdz,
+          other.pos[0], other.pos[1], other.pos[2],
+          other.shape.halfExtents[0] + expX,
+          other.shape.halfExtents[1] + hy,
+          other.shape.halfExtents[2] + expZ,
+          oc, os,
+          1,
+          false,
+        );
+      } else {
+        const ohx = shapeHalfX(other.shape, other.rot) + hx;
+        const ohy = shapeHalfY(other.shape) + hy;
+        const ohz = shapeHalfZ(other.shape, other.rot) + hz;
+        t = intersectRayAabbScalar(
+          rox, roy, roz,
+          rdx, rdy, rdz,
+          other.pos[0] - ohx, other.pos[1] - ohy, other.pos[2] - ohz,
+          other.pos[0] + ohx, other.pos[1] + ohy, other.pos[2] + ohz,
+          1,
+          false,
+        );
+      }
       if (t >= 0 && (t < bestT || (t === bestT && (!bestBody || other.id < bestBody.id)))) {
         bestT = t;
         bestBody = other;
@@ -1298,6 +2182,484 @@ export class PhysicsWorld {
     return out;
   }
 
+  /**
+   * CSR-accelerated melee/cone sector query in XZ with exact sector-vs-circle and sector-vs-rotated-OBB testing.
+   * Returns hits sorted by `distance` ascending (deterministic tie-break by `body.id`).
+   */
+  querySector(query: SectorQuery): SectorHit[] {
+    if (query.radius <= 0 || query.halfAngleRad < 0) return [];
+    const includeStatic = query.includeStatic !== false;
+    if (includeStatic) this.ensureStaticGrid();
+    this.ensureDynamicGrid();
+
+    const ox = query.origin[0];
+    const oy = query.origin[1];
+    const oz = query.origin[2];
+    const dirLen = Math.hypot(query.dirXZ[0], query.dirXZ[1]);
+    const fx = dirLen > 1e-8 ? query.dirXZ[0] / dirLen : 0;
+    const fz = dirLen > 1e-8 ? query.dirXZ[1] / dirLen : -1;
+    const radius = query.radius;
+    const halfAngle = clamp(query.halfAngleRad, 0, Math.PI);
+    const cosHalf = Math.cos(halfAngle);
+    const sinHalf = Math.sin(halfAngle);
+    const r1x = fx * cosHalf - fz * sinHalf;
+    const r1z = fx * sinHalf + fz * cosHalf;
+    const r2x = fx * cosHalf + fz * sinHalf;
+    const r2z = -fx * sinHalf + fz * cosHalf;
+
+    const mask = query.mask ?? LAYER_ALL;
+    const ignoreId = query.ignoreId;
+    const hasY = query.yRange !== undefined;
+    const yMin = hasY ? Math.min(query.yRange![0], query.yRange![1]) : -Infinity;
+    const yMax = hasY ? Math.max(query.yRange![0], query.yRange![1]) : Infinity;
+
+    const hits: SectorHit[] = [];
+
+    const testCandidate = (other: PhysicsBody): void => {
+      if (other.id === ignoreId || other.kind === "sensor") return;
+      if ((other.layer & mask) === 0) return;
+
+      const bHy = shapeHalfY(other.shape);
+      const bMinY = other.pos[1] - bHy;
+      const bMaxY = other.pos[1] + bHy;
+      if (hasY && (bMaxY < yMin || bMinY > yMax)) return;
+      const hitY = clamp(oy, bMinY, bMaxY);
+
+      const s = other.shape;
+      let res: { distance: number; angleRad: number; closestPoint: Vec3 } | null;
+      if (s.type === "sphere" || s.type === "capsule") {
+        res = testSectorCircle2D(
+          ox, oz, fx, fz, radius, halfAngle, cosHalf,
+          r1x, r1z, r2x, r2z,
+          other.pos[0], other.pos[2], s.radius, hitY,
+        );
+      } else if (s.type === "aabb") {
+        res = testSectorObb2D(
+          ox, oz, fx, fz, radius, halfAngle, cosHalf,
+          r1x, r1z, r2x, r2z,
+          other.pos[0], other.pos[2], s.halfExtents[0], s.halfExtents[2],
+          1, 0, hitY,
+        );
+      } else {
+        const axes = resolveObb2DYaw(s, other.rot, _obbAxesTmp);
+        res = testSectorObb2D(
+          ox, oz, fx, fz, radius, halfAngle, cosHalf,
+          r1x, r1z, r2x, r2z,
+          other.pos[0], other.pos[2], s.halfExtents[0], s.halfExtents[2],
+          axes[0], axes[1], hitY,
+        );
+      }
+
+      if (res) {
+        hits.push({
+          body: other,
+          distance: res.distance,
+          angleRad: res.angleRad,
+          closestPoint: res.closestPoint,
+        });
+      }
+    };
+
+    const pad = radius + 1e-4;
+    if (includeStatic && this.staticBodies.length > 0) {
+      this.staticGrid.forEachInAabb(ox - pad, oz - pad, ox + pad, oz + pad, (idx) => {
+        testCandidate(this.staticBodies[idx]);
+      });
+    }
+    if (this.dynamicBodies.length > 0) {
+      this.dynamicGrid.forEachInAabb(ox - pad, oz - pad, ox + pad, oz + pad, (idx) => {
+        testCandidate(this.dynamicBodies[idx]);
+      });
+    }
+
+    if (hits.length > 1) {
+      hits.sort((a, b) => {
+        if (a.distance !== b.distance) return a.distance - b.distance;
+        return a.body.id < b.body.id ? -1 : a.body.id > b.body.id ? 1 : 0;
+      });
+    }
+    return hits;
+  }
+
+  private pushOutInternal(
+    pos: Vec3,
+    radius: number,
+    yRange: [number, number] | undefined,
+    mask: number,
+    ignoreId: string | undefined,
+    staticOnly: boolean,
+  ): PushOutResult {
+    const safeR = Math.max(1e-4, radius);
+    this.ensureStaticGrid();
+    if (!staticOnly) this.ensureDynamicGrid();
+
+    const hasY = yRange !== undefined;
+    const yMin = hasY ? Math.min(yRange![0], yRange![1]) : -Infinity;
+    const yMax = hasY ? Math.max(yRange![0], yRange![1]) : Infinity;
+
+    let cx = pos[0];
+    const cy = pos[1];
+    let cz = pos[2];
+    let pushed = false;
+    let maxPen = 0;
+
+    for (let iter = 0; iter < 6; iter++) {
+      let iterMaxPen = 0;
+      const pad = safeR + 1e-3;
+
+      if (this.staticBodies.length > 0) {
+        this.candMoveStaticCount = 0;
+        this.staticGrid.forEachInAabb(cx - pad, cz - pad, cx + pad, cz + pad, this.onMoveStaticCand);
+        const sCount = sortAndDedupInt32(this.candMoveStatic, this.candMoveStaticCount);
+        for (let k = 0; k < sCount; k++) {
+          const other = this.staticBodies[this.candMoveStatic[k]];
+          if (other.id === ignoreId || other.kind === "sensor" || (other.layer & mask) === 0) continue;
+          if (hasY) {
+            const oHy = shapeHalfY(other.shape);
+            if (other.pos[1] + oHy < yMin || other.pos[1] - oHy > yMax) continue;
+          }
+          if (testCircle2DBodyScalar(cx, cz, safeR, other) && _c2dPen > 1e-6) {
+            cx += _c2dNx * _c2dPen;
+            cz += _c2dNz * _c2dPen;
+            pushed = true;
+            if (_c2dPen > iterMaxPen) iterMaxPen = _c2dPen;
+            if (_c2dPen > maxPen) maxPen = _c2dPen;
+          }
+        }
+      }
+
+      if (!staticOnly && this.dynamicBodies.length > 0) {
+        this.candMoveDynCount = 0;
+        this.dynamicGrid.forEachInAabb(cx - pad, cz - pad, cx + pad, cz + pad, this.onMoveDynCand);
+        const dCount = sortAndDedupInt32(this.candMoveDyn, this.candMoveDynCount);
+        for (let k = 0; k < dCount; k++) {
+          const other = this.dynamicBodies[this.candMoveDyn[k]];
+          if (other.id === ignoreId || other.kind === "sensor" || (other.layer & mask) === 0) continue;
+          if (hasY) {
+            const oHy = shapeHalfY(other.shape);
+            if (other.pos[1] + oHy < yMin || other.pos[1] - oHy > yMax) continue;
+          }
+          if (testCircle2DBodyScalar(cx, cz, safeR, other) && _c2dPen > 1e-6) {
+            cx += _c2dNx * _c2dPen;
+            cz += _c2dNz * _c2dPen;
+            pushed = true;
+            if (_c2dPen > iterMaxPen) iterMaxPen = _c2dPen;
+            if (_c2dPen > maxPen) maxPen = _c2dPen;
+          }
+        }
+      }
+
+      if (iterMaxPen <= 1e-5) break;
+    }
+
+    const netDisp = Math.hypot(cx - pos[0], cz - pos[2]);
+    return {
+      pos: [cx, cy, cz],
+      pushed,
+      depth: pushed ? Math.max(netDisp, maxPen) : 0,
+    };
+  }
+
+  /** Iteratively depenetrate a 2D XZ circle at `pos` out of overlapping solid colliders via CSR grids. */
+  pushOut(
+    pos: Vec3,
+    radius: number,
+    yRange?: [number, number],
+    mask = LAYER_ALL,
+    ignoreId?: string,
+  ): PushOutResult {
+    return this.pushOutInternal(pos, radius, yRange, mask, ignoreId, false);
+  }
+
+  /**
+   * Wedge-safe sub-stepped 2D XZ character circle movement with iterative wall projection.
+   * Sub-steps long moves (<= radius * 0.45) and prevents tunneling through acute wall wedges.
+   */
+  moveCircle2D(
+    bodyId: string,
+    deltaXZ: [number, number],
+    opts: MoveCircle2DOptions = {},
+  ): MoveCircle2DResult {
+    const body = this.bodies.get(bodyId);
+    if (!body) {
+      return { pos: [0, 0, 0], collided: false, hits: [] };
+    }
+
+    this.ensureStaticGrid();
+    this.ensureDynamicGrid();
+
+    const radius = Math.max(
+      1e-3,
+      opts.radius ??
+        (body.shape.type === "sphere" || body.shape.type === "capsule"
+          ? body.shape.radius
+          : Math.min(body.shape.halfExtents[0], body.shape.halfExtents[2])),
+    );
+    const mask = opts.mask ?? body.mask;
+    const maxSlideIters = Math.max(1, Math.floor(opts.maxSlideIters ?? 4));
+    const maxStep = Math.max(1e-3, opts.stepSize ?? radius * 0.45);
+    const filterY = opts.clampY !== false;
+    const hy = shapeHalfY(body.shape);
+    const yMin = body.pos[1] - hy;
+    const yMax = body.pos[1] + hy;
+
+    const measureMaxPen = (px: number, pz: number): number => {
+      let worst = 0;
+      const pad = radius + 1e-3;
+      if (this.staticBodies.length > 0) {
+        this.candMoveStaticCount = 0;
+        this.staticGrid.forEachInAabb(px - pad, pz - pad, px + pad, pz + pad, this.onMoveStaticCand);
+        const sCount = sortAndDedupInt32(this.candMoveStatic, this.candMoveStaticCount);
+        for (let k = 0; k < sCount; k++) {
+          const other = this.staticBodies[this.candMoveStatic[k]];
+          if (other.id === bodyId || other.kind === "sensor" || (other.layer & mask) === 0) continue;
+          if (filterY) {
+            const oHy = shapeHalfY(other.shape);
+            if (other.pos[1] + oHy < yMin || other.pos[1] - oHy > yMax) continue;
+          }
+          if (testCircle2DBodyScalar(px, pz, radius, other) && _c2dPen > worst) worst = _c2dPen;
+        }
+      }
+      if (this.dynamicBodies.length > 1) {
+        this.candMoveDynCount = 0;
+        this.dynamicGrid.forEachInAabb(px - pad, pz - pad, px + pad, pz + pad, this.onMoveDynCand);
+        const dCount = sortAndDedupInt32(this.candMoveDyn, this.candMoveDynCount);
+        for (let k = 0; k < dCount; k++) {
+          const other = this.dynamicBodies[this.candMoveDyn[k]];
+          if (other.id === bodyId || other.kind === "sensor" || (other.layer & mask) === 0) continue;
+          if (filterY) {
+            const oHy = shapeHalfY(other.shape);
+            if (other.pos[1] + oHy < yMin || other.pos[1] - oHy > yMax) continue;
+          }
+          if (testCircle2DBodyScalar(px, pz, radius, other) && _c2dPen > worst) worst = _c2dPen;
+        }
+      }
+      return worst;
+    };
+
+    let curX = body.pos[0];
+    let curZ = body.pos[2];
+    const totalDx = deltaXZ[0];
+    const totalDz = deltaXZ[1];
+    const totalDist = Math.hypot(totalDx, totalDz);
+    const subSteps = totalDist > 1e-7 ? Math.max(1, Math.ceil(totalDist / maxStep)) : 1;
+    const stepDx = totalDx / subSteps;
+    const stepDz = totalDz / subSteps;
+
+    let collided = false;
+    const hitMap = new Map<string, PhysicsBody>();
+
+    for (let s = 0; s < subSteps; s++) {
+      const prevX = curX;
+      const prevZ = curZ;
+      const prevPen = measureMaxPen(prevX, prevZ);
+
+      curX += stepDx;
+      curZ += stepDz;
+
+      for (let iter = 0; iter < maxSlideIters; iter++) {
+        let iterMaxPen = 0;
+        const pad = radius + 1e-3;
+
+        if (this.staticBodies.length > 0) {
+          this.candMoveStaticCount = 0;
+          this.staticGrid.forEachInAabb(curX - pad, curZ - pad, curX + pad, curZ + pad, this.onMoveStaticCand);
+          const sCount = sortAndDedupInt32(this.candMoveStatic, this.candMoveStaticCount);
+          for (let k = 0; k < sCount; k++) {
+            const other = this.staticBodies[this.candMoveStatic[k]];
+            if (other.id === bodyId || other.kind === "sensor" || (other.layer & mask) === 0) continue;
+            if (filterY) {
+              const oHy = shapeHalfY(other.shape);
+              if (other.pos[1] + oHy < yMin || other.pos[1] - oHy > yMax) continue;
+            }
+            if (testCircle2DBodyScalar(curX, curZ, radius, other) && _c2dPen > 1e-6) {
+              curX += _c2dNx * _c2dPen;
+              curZ += _c2dNz * _c2dPen;
+              collided = true;
+              if (!hitMap.has(other.id)) hitMap.set(other.id, other);
+              if (_c2dPen > iterMaxPen) iterMaxPen = _c2dPen;
+            }
+          }
+        }
+
+        if (this.dynamicBodies.length > 1) {
+          this.candMoveDynCount = 0;
+          this.dynamicGrid.forEachInAabb(curX - pad, curZ - pad, curX + pad, curZ + pad, this.onMoveDynCand);
+          const dCount = sortAndDedupInt32(this.candMoveDyn, this.candMoveDynCount);
+          for (let k = 0; k < dCount; k++) {
+            const other = this.dynamicBodies[this.candMoveDyn[k]];
+            if (other.id === bodyId || other.kind === "sensor" || (other.layer & mask) === 0) continue;
+            if (filterY) {
+              const oHy = shapeHalfY(other.shape);
+              if (other.pos[1] + oHy < yMin || other.pos[1] - oHy > yMax) continue;
+            }
+            if (testCircle2DBodyScalar(curX, curZ, radius, other) && _c2dPen > 1e-6) {
+              curX += _c2dNx * _c2dPen;
+              curZ += _c2dNz * _c2dPen;
+              collided = true;
+              if (!hitMap.has(other.id)) hitMap.set(other.id, other);
+              if (_c2dPen > iterMaxPen) iterMaxPen = _c2dPen;
+            }
+          }
+        }
+
+        if (iterMaxPen <= 1e-5) break;
+      }
+
+      // Acute-wedge anti-tunneling guard: if residual penetration worsens into a too-narrow corner, hold last clean pos
+      const endPen = measureMaxPen(curX, curZ);
+      if (endPen > Math.max(1e-3, prevPen + 1e-4)) {
+        curX = prevX;
+        curZ = prevZ;
+        break;
+      }
+    }
+
+    body.pos[0] = curX;
+    body.pos[2] = curZ;
+    if (body.kind === "static") {
+      this.staticDirty = true;
+    } else {
+      this.dynamicGridDirty = true;
+    }
+
+    return {
+      pos: [body.pos[0], body.pos[1], body.pos[2]],
+      collided,
+      hits: Array.from(hitMap.values()),
+    };
+  }
+
+  /**
+   * Hybrid crowd circle separation:
+   *  - Direct O(N^2) loop for N <= 24
+   *  - CSR spatial grid broadphase for N > 24
+   * Optionally projects separated actors back out of static walls via pushOut so crowds never shove into geometry.
+   */
+  separateCircles(
+    bodyIds: readonly string[],
+    iterations = 2,
+    projectWalls = true,
+  ): void {
+    const active: PhysicsBody[] = [];
+    const radii: number[] = [];
+    for (let i = 0; i < bodyIds.length; i++) {
+      const b = this.bodies.get(bodyIds[i]);
+      if (!b) continue;
+      active.push(b);
+      radii.push(Math.max(1e-3, bodyCircleRadiusXZ(b.shape)));
+    }
+    const n = active.length;
+    if (n === 0) return;
+
+    const iters = Math.max(1, Math.floor(iterations));
+
+    const separatePair = (i: number, j: number): void => {
+      const a = active[i];
+      const b = active[j];
+      if (a.kind === "static" && b.kind === "static") return;
+      const dx = b.pos[0] - a.pos[0];
+      const dz = b.pos[2] - a.pos[2];
+      const minDist = radii[i] + radii[j];
+      const d2 = dx * dx + dz * dz;
+      if (d2 >= minDist * minDist) return;
+
+      let nx: number;
+      let nz: number;
+      let overlap: number;
+      if (d2 > 1e-10) {
+        const d = Math.sqrt(d2);
+        nx = dx / d;
+        nz = dz / d;
+        overlap = minDist - d;
+      } else {
+        nx = a.id < b.id ? 1 : -1;
+        nz = 0;
+        overlap = minDist;
+      }
+
+      if (a.kind === "static") {
+        b.pos[0] += nx * overlap;
+        b.pos[2] += nz * overlap;
+      } else if (b.kind === "static") {
+        a.pos[0] -= nx * overlap;
+        a.pos[2] -= nz * overlap;
+      } else {
+        const half = overlap * 0.5;
+        a.pos[0] -= nx * half;
+        a.pos[2] -= nz * half;
+        b.pos[0] += nx * half;
+        b.pos[2] += nz * half;
+      }
+    };
+
+    if (n > 24 && this.crowdMinX.length < n) {
+      let cap = this.crowdMinX.length;
+      while (cap < n) cap *= 2;
+      this.crowdMinX = new Float32Array(cap);
+      this.crowdMinZ = new Float32Array(cap);
+      this.crowdMaxX = new Float32Array(cap);
+      this.crowdMaxZ = new Float32Array(cap);
+    }
+
+    for (let iter = 0; iter < iters; iter++) {
+      if (n <= 24) {
+        for (let i = 0; i < n; i++) {
+          for (let j = i + 1; j < n; j++) {
+            separatePair(i, j);
+          }
+        }
+      } else {
+        const minX = this.crowdMinX;
+        const minZ = this.crowdMinZ;
+        const maxX = this.crowdMaxX;
+        const maxZ = this.crowdMaxZ;
+        let maxR = 0.5;
+        for (let i = 0; i < n; i++) {
+          const b = active[i];
+          const r = radii[i];
+          if (r > maxR) maxR = r;
+          minX[i] = b.pos[0] - r;
+          minZ[i] = b.pos[2] - r;
+          maxX[i] = b.pos[0] + r;
+          maxZ[i] = b.pos[2] + r;
+        }
+        this.crowdGrid.rebuild(minX, minZ, maxX, maxZ, n, Math.max(1, maxR * 3));
+        for (let i = 0; i < n; i++) {
+          this.candCrowdCount = 0;
+          this.crowdQueryMinIdx = i;
+          this.crowdGrid.forEachInAabb(minX[i], minZ[i], maxX[i], maxZ[i], this.onCrowdCand);
+          const cCount = sortAndDedupInt32(this.candCrowd, this.candCrowdCount);
+          for (let k = 0; k < cCount; k++) {
+            separatePair(i, this.candCrowd[k]);
+          }
+        }
+      }
+
+      if (projectWalls && this.staticBodies.length > 0) {
+        for (let i = 0; i < n; i++) {
+          const b = active[i];
+          if (b.kind === "static") continue;
+          const hy = shapeHalfY(b.shape);
+          const res = this.pushOutInternal(
+            b.pos,
+            radii[i],
+            [b.pos[1] - hy, b.pos[1] + hy],
+            b.mask,
+            b.id,
+            true,
+          );
+          if (res.pushed) {
+            b.pos[0] = res.pos[0];
+            b.pos[2] = res.pos[2];
+          }
+        }
+      }
+    }
+
+    this.dynamicGridDirty = true;
+  }
+
   private sampleGround(x: number, z: number, world?: SceneWorld): number | null {
     let g = this.groundY;
     if (this.useTerrain && world?.doc.terrain.enabled) {
@@ -1334,9 +2696,9 @@ export class PhysicsWorld {
     const maxSlopeCos = Math.cos(((opts.maxSlopeDeg ?? 46) * Math.PI) / 180);
     const stepHeight = Math.max(0, opts.stepHeight ?? 0.65);
     const wasGrounded = body.onFloor;
-    const hx = shapeHalfX(body.shape);
+    const hx = shapeHalfX(body.shape, body.rot);
     const hy = shapeHalfY(body.shape);
-    const hz = shapeHalfZ(body.shape);
+    const hz = shapeHalfZ(body.shape, body.rot);
 
     let vx = velocity[0];
     let vy = velocity[1];
@@ -1354,7 +2716,7 @@ export class PhysicsWorld {
 
     for (let iter = 0; iter < 4; iter++) {
       if (Math.hypot(remX, remY, remZ) < 1e-6) break;
-      const hit = this.sweepShape(body.pos, [remX, remY, remZ], body.shape, body.mask, body.id);
+      const hit = this.sweepShape(body.pos, [remX, remY, remZ], body.shape, body.mask, body.id, body.rot);
       if (!hit) {
         body.pos[0] += remX;
         body.pos[1] += remY;
@@ -1376,7 +2738,7 @@ export class PhysicsWorld {
         const climb = obstacleTop - feetY;
         if (climb > 0.01 && climb <= stepHeight + 0.02) {
           const testPos: Vec3 = [body.pos[0], body.pos[1] + climb + 0.02, body.pos[2]];
-          const clearStep = this.sweepShape(testPos, [remX, 0, remZ], body.shape, body.mask, body.id);
+          const clearStep = this.sweepShape(testPos, [remX, 0, remZ], body.shape, body.mask, body.id, body.rot);
           if (!clearStep) {
             body.pos[0] = testPos[0] + remX;
             body.pos[1] = testPos[1];
@@ -1607,7 +2969,7 @@ export class PhysicsWorld {
       const dz = b.vel[2] * safeDt;
 
       if (b.ccd && Math.hypot(dx, dy, dz) > 1e-4) {
-        const hit = this.sweepShape(b.pos, [dx, dy, dz], b.shape, b.mask, b.id);
+        const hit = this.sweepShape(b.pos, [dx, dy, dz], b.shape, b.mask, b.id, b.rot);
         if (hit) {
           const tSafe = Math.max(0, hit.t - 1e-3);
           b.pos[0] += dx * tSafe;
@@ -1698,8 +3060,8 @@ export class PhysicsWorld {
     for (let i = 0; i < dynCount; i++) {
       const a = this.dynamicBodies[i];
       if (!a) continue;
-      const hx = shapeHalfX(a.shape);
-      const hz = shapeHalfZ(a.shape);
+      const hx = shapeHalfX(a.shape, a.rot);
+      const hz = shapeHalfZ(a.shape, a.rot);
       const minX = a.pos[0] - hx;
       const maxX = a.pos[0] + hx;
       const minZ = a.pos[2] - hz;

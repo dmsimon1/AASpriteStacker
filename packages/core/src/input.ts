@@ -7,6 +7,7 @@
  */
 
 import type { VirtualStickState } from "./mobile.js";
+import type { CameraState } from "./types.js";
 
 export type InputBinding =
   | { kind: "key"; code: string }
@@ -114,8 +115,34 @@ export interface PointerSnapshot {
   buttons: number;
 }
 
+export interface InputStepOptions {
+  /** Decay active input buffer timers this step (set false during hit-stop to preserve buffered presses). */
+  decayBuffers?: boolean;
+}
+
+export interface MenuDirectionOptions {
+  /** Analog activation threshold in (0, 1] (default 0.6). */
+  activate?: number;
+  /** Analog hysteresis release threshold in [0, activate] (default 0.3). */
+  release?: number;
+  left?: string;
+  right?: string;
+  up?: string;
+  down?: string;
+}
+
+interface MenuNavAxisState {
+  sx: -1 | 0 | 1;
+  sy: -1 | 0 | 1;
+  lastSeq: number;
+  outX: -1 | 0 | 1;
+  outY: -1 | 0 | 1;
+}
+
 export class InputManager {
   private bindings = new Map<string, InputBinding[]>();
+  private cachedBindingKeys: string[] = [];
+  private bindingKeysDirty = true;
   private keysDown = new Set<string>();
   private mouseButtonsDown = new Set<number>();
   private injectedValues = new Map<string, number>();
@@ -129,6 +156,9 @@ export class InputManager {
   private latchedPress = new Set<string>();
   private bufferRemaining = new Map<string, number>();
   private coyoteRemaining = new Map<string, number>();
+  private scratchPads: Gamepad[] = [];
+  private stepSeq = 0;
+  private menuNavStates = new Map<string, MenuNavAxisState>();
 
   private pointer: PointerSnapshot = { x: 0, y: 0, deltaX: 0, deltaY: 0, wheelDelta: 0, buttons: 0 };
   private pendingDeltaX = 0;
@@ -307,6 +337,7 @@ export class InputManager {
       existing.push(binding);
       this.bindings.set(w.action, existing);
     }
+    this.bindingKeysDirty = true;
     w.resolve(binding);
   }
 
@@ -325,6 +356,17 @@ export class InputManager {
   /** Replace or define bindings for an action. */
   setBindings(action: string, bindings: InputBinding[]): void {
     this.bindings.set(action, bindings.map((b) => ({ ...b })));
+    this.bindingKeysDirty = true;
+  }
+
+  /** Remove bindings for a single action, or clear all bindings when action is omitted. */
+  clearBindings(action?: string): void {
+    if (action === undefined) {
+      this.bindings.clear();
+    } else {
+      this.bindings.delete(action);
+    }
+    this.bindingKeysDirty = true;
   }
 
   getBindings(action: string): InputBinding[] {
@@ -387,9 +429,10 @@ export class InputManager {
   }
 
   private pollGamepads(): Gamepad[] {
-    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return [];
+    const active = this.scratchPads;
+    active.length = 0;
+    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return active;
     const raw = navigator.getGamepads();
-    const active: Gamepad[] = [];
     for (let i = 0; i < raw.length; i++) {
       const gp = raw[i];
       if (gp && gp.connected) active.push(gp);
@@ -408,17 +451,76 @@ export class InputManager {
     return (comp / mag) * scaled;
   }
 
+  private ensureBindingKeys(): string[] {
+    if (this.bindingKeysDirty) {
+      this.cachedBindingKeys.length = 0;
+      for (const k of this.bindings.keys()) {
+        this.cachedBindingKeys.push(k);
+      }
+      this.bindingKeysDirty = false;
+    }
+    return this.cachedBindingKeys;
+  }
+
+  private evaluateAction(action: string, pads: readonly Gamepad[]): void {
+    let maxVal = this.injectedValues.get(action) ?? 0;
+    const list = this.bindings.get(action);
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i];
+        if (b.kind === "key") {
+          if (this.keysDown.has(b.code)) maxVal = Math.max(maxVal, 1);
+        } else if (b.kind === "mouse") {
+          if (this.mouseButtonsDown.has(b.button)) maxVal = Math.max(maxVal, 1);
+        } else if (b.kind === "touchButton") {
+          if (this.touchState?.buttons?.[b.action]) maxVal = Math.max(maxVal, 1);
+          if (b.action === "thrust" && this.touchState?.thrust) maxVal = Math.max(maxVal, 1);
+        } else if (b.kind === "touchAxis" && this.touchState) {
+          const raw = b.axis === "x" ? this.touchState.steerX : this.touchState.steerY;
+          const v = raw * b.sign;
+          if (v > 0) maxVal = Math.max(maxVal, Math.min(1, v));
+        } else if (b.kind === "gamepadButton") {
+          for (let p = 0; p < pads.length; p++) {
+            const gp = pads[p];
+            if (b.pad !== undefined && gp.index !== b.pad) continue;
+            const btn = gp.buttons[b.index];
+            if (btn) maxVal = Math.max(maxVal, btn.pressed ? Math.max(1, btn.value) : btn.value);
+          }
+        } else if (b.kind === "gamepadAxis") {
+          const dz = b.deadzone ?? this.defaultDeadzone;
+          for (let p = 0; p < pads.length; p++) {
+            const gp = pads[p];
+            if (b.pad !== undefined && gp.index !== b.pad) continue;
+            const v = this.readGamepadAxisRadial(gp, b.index, dz) * b.sign;
+            if (v > 0) maxVal = Math.max(maxVal, Math.min(1, v));
+          }
+        }
+      }
+    }
+
+    if (this.latchedPress.has(action) && maxVal < 0.5) {
+      maxVal = 1;
+    }
+    this.curValues.set(action, maxVal);
+    if (maxVal >= 0.5) {
+      this.curHeld.add(action);
+    }
+  }
+
   /**
    * Advance one fixed simulation step: polls gamepads, latches 120Hz tap edges,
-   * and updates input buffer & coyote timers.
+   * and updates input buffer & coyote timers (with zero per-tick Set allocations).
    */
-  step(dt: number): void {
+  step(dt: number, opts?: InputStepOptions): void {
     const safeDt = Math.max(0, dt);
+    const decayBuffers = opts?.decayBuffers !== false;
+    this.stepSeq += 1;
     const pads = this.pollGamepads();
 
     // Check gamepad rebind if waiting
     if (this.rebindWaiter && pads.length > 0) {
-      for (const gp of pads) {
+      for (let p = 0; p < pads.length; p++) {
+        const gp = pads[p];
         for (let bi = 0; bi < gp.buttons.length; bi++) {
           if (gp.buttons[bi]?.pressed) {
             this.finishRebind({ kind: "gamepadButton", index: bi, pad: gp.index });
@@ -429,11 +531,13 @@ export class InputManager {
       }
     }
 
-    // Decay active buffers & coyote timers
-    for (const [k, rem] of this.bufferRemaining.entries()) {
-      const next = rem - safeDt;
-      if (next <= 0) this.bufferRemaining.delete(k);
-      else this.bufferRemaining.set(k, next);
+    // Decay active buffers (frozen when decayBuffers === false, e.g. hit-stop) & coyote timers
+    if (decayBuffers) {
+      for (const [k, rem] of this.bufferRemaining.entries()) {
+        const next = rem - safeDt;
+        if (next <= 0) this.bufferRemaining.delete(k);
+        else this.bufferRemaining.set(k, next);
+      }
     }
     for (const [k, rem] of this.coyoteRemaining.entries()) {
       const next = rem - safeDt;
@@ -446,49 +550,18 @@ export class InputManager {
     this.curHeld.clear();
     this.curValues.clear();
 
-    const allActions = new Set<string>(this.bindings.keys());
-    for (const a of this.injectedValues.keys()) allActions.add(a);
-    for (const a of this.latchedPress) allActions.add(a);
-
-    for (const action of allActions) {
-      let maxVal = this.injectedValues.get(action) ?? 0;
-      const list = this.bindings.get(action);
-      if (list) {
-        for (const b of list) {
-          if (b.kind === "key") {
-            if (this.keysDown.has(b.code)) maxVal = Math.max(maxVal, 1);
-          } else if (b.kind === "mouse") {
-            if (this.mouseButtonsDown.has(b.button)) maxVal = Math.max(maxVal, 1);
-          } else if (b.kind === "touchButton") {
-            if (this.touchState?.buttons?.[b.action]) maxVal = Math.max(maxVal, 1);
-            if (b.action === "thrust" && this.touchState?.thrust) maxVal = Math.max(maxVal, 1);
-          } else if (b.kind === "touchAxis" && this.touchState) {
-            const raw = b.axis === "x" ? this.touchState.steerX : this.touchState.steerY;
-            const v = raw * b.sign;
-            if (v > 0) maxVal = Math.max(maxVal, Math.min(1, v));
-          } else if (b.kind === "gamepadButton") {
-            for (const gp of pads) {
-              if (b.pad !== undefined && gp.index !== b.pad) continue;
-              const btn = gp.buttons[b.index];
-              if (btn) maxVal = Math.max(maxVal, btn.pressed ? Math.max(1, btn.value) : btn.value);
-            }
-          } else if (b.kind === "gamepadAxis") {
-            const dz = b.deadzone ?? this.defaultDeadzone;
-            for (const gp of pads) {
-              if (b.pad !== undefined && gp.index !== b.pad) continue;
-              const v = this.readGamepadAxisRadial(gp, b.index, dz) * b.sign;
-              if (v > 0) maxVal = Math.max(maxVal, Math.min(1, v));
-            }
-          }
-        }
+    const keys = this.ensureBindingKeys();
+    for (let i = 0; i < keys.length; i++) {
+      this.evaluateAction(keys[i], pads);
+    }
+    if (this.injectedValues.size > 0) {
+      for (const a of this.injectedValues.keys()) {
+        if (!this.bindings.has(a)) this.evaluateAction(a, pads);
       }
-
-      if (this.latchedPress.has(action) && maxVal < 0.5) {
-        maxVal = 1;
-      }
-      this.curValues.set(action, maxVal);
-      if (maxVal >= 0.5) {
-        this.curHeld.add(action);
+    }
+    if (this.latchedPress.size > 0) {
+      for (const a of this.latchedPress) {
+        if (!this.bindings.has(a) && !this.injectedValues.has(a)) this.evaluateAction(a, pads);
       }
     }
 
@@ -547,18 +620,176 @@ export class InputManager {
   }
 
   /**
+   * Project radial-clamped 2D movement input onto the horizontal world XZ ground plane
+   * relative to the camera view (right-handed Y-up: +X right, +Y up, -Z forward).
+   */
+  vector2WorldXZ(
+    cam: CameraState,
+    left = "left",
+    right = "right",
+    up = "up",
+    down = "down",
+  ): [number, number] {
+    const [ix, iy] = this.vector2(left, right, up, down);
+    if (ix === 0 && iy === 0) return [0, 0];
+
+    let fx = cam.target[0] - cam.pos[0];
+    let fz = cam.target[2] - cam.pos[2];
+    const fLen = Math.hypot(fx, fz);
+    if (fLen > 1e-6) {
+      fx /= fLen;
+      fz /= fLen;
+    } else if (cam.mode === "oblique" && cam.obliqueYawDeg !== undefined) {
+      const yawRad = (cam.obliqueYawDeg * Math.PI) / 180;
+      fx = -Math.sin(yawRad);
+      fz = -Math.cos(yawRad);
+    } else {
+      fx = 0;
+      fz = -1;
+    }
+
+    // Horizontal right = forward x up([0,1,0]) = [-fz, fx]
+    const rx = -fz;
+    const rz = fx;
+    // vector2 y is (down - up), so pressing up (-1) moves along +forward
+    const fwdIn = -iy;
+    let wx = rx * ix + fx * fwdIn;
+    let wz = rz * ix + fz * fwdIn;
+    const len = Math.hypot(wx, wz);
+    if (len > 1) {
+      wx /= len;
+      wz /= len;
+    }
+    return [wx === 0 ? 0 : wx, wz === 0 ? 0 : wz];
+  }
+
+  /**
+   * Discrete [-1|0|1, -1|0|1] menu navigation helper with analog-stick Schmitt-trigger hysteresis.
+   * Fires cleanly on digital key/dpad edges and analog threshold crossings; waits until magnitude
+   * drops <= release before re-arming the same direction.
+   */
+  menuDirection(opts: MenuDirectionOptions = {}): [number, number] {
+    const activate = Math.max(0.05, Math.min(1, opts.activate ?? 0.6));
+    const release = Math.max(0, Math.min(activate, opts.release ?? 0.3));
+    const left = opts.left ?? "left";
+    const right = opts.right ?? "right";
+    const up = opts.up ?? "up";
+    const down = opts.down ?? "down";
+    const key = `${left}|${right}|${up}|${down}`;
+
+    let st = this.menuNavStates.get(key);
+    if (!st) {
+      st = { sx: 0, sy: 0, lastSeq: -1, outX: 0, outY: 0 };
+      this.menuNavStates.set(key, st);
+    }
+    if (st.lastSeq === this.stepSeq) {
+      return [st.outX, st.outY];
+    }
+
+    const ax = this.axis(left, right);
+    const ay = this.axis(up, down);
+
+    let outX: -1 | 0 | 1 = 0;
+    if (st.sx === 0) {
+      if (ax >= activate) {
+        st.sx = 1;
+        outX = 1;
+      } else if (ax <= -activate) {
+        st.sx = -1;
+        outX = -1;
+      }
+    } else if (st.sx === 1) {
+      if (ax <= -activate) {
+        st.sx = -1;
+        outX = -1;
+      } else if (ax <= release) {
+        st.sx = 0;
+      }
+    } else {
+      if (ax >= activate) {
+        st.sx = 1;
+        outX = 1;
+      } else if (ax >= -release) {
+        st.sx = 0;
+      }
+    }
+
+    let outY: -1 | 0 | 1 = 0;
+    if (st.sy === 0) {
+      if (ay >= activate) {
+        st.sy = 1;
+        outY = 1;
+      } else if (ay <= -activate) {
+        st.sy = -1;
+        outY = -1;
+      }
+    } else if (st.sy === 1) {
+      if (ay <= -activate) {
+        st.sy = -1;
+        outY = -1;
+      } else if (ay <= release) {
+        st.sy = 0;
+      }
+    } else {
+      if (ay >= activate) {
+        st.sy = 1;
+        outY = 1;
+      } else if (ay >= -release) {
+        st.sy = 0;
+      }
+    }
+
+    st.outX = outX;
+    st.outY = outY;
+    st.lastSeq = this.stepSeq;
+    return [outX, outY];
+  }
+
+  /**
    * Input buffer query: returns true if `action` was pressed within the last `windowSec` seconds
    * (up to 0.5s). Call `consumeBuffer(action)` once the buffered move executes (e.g. jump on landing).
    */
   buffer(action: string, windowSec = 0.14): boolean {
     const rem = this.bufferRemaining.get(action);
-    if (rem === undefined) return false;
+    if (rem === undefined || rem <= 0) return false;
     const elapsed = 0.5 - rem;
     return elapsed <= windowSec + 1e-6;
   }
 
   consumeBuffer(action: string): void {
     this.bufferRemaining.delete(action);
+  }
+
+  /** Clear active input buffers for all listed actions. */
+  consumeBuffers(actions: readonly string[]): void {
+    for (let i = 0; i < actions.length; i++) {
+      this.bufferRemaining.delete(actions[i]);
+    }
+  }
+
+  /**
+   * Check `actions` in priority order; returns the first action currently buffered
+   * (within `windowSec` if provided, or any active buffer timer > 0) and consumes it.
+   * When `clearGroup !== false`, also clears all other listed actions to prevent misfires.
+   */
+  consumeFirstBuffered(
+    actions: readonly string[],
+    windowSec?: number,
+    clearGroup = true,
+  ): string | null {
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i];
+      const rem = this.bufferRemaining.get(action);
+      if (rem === undefined || rem <= 0) continue;
+      if (windowSec !== undefined && 0.5 - rem > windowSec + 1e-6) continue;
+      if (clearGroup !== false) {
+        this.consumeBuffers(actions);
+      } else {
+        this.bufferRemaining.delete(action);
+      }
+      return action;
+    }
+    return null;
   }
 
   /** Refresh a named coyote-time window (e.g. call each step while player is grounded). */

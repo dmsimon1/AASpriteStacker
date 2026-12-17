@@ -221,9 +221,18 @@ export interface FixedLoopOptions {
   maxFrameDt?: number;
 }
 
+export interface FixedLoopSnapshot {
+  tick: number;
+  accumulator: number;
+  timeScale: number;
+  paused: boolean;
+  hitStopTicks: number;
+  frozenTicks: number;
+}
+
 /**
  * Exact integer-tick fixed-timestep simulation clock with render interpolation alpha,
- * pause/step debugging, timeScale, and resimulation flag for netcode/replay rollback.
+ * pause/step debugging, hit-stop freeze counters, timeScale, and resimulation flag for netcode/replay rollback.
  */
 export class FixedLoop {
   public readonly fixedDt: number;
@@ -233,6 +242,8 @@ export class FixedLoop {
   public timeScale = 1.0;
   public paused = false;
   public isResimulating = false;
+  public hitStopTicks = 0;
+  public frozenTicks = 0;
   private accumulator = 0;
 
   constructor(opts: FixedLoopOptions = {}) {
@@ -254,6 +265,46 @@ export class FixedLoop {
   reset(tick = 0): void {
     this.tick = Math.max(0, Math.floor(tick));
     this.accumulator = 0;
+    this.hitStopTicks = 0;
+    this.frozenTicks = 0;
+  }
+
+  /** Peak-latch deterministic hit-stop freeze frames without shortening an active stronger freeze. */
+  freezeSim(ticks: number): void {
+    const n = Math.max(0, Math.floor(ticks));
+    if (n > this.hitStopTicks) {
+      this.hitStopTicks = n;
+    }
+  }
+
+  /** Consume one pending hit-stop tick (returns true if simulation should stay frozen on this step). */
+  consumeHitStopTick(): boolean {
+    if (this.hitStopTicks > 0) {
+      this.hitStopTicks -= 1;
+      this.frozenTicks += 1;
+      return true;
+    }
+    return false;
+  }
+
+  snapshot(): FixedLoopSnapshot {
+    return {
+      tick: this.tick,
+      accumulator: this.accumulator,
+      timeScale: this.timeScale,
+      paused: this.paused,
+      hitStopTicks: this.hitStopTicks,
+      frozenTicks: this.frozenTicks,
+    };
+  }
+
+  restore(snap: FixedLoopSnapshot): void {
+    this.tick = Math.max(0, Math.floor(snap.tick));
+    this.accumulator = Math.max(0, snap.accumulator);
+    this.timeScale = snap.timeScale;
+    this.paused = snap.paused;
+    this.hitStopTicks = Math.max(0, Math.floor(snap.hitStopTicks));
+    this.frozenTicks = Math.max(0, Math.floor(snap.frozenTicks));
   }
 
   pause(): void {

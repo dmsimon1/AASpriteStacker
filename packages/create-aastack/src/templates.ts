@@ -149,6 +149,7 @@ function renderPackageJson(opts: {
       preview: "vite preview",
       typecheck: "tsc --noEmit",
       test: "node --test tests/*.test.mjs",
+      "test:pilot": "node tests/pilot.mjs",
     },
     dependencies,
     devDependencies,
@@ -2480,6 +2481,658 @@ test("blank starter headless sim is bit-exact deterministic", () => {
 `;
 }
 
+function renderPilotMjs(template: ScaffoldTemplate | "ejected"): string {
+  const zeroNanHelper = `function checkZeroNaN(app) {
+  for (const e of app.world.doc.entities) {
+    if (!e.pos.every(Number.isFinite) || !e.rot.every(Number.isFinite)) {
+      return { ok: false, detail: \`Non-finite transform on entity "\${e.id}"\` };
+    }
+    const sc = Array.isArray(e.scale) ? e.scale : [e.scale, e.scale, e.scale];
+    if (!sc.every(Number.isFinite)) {
+      return { ok: false, detail: \`Non-finite scale on entity "\${e.id}"\` };
+    }
+  }
+  for (const b of app.physics.listBodies()) {
+    if (!b.pos.every(Number.isFinite) || !b.vel.every(Number.isFinite) || !b.rot.every(Number.isFinite)) {
+      return { ok: false, detail: \`Non-finite physics body "\${b.id}"\` };
+    }
+  }
+  return { ok: true, detail: \`\${app.world.doc.entities.length} entities, \${app.physics.listBodies().length} bodies finite\` };
+}`;
+
+  if (template === "ejected") {
+    return `/**
+ * Deterministic headless GamePilot verification script for the ejected scene.
+ * Run via: npm run test:pilot
+ */
+
+import { readFileSync } from "node:fs";
+import { createGameApp } from "@aastack/kernel";
+import { formatPilotReport, runGamePilot } from "@aastack/kernel/pilot";
+
+const sceneDoc = JSON.parse(
+  readFileSync(new URL("../src/scene.json", import.meta.url), "utf8"),
+);
+
+${zeroNanHelper}
+
+function createPilotApp() {
+  const seed = typeof sceneDoc.seed === "number" ? sceneDoc.seed : 7;
+  const app = createGameApp({
+    seed,
+    headless: true,
+    world: sceneDoc,
+  });
+  app.world.restore(JSON.stringify(sceneDoc));
+  app.use({
+    id: "pilot-camera-pan",
+    onBeforeStep(dt, _tick, a) {
+      const [ix, iy] = a.input.vector2();
+      if (Math.hypot(ix, iy) > 0.05) {
+        const pan = 16 * dt;
+        a.world.doc.camera.pos[0] += ix * pan;
+        a.world.doc.camera.pos[2] += iy * pan;
+        a.world.doc.camera.target[0] += ix * pan;
+        a.world.doc.camera.target[2] += iy * pan;
+      }
+    },
+  });
+  return app;
+}
+
+const pilot = {
+  name: "ejected-scene-pilot",
+  maxTicks: 120,
+  init(app) {
+    return {
+      startCamX: app.world.doc.camera.pos[0],
+      initialEntityCount: app.world.doc.entities.length,
+    };
+  },
+  step(app, ctx) {
+    if (ctx.tick === 0) {
+      ctx.mark("pan-right-start");
+      app.input.injectAction("moveRight", 1);
+    } else if (ctx.tick === 60) {
+      ctx.mark("pan-right-stop");
+      app.input.injectAction("moveRight", 0);
+    }
+  },
+  report(app, state) {
+    const nan = checkZeroNaN(app);
+    const camMoved = Math.abs(app.world.doc.camera.pos[0] - state.startCamX);
+    return [
+      { name: "zeroNaN", pass: nan.ok, detail: nan.detail },
+      {
+        name: "cameraRespondsToInput",
+        pass: camMoved > 5,
+        detail: \`deltaX=\${camMoved.toFixed(2)}\`,
+      },
+      {
+        name: "entityCountPreserved",
+        pass: app.world.doc.entities.length === state.initialEntityCount,
+        detail: \`entities=\${app.world.doc.entities.length}\`,
+      },
+    ];
+  },
+};
+
+const appA = createPilotApp();
+const appB = createPilotApp();
+const runA = runGamePilot(appA, pilot);
+const runB = runGamePilot(appB, pilot);
+appA.dispose();
+appB.dispose();
+
+console.log(formatPilotReport(runA));
+const parity = runA.checksum === runB.checksum;
+console.log(\`\${parity ? "PASS" : "FAIL"} deterministicChecksumParity: runA=0x\${runA.checksum}, runB=0x\${runB.checksum}\`);
+
+if (!runA.ok || !runB.ok || !parity) {
+  process.exit(1);
+}
+`;
+  }
+
+  if (template === "unstack-arcade") {
+    return `/**
+ * Deterministic headless GamePilot verification script for unstack-arcade.
+ * Run via: npm run test:pilot
+ */
+
+import { createVolumeAsset, quatIdentity } from "@aastack/core/sim";
+import {
+  createGameApp,
+  LAYER_DEBRIS,
+  LAYER_PLAYER,
+  LAYER_WORLD,
+  unstackEntity,
+} from "@aastack/kernel";
+import { formatPilotReport, runGamePilot } from "@aastack/kernel/pilot";
+
+${zeroNanHelper}
+
+function createBoxAsset(id, h = 10) {
+  const rgba = new Uint8Array(6 * 6 * h * 4).fill(220);
+  return createVolumeAsset({
+    id,
+    w: 6,
+    l: 6,
+    h,
+    rgba,
+    voxelScale: 0.25,
+    pivot: [3, 3, 0],
+    computeSdf: false,
+  });
+}
+
+function createPilotApp(seed = 1337) {
+  const app = createGameApp({
+    seed,
+    headless: true,
+    world: { seed, terrain: { enabled: false } },
+    physics: { groundY: 0, gravity: [0, -28, 0] },
+  });
+
+  app.world.registerAsset(createBoxAsset("mech", 10));
+  app.world.registerAsset(createBoxAsset("tower", 16));
+  app.world.applyPatch(
+    [
+      {
+        op: "spawn",
+        entity: { id: "player", assetId: "mech", pos: [0, 0, 0], rot: quatIdentity(), scale: 1, tag: "player" },
+      },
+      {
+        op: "spawn",
+        entity: { id: "tower_0", assetId: "tower", pos: [6, 0, 0], rot: quatIdentity(), scale: 1, tag: "destructible" },
+      },
+    ],
+    false,
+  );
+
+  app.physics.addBody({
+    id: "player",
+    entityId: "player",
+    kind: "kinematic",
+    shape: { type: "capsule", radius: 0.9, halfHeight: 0.7 },
+    pos: [0, 1.6, 0],
+    layer: LAYER_PLAYER,
+    mask: LAYER_WORLD,
+  });
+
+  app.physics.addForceField({
+    id: "rotor_wash",
+    kind: "vortex",
+    pos: [4, 5, 0],
+    radius: 12,
+    strength: 32,
+    lift: 4,
+    mask: LAYER_DEBRIS,
+  });
+
+  let unstacked = false;
+  app.use({
+    id: "unstack-pilot-sim",
+    onBeforeStep(dt, _tick, a) {
+      const [ix, iy] = a.input.vector2();
+      const slide = a.physics.moveAndSlide("player", [ix * 10.5, -14, iy * 10.5], dt, {
+        stepHeight: 0.65,
+        world: a.world,
+      });
+      const ent = a.world.getEntity("player");
+      if (ent) {
+        ent.pos = [slide.pos[0], Math.max(0, slide.pos[1] - 1.6), slide.pos[2]];
+      }
+      if (!unstacked && a.input.justPressed("fire")) {
+        unstacked = true;
+        unstackEntity(a.world, a.physics, "tower_0", {
+          slices: 8,
+          burstSpeed: 8,
+          liftSpeed: 9,
+          spinSpeed: 5,
+          lifetime: 0,
+          originalAction: "hide",
+          rng: a.rng.sim,
+        });
+        a.audio.playSynth("unstack");
+      }
+    },
+  });
+
+  return app;
+}
+
+const pilot = {
+  name: "unstack-arcade-pilot",
+  maxTicks: 180,
+  init(app) {
+    const p = app.world.getEntity("player");
+    return { startPos: p ? [...p.pos] : [0, 0, 0] };
+  },
+  step(app, ctx) {
+    if (ctx.tick === 0) {
+      ctx.mark("move-toward-tower");
+      app.input.injectAction("moveRight", 1);
+    } else if (ctx.tick === 24) {
+      app.input.injectAction("moveRight", 0);
+      ctx.mark("trigger-unstack");
+      app.input.injectAction("fire", true);
+    } else if (ctx.tick === 25) {
+      app.input.injectAction("fire", false);
+    }
+  },
+  report(app, state) {
+    const nan = checkZeroNaN(app);
+    const p = app.world.getEntity("player");
+    const moved = p
+      ? Math.hypot(p.pos[0] - state.startPos[0], p.pos[1] - state.startPos[1], p.pos[2] - state.startPos[2])
+      : 0;
+    const slabs = app.world.doc.entities.filter((e) => Array.isArray(e.sliceClip));
+    const audioPlayed = app.audio.getLog().some((e) => e.id === "unstack");
+    return [
+      { name: "zeroNaN", pass: nan.ok, detail: nan.detail },
+      { name: "playerMoved", pass: moved >= 2.5, detail: \`displacement=\${moved.toFixed(2)}\` },
+      { name: "towerUnstackedSlabs", pass: slabs.length === 8, detail: \`slabs=\${slabs.length}\` },
+      { name: "unstackAudioLogged", pass: audioPlayed, detail: \`audioEvents=\${app.audio.getLog().length}\` },
+    ];
+  },
+};
+
+const appA = createPilotApp(1337);
+const appB = createPilotApp(1337);
+const runA = runGamePilot(appA, pilot);
+const runB = runGamePilot(appB, pilot);
+appA.dispose();
+appB.dispose();
+
+console.log(formatPilotReport(runA));
+const parity = runA.checksum === runB.checksum;
+console.log(\`\${parity ? "PASS" : "FAIL"} deterministicChecksumParity: runA=0x\${runA.checksum}, runB=0x\${runB.checksum}\`);
+
+if (!runA.ok || !runB.ok || !parity) {
+  process.exit(1);
+}
+`;
+  }
+
+  if (template === "isometric-rpg") {
+    return `/**
+ * Deterministic headless GamePilot verification script for isometric-rpg.
+ * Run via: npm run test:pilot
+ */
+
+import { quatIdentity } from "@aastack/core/sim";
+import {
+  createGameApp,
+  findPath,
+  LAYER_PLAYER,
+  LAYER_WORLD,
+  NavGrid,
+} from "@aastack/kernel";
+import { formatPilotReport, runGamePilot } from "@aastack/kernel/pilot";
+
+${zeroNanHelper}
+
+function createPilotApp(seed = 2048) {
+  const app = createGameApp({
+    seed,
+    headless: true,
+    world: { seed, terrain: { enabled: false } },
+    physics: { groundY: 0 },
+  });
+
+  app.world.applyPatch(
+    [
+      {
+        op: "spawn",
+        entity: { id: "hero", assetId: "hero", pos: [0, 0, 4.5], rot: quatIdentity(), scale: 1, tag: "player" },
+      },
+    ],
+    false,
+  );
+
+  app.physics.addBody({
+    id: "terrace",
+    kind: "static",
+    shape: { type: "aabb", halfExtents: [2.0, 0.225, 2.0] },
+    pos: [0, 0.225, 0],
+    layer: LAYER_WORLD,
+  });
+
+  app.physics.addBody({
+    id: "hero",
+    entityId: "hero",
+    kind: "kinematic",
+    shape: { type: "capsule", radius: 0.65, halfHeight: 0.65 },
+    pos: [0, 1.3, 4.5],
+    layer: LAYER_PLAYER,
+    mask: LAYER_WORLD,
+  });
+
+  app.use({
+    id: "rpg-pilot-sim",
+    onBeforeStep(dt, _tick, a) {
+      const [ix, iy] = a.input.vector2();
+      const dash = a.input.pressed("jump") ? 1.45 : 1.0;
+      const slide = a.physics.moveAndSlide("hero", [ix * 7.5 * dash, -14, iy * 7.5 * dash], dt, {
+        stepHeight: 0.65,
+        world: a.world,
+      });
+      const hero = a.world.getEntity("hero");
+      if (hero) {
+        hero.pos = [slide.pos[0], Math.max(0, slide.pos[1] - 1.3), slide.pos[2]];
+      }
+    },
+  });
+
+  return app;
+}
+
+const navGrid = new NavGrid({ width: 16, depth: 16, cellSize: 1.5, originX: -12, originZ: -12 });
+navGrid.stampBox(-1.2, -1.2, 1.2, 1.2, true);
+const navPath = findPath(navGrid, [-6, 0, 0], [6, 0, 0], { allowDiagonal: true, smooth: true });
+
+const pilot = {
+  name: "isometric-rpg-pilot",
+  maxTicks: 120,
+  init(app) {
+    const hero = app.world.getEntity("hero");
+    return { startPos: hero ? [...hero.pos] : [0, 0, 0], maxY: 0 };
+  },
+  step(app, ctx, state) {
+    if (ctx.tick === 0) {
+      ctx.mark("advance-north-onto-terrace");
+      app.input.injectAction("moveUp", 1);
+      app.input.injectAction("jump", true);
+    } else if (ctx.tick === 75) {
+      ctx.mark("stop-movement");
+      app.input.injectAction("moveUp", 0);
+      app.input.injectAction("jump", false);
+    }
+    const hero = app.world.getEntity("hero");
+    if (hero && hero.pos[1] > state.maxY) state.maxY = hero.pos[1];
+  },
+  report(app, state) {
+    const nan = checkZeroNaN(app);
+    const hero = app.world.getEntity("hero");
+    const moved = hero
+      ? Math.hypot(hero.pos[0] - state.startPos[0], hero.pos[1] - state.startPos[1], hero.pos[2] - state.startPos[2])
+      : 0;
+    return [
+      { name: "zeroNaN", pass: nan.ok, detail: nan.detail },
+      { name: "heroDisplaced", pass: moved >= 3.0, detail: \`displacement=\${moved.toFixed(2)}\` },
+      { name: "steppedOntoTerrace", pass: state.maxY >= 0.4, detail: \`maxY=\${state.maxY.toFixed(3)}\` },
+      { name: "navPathFound", pass: navPath.length >= 2, detail: \`waypoints=\${navPath.length}\` },
+    ];
+  },
+};
+
+const appA = createPilotApp(2048);
+const appB = createPilotApp(2048);
+const runA = runGamePilot(appA, pilot);
+const runB = runGamePilot(appB, pilot);
+appA.dispose();
+appB.dispose();
+
+console.log(formatPilotReport(runA));
+const parity = runA.checksum === runB.checksum;
+console.log(\`\${parity ? "PASS" : "FAIL"} deterministicChecksumParity: runA=0x\${runA.checksum}, runB=0x\${runB.checksum}\`);
+
+if (!runA.ok || !runB.ok || !parity) {
+  process.exit(1);
+}
+`;
+  }
+
+  if (template === "flight-6dof") {
+    return `/**
+ * Deterministic headless GamePilot verification script for flight-6dof.
+ * Run via: npm run test:pilot
+ */
+
+import {
+  clamp,
+  quatFromAxisAngle,
+  quatIdentity,
+  quatMul,
+  quatNorm,
+  quatRotateVec3,
+  vec3Add,
+  vec3Scale,
+} from "@aastack/core/sim";
+import { createGameApp } from "@aastack/kernel";
+import { formatPilotReport, runGamePilot } from "@aastack/kernel/pilot";
+
+${zeroNanHelper}
+
+function createPilotApp(seed = 4096) {
+  const app = createGameApp({
+    seed,
+    headless: true,
+    world: { seed, terrain: { enabled: true, seed, maxHeight: 16, scale: 0.0085, waveTime: 0, terraceSteps: 6 } },
+    physics: { gravity: [0, 0, 0], groundY: null, useTerrain: true },
+  });
+
+  app.world.applyPatch(
+    [
+      {
+        op: "spawn",
+        entity: { id: "player", assetId: "jet", pos: [0, 24, 0], rot: quatIdentity(), scale: 1, tag: "player" },
+      },
+    ],
+    false,
+  );
+
+  app.use({
+    id: "flight-pilot-sim",
+    onBeforeStep(dt, _tick, a) {
+      const jet = a.world.getEntity("player");
+      if (!jet) return;
+      const [rollInput, pitchInput] = a.input.vector2();
+      const speed = a.input.pressed("jump") ? 42 : 26;
+      const qPitch = quatFromAxisAngle([1, 0, 0], -pitchInput * 1.4 * dt);
+      const qRoll = quatFromAxisAngle([0, 0, 1], -rollInput * 2.0 * dt);
+      jet.rot = quatNorm(quatMul(jet.rot, quatMul(qPitch, qRoll)));
+      const fwd = quatRotateVec3(jet.rot, [0, 0, -1]);
+      const next = vec3Add(jet.pos, vec3Scale(fwd, speed * dt));
+      const floorY = a.world.sampleTerrainHeight(next[0], next[2]) + 3.0;
+      jet.pos = [next[0], clamp(next[1], floorY, 96), next[2]];
+    },
+  });
+
+  return app;
+}
+
+const pilot = {
+  name: "flight-6dof-pilot",
+  maxTicks: 180,
+  init(app) {
+    const jet = app.world.getEntity("player");
+    return { startPos: jet ? [...jet.pos] : [0, 24, 0] };
+  },
+  step(app, ctx) {
+    if (ctx.tick === 0) {
+      ctx.mark("afterburner-climb-and-bank");
+      app.input.injectAction("jump", true);
+      app.input.injectAction("moveRight", 0.5);
+    } else if (ctx.tick === 90) {
+      ctx.mark("level-cruise");
+      app.input.injectAction("moveRight", 0);
+      app.input.injectAction("jump", false);
+    }
+  },
+  report(app, state) {
+    const nan = checkZeroNaN(app);
+    const jet = app.world.getEntity("player");
+    const dist = jet
+      ? Math.hypot(jet.pos[0] - state.startPos[0], jet.pos[1] - state.startPos[1], jet.pos[2] - state.startPos[2])
+      : 0;
+    return [
+      { name: "zeroNaN", pass: nan.ok, detail: nan.detail },
+      { name: "flightDisplacement", pass: dist >= 40, detail: \`distance=\${dist.toFixed(2)}\` },
+      { name: "altitudeInSafeEnvelope", pass: Boolean(jet && jet.pos[1] >= 3 && jet.pos[1] <= 96), detail: \`alt=\${jet ? jet.pos[1].toFixed(2) : "missing"}\` },
+    ];
+  },
+};
+
+const appA = createPilotApp(4096);
+const appB = createPilotApp(4096);
+const runA = runGamePilot(appA, pilot);
+const runB = runGamePilot(appB, pilot);
+appA.dispose();
+appB.dispose();
+
+console.log(formatPilotReport(runA));
+const parity = runA.checksum === runB.checksum;
+console.log(\`\${parity ? "PASS" : "FAIL"} deterministicChecksumParity: runA=0x\${runA.checksum}, runB=0x\${runB.checksum}\`);
+
+if (!runA.ok || !runB.ok || !parity) {
+  process.exit(1);
+}
+`;
+  }
+
+  // blank template
+  return `/**
+ * Deterministic headless GamePilot verification script for blank starter.
+ * Run via: npm run test:pilot
+ */
+
+import { quatFromYawPitchRoll, quatIdentity } from "@aastack/core/sim";
+import { createGameApp } from "@aastack/kernel";
+import { formatPilotReport, runGamePilot } from "@aastack/kernel/pilot";
+
+${zeroNanHelper}
+
+function createPilotApp(seed = 7) {
+  const app = createGameApp({
+    seed,
+    headless: true,
+    world: { seed, terrain: { enabled: false } },
+  });
+
+  app.world.applyPatch(
+    [
+      {
+        op: "spawn",
+        entity: { id: "hero", assetId: "starter_cube", pos: [0, 0, 0], rot: quatIdentity(), scale: 1, tag: "player" },
+      },
+    ],
+    false,
+  );
+
+  let yaw = 0;
+  const pos = [0, 0, 0];
+  app.use({
+    id: "blank-pilot-sim",
+    onBeforeStep(dt, tick, a) {
+      const [ix, iy] = a.input.vector2();
+      const spin = a.input.pressed("jump") ? 3.2 : 0.9;
+      yaw += spin * dt;
+      pos[0] += ix * 6.5 * dt;
+      pos[2] += iy * 6.5 * dt;
+      const hero = a.world.getEntity("hero");
+      if (hero) {
+        const bob = Math.sin(tick * a.loop.fixedDt * 3) * 0.18;
+        hero.pos = [pos[0], Math.max(0, 0.25 + bob), pos[2]];
+        hero.rot = quatFromYawPitchRoll(yaw, 0, 0);
+      }
+    },
+  });
+
+  return app;
+}
+
+const pilot = {
+  name: "blank-starter-pilot",
+  maxTicks: 120,
+  init(app) {
+    const hero = app.world.getEntity("hero");
+    return { startPos: hero ? [...hero.pos] : [0, 0, 0] };
+  },
+  step(app, ctx) {
+    if (ctx.tick === 0) {
+      ctx.mark("move-and-spin-boost");
+      app.input.injectAction("moveRight", 1);
+      app.input.injectAction("jump", true);
+    } else if (ctx.tick === 60) {
+      ctx.mark("coast");
+      app.input.injectAction("moveRight", 0);
+      app.input.injectAction("jump", false);
+    }
+  },
+  report(app, state) {
+    const nan = checkZeroNaN(app);
+    const hero = app.world.getEntity("hero");
+    const moved = hero
+      ? Math.hypot(hero.pos[0] - state.startPos[0], hero.pos[1] - state.startPos[1], hero.pos[2] - state.startPos[2])
+      : 0;
+    return [
+      { name: "zeroNaN", pass: nan.ok, detail: nan.detail },
+      { name: "heroDisplaced", pass: moved >= 3.0, detail: \`displacement=\${moved.toFixed(2)}\` },
+    ];
+  },
+};
+
+const appA = createPilotApp(7);
+const appB = createPilotApp(7);
+const runA = runGamePilot(appA, pilot);
+const runB = runGamePilot(appB, pilot);
+appA.dispose();
+appB.dispose();
+
+console.log(formatPilotReport(runA));
+const parity = runA.checksum === runB.checksum;
+console.log(\`\${parity ? "PASS" : "FAIL"} deterministicChecksumParity: runA=0x\${runA.checksum}, runB=0x\${runB.checksum}\`);
+
+if (!runA.ok || !runB.ok || !parity) {
+  process.exit(1);
+}
+`;
+}
+
+function renderAgentsMd(opts: {
+  title: string;
+  template: ScaffoldTemplate | "ejected";
+}): string {
+  return `# ${opts.title} - Agent Guide
+
+Project-local AI agent instructions for this AASpriteStacker (\`${opts.template}\`) workspace.
+
+## 1. Commands
+
+Run these commands before and after every change:
+
+\`\`\`bash
+npm run typecheck   # Strict TypeScript check (tsc --noEmit)
+npm run test:pilot  # Deterministic headless GamePilot soak & checksum parity
+npm test            # Node unit/simulation test suite
+npm run build       # Typecheck + portable Vite production bundle (dist/)
+\`\`\`
+
+## 2. Coordinate System & Pivot Contract
+
+- **World Space:** Right-handed Y-up (\`+X\` right, \`+Y\` up/altitude, \`-Z\` forward).
+- **Voxel Asset Space:** \`[0..W, 0..L, 0..H]\` (\`+X\` right, \`+Y\` forward/nose, \`+Z\` up/roof).
+- **Pivot Contract:**
+  - \`VoxelCanvas.build()\` defaults \`pivot\` to \`[W/2, L/2, 0]\` (ground-anchored).
+  - \`compileBlueprint()\` defaults \`pivot\` to \`[W/2, L/2, H/2]\` (volume center).
+  - Always set \`pivot\` explicitly on grounded buildings, trees, vehicles, and props so they sit flush on \`Y = 0\`.
+
+## 3. Headless Purity & Determinism
+
+- Keep \`src/game.ts\` 100% pure zero-DOM ES2022 (no \`window\`, \`document\`, or WebGL2 calls); isolate browser boot inside \`src/main.ts\`.
+- Use \`app.rng.sim\` for gameplay, spawning, physics, and AI; use \`app.rng.fx\` strictly for cosmetic particles/audio. Never call \`Math.random()\` in simulation code.
+- Mark dense immobile scenery with \`static: true\` so \`StaticPointGridXZ\` CSR spatial culling skips dynamic per-tick updates.
+
+## 4. VoxelCanvas & GamePilot Workflow
+
+- Build detailed micro-voxel assets with \`VoxelCanvas\`, curated \`PALETTES\`, and \`scaleVolumeAssetScale2x\` from \`@aastack/blueprint\` (or declarative \`BlueprintSpec\` JSON + \`compileBlueprint\`).
+- Keep actor volumes \`<= 512 KB\` GPU texture budget and use \`computeSdf: false\` for fast crisp \`voxel-dda\` architecture.
+- Update \`tests/pilot.mjs\` (\`runGamePilot\` + \`formatPilotReport\` from \`@aastack/kernel/pilot\`) whenever adding gameplay loops, inputs, or win/loss states, and verify \`npm run test:pilot\` passes with zero NaNs and identical checksums across repeated runs.
+`;
+}
+
 function renderProjectReadme(opts: {
   title: string;
   pkgName: string;
@@ -2519,6 +3172,7 @@ function renderProjectReadme(opts: {
     "- `npm run build` : Typecheck (`tsc --noEmit`) and bundle portable static files into `dist/` (relative `base: \"./\"` for itch.io and static hosts).",
     "- `npm run preview` : Preview the production build locally.",
     "- `npm run typecheck` : Run strict TypeScript typechecking.",
+    "- `npm run test:pilot` : Run deterministic headless `GamePilot` verification (`tests/pilot.mjs`) with zero-NaN and checksum parity checks.",
     "- `npm test` : Run deterministic headless Node simulation tests (`tests/headless-sim.test.mjs`) with `computeWorldChecksum()`.",
     "",
     "## Project Layout",
@@ -2527,7 +3181,9 @@ function renderProjectReadme(opts: {
     "- `src/main.ts` : Browser WebGL2 + 2D HUD entrypoint wired to `createGameApp()`.",
     ...(opts.template === "ejected" ? ["- `src/scene.json` : Embedded `SceneDocument` snapshot loaded on startup."] : []),
     ...(opts.hasAssetsJson ? ["- `src/assets.json` : Ejected `BlueprintSpec` asset definitions compiled on boot."] : []),
+    "- `tests/pilot.mjs` : Deterministic headless `GamePilot` playtest harness (`@aastack/kernel/pilot`).",
     "- `tests/headless-sim.test.mjs` : Deterministic fixed-step simulation and checksum verification suite.",
+    "- `AGENTS.md` : Project-local AI agent guide (commands, coordinate/pivot contract, `VoxelCanvas` and `GamePilot` workflow).",
     "- `vite.config.ts` : Vite configuration using relative `./` asset paths.",
     "",
   ];
@@ -2605,6 +3261,8 @@ export function generateProjectFiles(opts: ScaffoldOptions): Record<string, stri
       useTerrainShader: template === "flight-6dof",
     }),
     "tests/headless-sim.test.mjs": renderHeadlessTestMjs(template),
+    "tests/pilot.mjs": renderPilotMjs(template),
+    "AGENTS.md": renderAgentsMd({ title, template }),
     "README.md": renderProjectReadme({
       title,
       pkgName,
@@ -2665,6 +3323,8 @@ export function ejectSceneToProjectFiles(opts: EjectOptions): Record<string, str
       ejectedScene: true,
     }),
     "tests/headless-sim.test.mjs": renderHeadlessTestMjs("ejected"),
+    "tests/pilot.mjs": renderPilotMjs("ejected"),
+    "AGENTS.md": renderAgentsMd({ title, template: "ejected" }),
     "README.md": renderProjectReadme({
       title,
       pkgName,

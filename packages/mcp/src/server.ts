@@ -19,6 +19,7 @@ import {
   createCloudBlueprint,
   createFighterJetBlueprint,
   createSkyGateBlueprint,
+  renderVolumeTurntablePng,
 } from "@aastack/blueprint";
 import type { BlueprintSpec } from "@aastack/blueprint";
 import {
@@ -113,12 +114,9 @@ interface JsonRpcReq {
   params?: Record<string, unknown>;
 }
 
-interface McpContentBlock {
-  type: "text" | "image";
-  text?: string;
-  data?: string;
-  mimeType?: string;
-}
+type McpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; mimeType: string; data: string };
 
 interface McpToolCallResult {
   isError?: boolean;
@@ -136,16 +134,39 @@ interface PlaytestInputEvent {
   value: number | boolean;
 }
 
+interface PlaytestAudioCue {
+  tick: number;
+  sound: string;
+  volume?: number;
+}
+
+interface PlaytestMinDisplacementSpec {
+  entityId: string;
+  minDist: number;
+}
+
 interface PlaytestAssertion {
   label?: string;
-  kind: string;
+  kind?: string;
   entityId?: string;
   otherEntityId?: string;
   action?: string;
   value?: number;
+  minDist?: number;
   expected?: boolean;
+  zeroNaN?: boolean;
+  minDisplacement?: PlaytestMinDisplacementSpec;
+  audioPlayed?: readonly string[];
+  soundId?: string;
   min?: [number, number, number];
   max?: [number, number, number];
+}
+
+interface PlaytestAssertionObject {
+  zeroNaN?: boolean;
+  minDisplacement?: PlaytestMinDisplacementSpec;
+  audioPlayed?: readonly string[];
+  checks?: PlaytestAssertion[];
 }
 
 const MCP_RESOURCES = [
@@ -186,12 +207,23 @@ const OFFLINE_AND_PERSIST_TOOLS = [
   {
     name: "aastack_compile_blueprint",
     description:
-      "Validate, 3D-lint (floating voxel islands, socket bounds/proximity, mobile VRAM budget), and compile a declarative BlueprintSpec JSON into a VolumeAsset.",
+      "Validate, 3D-lint (floating voxel islands, socket bounds/proximity, mobile VRAM budget), and compile a declarative BlueprintSpec JSON into a VolumeAsset. Pass previewPng: true to attach a pure-Node 2x2 turntable PNG preview.",
     inputSchema: {
       type: "object",
       required: ["spec"],
       properties: {
         spec: BLUEPRINT_SPEC_SCHEMA,
+        previewPng: {
+          type: "boolean",
+          description:
+            "When true, software-render a 2x2 isometric turntable PNG in pure Node and attach it as an MCP image/png content block.",
+        },
+        previewCellSize: {
+          type: "integer",
+          minimum: 48,
+          maximum: 192,
+          description: "Per-cell pixel dimension for previewPng (48..192, default 96).",
+        },
       },
     },
   },
@@ -280,7 +312,7 @@ const OFFLINE_AND_PERSIST_TOOLS = [
   {
     name: "aastack_simulate_playtest",
     description:
-      "Run a deterministic headless @aastack/kernel GameApp simulation (1..600 ticks, default 60), compiling optional BlueprintSpec assets, applying ScenePatchOps, injecting tick-scheduled inputs, optionally unstacking entities into dynamic physics slabs, evaluating assertions, and returning deterministic checksum, entity transforms, active physics bodies, and a compact ASCII top-down spatial radar.",
+      "Run a deterministic headless @aastack/kernel GameApp simulation (1..3600 ticks, default 60), compiling optional BlueprintSpec assets, applying ScenePatchOps, injecting tick-scheduled inputs, optionally unstacking entities into dynamic physics slabs, evaluating assertions (including zeroNaN, minDisplacement, and audioPlayed), and returning deterministic checksum, entity transforms, active physics bodies, audio event log summary, and a compact ASCII top-down spatial radar.",
     inputSchema: {
       type: "object",
       properties: {
@@ -303,6 +335,19 @@ const OFFLINE_AND_PERSIST_TOOLS = [
               tick: { type: "integer", minimum: 0 },
               action: { type: "string", minLength: 1 },
               value: { oneOf: [{ type: "number" }, { type: "boolean" }] },
+            },
+          },
+        },
+        audioCues: {
+          type: "array",
+          description: "Optional tick-scheduled audio cues triggered on GameApp.audio during playtest.",
+          items: {
+            type: "object",
+            required: ["tick", "sound"],
+            properties: {
+              tick: { type: "integer", minimum: 0 },
+              sound: { type: "string", minLength: 1 },
+              volume: { type: "number", minimum: 0, maximum: 2 },
             },
           },
         },
@@ -334,15 +379,14 @@ const OFFLINE_AND_PERSIST_TOOLS = [
         ticks: {
           type: "integer",
           minimum: 1,
-          maximum: 600,
-          description: "Number of fixed simulation ticks to step (1..600, default 60).",
+          maximum: 3600,
+          description: "Number of fixed simulation ticks to step (1..3600, default 60).",
         },
         assertions: {
-          type: "array",
-          description: "Optional declarative post-simulation assertions to verify playtest invariants.",
+          description:
+            "Optional declarative post-simulation assertions (array of assertion rules or object with zeroNaN, minDisplacement, audioPlayed).",
           items: {
             type: "object",
-            required: ["kind"],
             properties: {
               label: { type: "string" },
               kind: {
@@ -361,15 +405,53 @@ const OFFLINE_AND_PERSIST_TOOLS = [
                   "physicsBodyCountMax",
                   "checksumEquals",
                   "actionPressed",
+                  "zeroNaN",
+                  "minDisplacement",
+                  "audioPlayed",
                 ],
               },
               entityId: { type: "string" },
               otherEntityId: { type: "string" },
               action: { type: "string" },
               value: { type: "number" },
+              minDist: { type: "number", minimum: 0 },
               expected: { type: "boolean" },
+              zeroNaN: { type: "boolean" },
+              minDisplacement: {
+                type: "object",
+                required: ["entityId", "minDist"],
+                properties: {
+                  entityId: { type: "string" },
+                  minDist: { type: "number", minimum: 0 },
+                },
+              },
+              audioPlayed: {
+                type: "array",
+                items: { type: "string" },
+              },
+              soundId: { type: "string" },
               min: { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 },
               max: { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 },
+            },
+          },
+          properties: {
+            zeroNaN: {
+              type: "boolean",
+              description: "Verify zero NaN/Infinity coordinates across all world entities and physics bodies (default true).",
+            },
+            minDisplacement: {
+              type: "object",
+              required: ["entityId", "minDist"],
+              properties: {
+                entityId: { type: "string" },
+                minDist: { type: "number", minimum: 0 },
+              },
+              description: "Verify the specified entity moved at least minDist units from its spawn position.",
+            },
+            audioPlayed: {
+              type: "array",
+              items: { type: "string" },
+              description: "Verify every listed sound ID appears in app.audio.getLog() during the playtest.",
             },
           },
         },
@@ -602,10 +684,144 @@ function buildDefaultViewportApp(seed: number): GameApp {
   return app;
 }
 
+function collectNonFiniteCoordinates(app: GameApp): string[] {
+  const issues: string[] = [];
+  for (const e of app.world.doc.entities) {
+    if (!e.pos.every(Number.isFinite)) {
+      issues.push(`entity:${e.id}.pos`);
+    }
+    if (!e.rot.every(Number.isFinite)) {
+      issues.push(`entity:${e.id}.rot`);
+    }
+    if (typeof e.scale === "number") {
+      if (!Number.isFinite(e.scale)) issues.push(`entity:${e.id}.scale`);
+    } else if (!e.scale.every(Number.isFinite)) {
+      issues.push(`entity:${e.id}.scale`);
+    }
+    if (e.sliceClip && !e.sliceClip.every(Number.isFinite)) {
+      issues.push(`entity:${e.id}.sliceClip`);
+    }
+    if (e.bend && !e.bend.every(Number.isFinite)) {
+      issues.push(`entity:${e.id}.bend`);
+    }
+  }
+  for (const b of app.physics.listBodies()) {
+    if (!b.pos.every(Number.isFinite)) issues.push(`body:${b.id}.pos`);
+    if (!b.vel.every(Number.isFinite)) issues.push(`body:${b.id}.vel`);
+    if (!b.rot.every(Number.isFinite)) issues.push(`body:${b.id}.rot`);
+    if (!b.angVel.every(Number.isFinite)) issues.push(`body:${b.id}.angVel`);
+  }
+  return issues;
+}
+
+function normalizePlaytestAssertions(args: Record<string, unknown>): {
+  list: PlaytestAssertion[];
+  zeroNaNEnabled: boolean;
+} {
+  const list: PlaytestAssertion[] = [];
+  let zeroNaNEnabled = true;
+
+  const pushExpanded = (raw: PlaytestAssertion) => {
+    if (!raw || typeof raw !== "object") return;
+    if (typeof raw.kind === "string" && raw.kind.length > 0) {
+      if (raw.kind === "zeroNaN" && (raw.zeroNaN === false || raw.expected === false)) {
+        zeroNaNEnabled = false;
+        return;
+      }
+      list.push(raw);
+      return;
+    }
+    if (raw.zeroNaN !== undefined) {
+      if (raw.zeroNaN === false) {
+        zeroNaNEnabled = false;
+      } else {
+        list.push({ label: raw.label ?? "zeroNaN", kind: "zeroNaN", zeroNaN: true });
+      }
+    }
+    if (raw.minDisplacement && typeof raw.minDisplacement === "object") {
+      list.push({
+        label: raw.label ?? `minDisplacement:${raw.minDisplacement.entityId}`,
+        kind: "minDisplacement",
+        minDisplacement: raw.minDisplacement,
+      });
+    }
+    if (Array.isArray(raw.audioPlayed)) {
+      list.push({
+        label: raw.label ?? "audioPlayed",
+        kind: "audioPlayed",
+        audioPlayed: raw.audioPlayed,
+      });
+    }
+  };
+
+  if (Array.isArray(args.assertions)) {
+    for (const item of args.assertions) {
+      pushExpanded(item as PlaytestAssertion);
+    }
+  } else if (args.assertions && typeof args.assertions === "object") {
+    const obj = args.assertions as PlaytestAssertionObject;
+    if (obj.zeroNaN === false) {
+      zeroNaNEnabled = false;
+    } else {
+      list.push({ label: "zeroNaN", kind: "zeroNaN", zeroNaN: true });
+    }
+    if (obj.minDisplacement && typeof obj.minDisplacement === "object") {
+      list.push({
+        label: `minDisplacement:${obj.minDisplacement.entityId}`,
+        kind: "minDisplacement",
+        minDisplacement: obj.minDisplacement,
+      });
+    }
+    if (Array.isArray(obj.audioPlayed)) {
+      list.push({
+        label: "audioPlayed",
+        kind: "audioPlayed",
+        audioPlayed: obj.audioPlayed,
+      });
+    }
+    if (Array.isArray(obj.checks)) {
+      for (const item of obj.checks) {
+        pushExpanded(item);
+      }
+    }
+  }
+
+  if (typeof args.zeroNaN === "boolean") {
+    if (args.zeroNaN === false) {
+      zeroNaNEnabled = false;
+    } else if (!list.some((a) => a.kind === "zeroNaN")) {
+      list.push({ label: "zeroNaN", kind: "zeroNaN", zeroNaN: true });
+    }
+  }
+  if (args.minDisplacement && typeof args.minDisplacement === "object") {
+    const md = args.minDisplacement as PlaytestMinDisplacementSpec;
+    list.push({
+      label: `minDisplacement:${md.entityId}`,
+      kind: "minDisplacement",
+      minDisplacement: md,
+    });
+  }
+  if (Array.isArray(args.audioPlayed)) {
+    list.push({
+      label: "audioPlayed",
+      kind: "audioPlayed",
+      audioPlayed: args.audioPlayed as string[],
+    });
+  }
+
+  return { list, zeroNaNEnabled };
+}
+
 function evaluatePlaytestAssertions(
   app: GameApp,
   checksum: number,
   assertions: PlaytestAssertion[],
+  ctx: {
+    initialEntityPos: Map<string, [number, number, number]>;
+    initialBodyPos: Map<string, [number, number, number]>;
+    nanIssues: string[];
+    audioCounts: Map<string, number>;
+  },
 ): {
   passed: boolean;
   total: number;
@@ -708,6 +924,47 @@ function evaluatePlaytestAssertions(
       const got = app.input.pressed(act);
       passed = got === want;
       detail = `action "${act}" pressed=${got} (expected ${want}).`;
+    } else if (kind === "zeroNaN") {
+      passed = ctx.nanIssues.length === 0;
+      detail = passed
+        ? `All ${app.world.doc.entities.length} entities and ${bodiesCount} physics bodies have finite coordinates.`
+        : `Found ${ctx.nanIssues.length} non-finite fields: ${ctx.nanIssues.slice(0, 8).join(", ")}.`;
+    } else if (kind === "minDisplacement") {
+      const targetId = String(a.minDisplacement?.entityId ?? a.entityId ?? "");
+      const minDist = Number(a.minDisplacement?.minDist ?? a.minDist ?? a.value ?? 0);
+      const ent = targetId ? app.world.getEntity(targetId) : undefined;
+      const body = targetId ? app.physics.getBody(targetId) : undefined;
+      const startEnt = ctx.initialEntityPos.get(targetId);
+      const startBody = ctx.initialBodyPos.get(targetId);
+      if (ent && startEnt) {
+        const dist = Math.hypot(
+          ent.pos[0] - startEnt[0],
+          ent.pos[1] - startEnt[1],
+          ent.pos[2] - startEnt[2],
+        );
+        passed = Number.isFinite(dist) && dist >= minDist;
+        detail = `entity "${targetId}" displacement=${dist.toFixed(3)} (expected >= ${minDist}).`;
+      } else if (body && startBody) {
+        const dist = Math.hypot(
+          body.pos[0] - startBody[0],
+          body.pos[1] - startBody[1],
+          body.pos[2] - startBody[2],
+        );
+        passed = Number.isFinite(dist) && dist >= minDist;
+        detail = `body "${targetId}" displacement=${dist.toFixed(3)} (expected >= ${minDist}).`;
+      } else {
+        passed = false;
+        detail = `Entity/body "${targetId}" not found or missing spawn position.`;
+      }
+    } else if (kind === "audioPlayed") {
+      const requiredSounds = Array.isArray(a.audioPlayed)
+        ? a.audioPlayed.map((s) => String(s))
+        : (typeof a.soundId === "string" && a.soundId.length > 0 ? [a.soundId] : []);
+      const missing = requiredSounds.filter((sid) => !ctx.audioCounts.has(sid));
+      passed = missing.length === 0;
+      detail = passed
+        ? `All required sounds played: [${requiredSounds.join(", ")}].`
+        : `Missing required audio events: [${missing.join(", ")}] (played: [${Array.from(ctx.audioCounts.keys()).join(", ")}]).`;
     } else {
       passed = false;
       detail = `Unknown assertion kind "${kind}".`;
@@ -782,6 +1039,35 @@ async function handleToolCall(
     const spec = args.spec as BlueprintSpec;
     const asset = compileBlueprint(spec);
     const report = lintVolumeAsset(asset);
+
+    if (args.previewPng === true) {
+      const rawCellSize =
+        typeof args.previewCellSize === "number" && Number.isFinite(args.previewCellSize)
+          ? Math.floor(args.previewCellSize)
+          : 96;
+      const cellSize = Math.max(48, Math.min(192, rawCellSize));
+      const preview = renderVolumeTurntablePng(asset, { cellSize });
+      const summaryPayload = {
+        ok: report.ok,
+        id: asset.id,
+        hash: asset.hash,
+        ...report.metrics,
+        diagnostics: report.diagnostics,
+        preview: {
+          width: preview.width,
+          height: preview.height,
+          byteLength: preview.png.byteLength,
+        },
+      };
+      return {
+        ...(report.ok ? {} : { isError: true }),
+        content: [
+          { type: "text", text: JSON.stringify(summaryPayload, null, 2) },
+          { type: "image", mimeType: "image/png", data: preview.base64 },
+        ],
+      };
+    }
+
     return okJson(
       {
         ok: report.ok,
@@ -935,7 +1221,7 @@ async function handleToolCall(
     }
 
     const rawTicks = typeof args.ticks === "number" && Number.isFinite(args.ticks) ? Math.floor(args.ticks) : 60;
-    const ticks = Math.max(1, Math.min(600, rawTicks));
+    const ticks = Math.max(1, Math.min(3600, rawTicks));
     const seed = typeof args.seed === "number" && Number.isFinite(args.seed)
       ? Math.floor(args.seed)
       : (typeof rawWorld?.seed === "number" ? Math.floor(rawWorld.seed) : 7);
@@ -1000,8 +1286,20 @@ async function handleToolCall(
             ...unstackOpts,
             rng: app.rng.sim,
           });
+          if (res.slabIds.length > 0) {
+            app.audio.playSynth("unstack");
+          }
           unstacked.push({ entityId, slabIds: res.slabIds });
         }
+      }
+
+      const initialEntityPos = new Map<string, [number, number, number]>();
+      for (const ent of app.world.doc.entities) {
+        initialEntityPos.set(ent.id, [ent.pos[0], ent.pos[1], ent.pos[2]]);
+      }
+      const initialBodyPos = new Map<string, [number, number, number]>();
+      for (const body of app.physics.listBodies()) {
+        initialBodyPos.set(body.id, [body.pos[0], body.pos[1], body.pos[2]]);
       }
 
       const inputEvents: PlaytestInputEvent[] = Array.isArray(args.inputs)
@@ -1027,15 +1325,39 @@ async function handleToolCall(
         inputsByTick.set(ev.tick, list);
       }
 
+      const audioCuesByTick = new Map<number, PlaytestAudioCue[]>();
+      if (Array.isArray(args.audioCues)) {
+        for (const rawCue of args.audioCues) {
+          if (
+            rawCue &&
+            typeof rawCue === "object" &&
+            typeof (rawCue as PlaytestAudioCue).tick === "number" &&
+            typeof (rawCue as PlaytestAudioCue).sound === "string"
+          ) {
+            const cue = rawCue as PlaytestAudioCue;
+            const cueTick = Math.max(0, Math.floor(cue.tick));
+            const list = audioCuesByTick.get(cueTick) ?? [];
+            list.push({ tick: cueTick, sound: cue.sound, volume: cue.volume });
+            audioCuesByTick.set(cueTick, list);
+          }
+        }
+      }
+
       let inputsApplied = 0;
       const startTick = app.loop.tick;
 
-      // Apply tick-0 inputs before stepping tick 1
+      // Apply tick-0 inputs and audio cues before stepping tick 1
       const tickZeroInputs = inputsByTick.get(0);
       if (tickZeroInputs) {
         for (const ev of tickZeroInputs) {
           app.input.injectAction(ev.action, ev.value);
           inputsApplied += 1;
+        }
+      }
+      const tickZeroAudio = audioCuesByTick.get(0);
+      if (tickZeroAudio) {
+        for (const cue of tickZeroAudio) {
+          app.audio.play(cue.sound, cue.volume !== undefined ? { volume: cue.volume } : undefined);
         }
       }
 
@@ -1047,6 +1369,12 @@ async function handleToolCall(
             inputsApplied += 1;
           }
         }
+        const stepAudio = audioCuesByTick.get(stepIdx);
+        if (stepAudio) {
+          for (const cue of stepAudio) {
+            app.audio.play(cue.sound, cue.volume !== undefined ? { volume: cue.volume } : undefined);
+          }
+        }
         const absoluteTick = startTick + stepIdx;
         if (absoluteTick !== stepIdx) {
           const absInputs = inputsByTick.get(absoluteTick);
@@ -1054,6 +1382,12 @@ async function handleToolCall(
             for (const ev of absInputs) {
               app.input.injectAction(ev.action, ev.value);
               inputsApplied += 1;
+            }
+          }
+          const absAudio = audioCuesByTick.get(absoluteTick);
+          if (absAudio) {
+            for (const cue of absAudio) {
+              app.audio.play(cue.sound, cue.volume !== undefined ? { volume: cue.volume } : undefined);
             }
           }
         }
@@ -1070,12 +1404,31 @@ async function handleToolCall(
         label: "Headless Playtest",
       });
 
+      const audioLog = app.audio.getLog();
+      const audioCounts = new Map<string, number>();
+      let audioLogCount = 0;
+      for (const entry of audioLog) {
+        if (entry.kind === "bus") continue;
+        audioLogCount += 1;
+        audioCounts.set(entry.id, (audioCounts.get(entry.id) ?? 0) + 1);
+      }
+      const audioEvents = Array.from(audioCounts.entries()).map(([id, count]) => ({ id, count }));
+
+      const nanIssues = collectNonFiniteCoordinates(app);
+      const { list: normalizedAssertions, zeroNaNEnabled } = normalizePlaytestAssertions(args);
+
       const assertionSummary =
-        Array.isArray(args.assertions) && args.assertions.length > 0
-          ? evaluatePlaytestAssertions(app, checksum, args.assertions as PlaytestAssertion[])
+        normalizedAssertions.length > 0
+          ? evaluatePlaytestAssertions(app, checksum, normalizedAssertions, {
+              initialEntityPos,
+              initialBodyPos,
+              nanIssues,
+              audioCounts,
+            })
           : undefined;
 
-      const allPassed = assertionSummary ? assertionSummary.passed : true;
+      const zeroNaNOk = !zeroNaNEnabled || nanIssues.length === 0;
+      const allPassed = (assertionSummary ? assertionSummary.passed : true) && zeroNaNOk;
       const payload = {
         ok: allPassed,
         seed,
@@ -1084,10 +1437,13 @@ async function handleToolCall(
         time: Number(app.world.doc.time.toFixed(4)),
         checksum,
         checksumHex,
+        zeroNaN: nanIssues.length === 0,
         entityCount: app.world.doc.entities.length,
         visibleEntityCount: app.world.doc.entities.filter((e) => e.visible !== false).length,
         activePhysicsBodyCount,
         inputsApplied,
+        audioLogCount,
+        audioEvents,
         ...(unstacked.length > 0 ? { unstacked } : {}),
         entities: app.world.doc.entities.map((e) => ({
           id: e.id,
