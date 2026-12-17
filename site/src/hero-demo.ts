@@ -18,7 +18,6 @@ import {
   compileBlueprint,
   createCottageBlueprint,
   createFighterJetBlueprint,
-  createSkyGateBlueprint,
 } from "@aastack/blueprint";
 import {
   createAirwolfFuselageAsset,
@@ -26,7 +25,7 @@ import {
   createTailRotorAsset,
 } from "../../examples/airwolf-city/src/assets.js";
 
-type SubjectKey = "airwolf" | "jet" | "cottage" | "gate";
+type SubjectKey = "airwolf" | "jet" | "cottage";
 
 interface SubjectConfig {
   id: SubjectKey;
@@ -87,20 +86,6 @@ const SUBJECTS: Record<SubjectKey, SubjectConfig> = {
     scale: 1.0,
     loupeY: 0.42,
   },
-  gate: {
-    id: "gate",
-    assetId: "sky-gate",
-    label: "Sky Gate",
-    cameraMode: "perspective",
-    orthoSize: 13,
-    fovDeg: 38,
-    dist: 24.0,
-    elevDeg: 20,
-    targetY: 8.5,
-    entityY: 8.5,
-    scale: 0.94,
-    loupeY: 0.29,
-  },
 };
 
 function initHeroStage() {
@@ -142,7 +127,6 @@ function initHeroStage() {
   world.registerAsset(createTailRotorAsset("hd"));
   world.registerAsset(compileBlueprint(createCottageBlueprint("aa-cottage")));
   world.registerAsset(compileBlueprint(createFighterJetBlueprint("fighter-jet")));
-  world.registerAsset(compileBlueprint(createSkyGateBlueprint("sky-gate")));
 
   let currentSubject: SubjectKey = "airwolf";
   let loupeEnabled = true;
