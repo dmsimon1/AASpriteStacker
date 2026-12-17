@@ -16,12 +16,15 @@
       "@aastack/core/spatial": ["./packages/core/src/spatial.ts"],
       "@aastack/blueprint": ["./packages/blueprint/src/index.ts"],
       "@aastack/blueprint/canvas": ["./packages/blueprint/src/canvas.ts"],
+      "@aastack/blueprint/rig": ["./packages/blueprint/src/rig.ts"],
+      "@aastack/blueprint/preview": ["./packages/blueprint/src/preview.ts"],
       "@aastack/kernel/sim": ["./packages/kernel/src/sim.ts"],
       "@aastack/kernel/scene": ["./packages/kernel/src/scene.ts"],
       "@aastack/kernel/physics": ["./packages/kernel/src/physics.ts"],
       "@aastack/kernel/anim": ["./packages/kernel/src/anim.ts"],
       "@aastack/kernel/nav": ["./packages/kernel/src/nav.ts"],
-      "@aastack/kernel/pilot": ["./packages/kernel/src/pilot.ts"]
+      "@aastack/kernel/pilot": ["./packages/kernel/src/pilot.ts"],
+      "@aastack/kernel/combat": ["./packages/kernel/src/combat.ts"]
     }
   },
   "include": [
@@ -29,6 +32,7 @@
     "packages/core/src/spatial.ts",
     "packages/core/src/wind.ts",
     "packages/core/src/atlas.ts",
+    "packages/core/src/audio-dsp.ts",
     "packages/blueprint/src/**/*.ts",
     "packages/geofield/src/**/*.ts",
     "packages/kernel/src/sim.ts",
@@ -36,6 +40,8 @@
     "packages/kernel/src/physics.ts",
     "packages/kernel/src/anim.ts",
     "packages/kernel/src/nav.ts",
-    "packages/kernel/src/pilot.ts"
+    "packages/kernel/src/pilot.ts",
+    "packages/kernel/src/combat.ts",
+    "packages/bench/src/compare.ts"
   ]
 }

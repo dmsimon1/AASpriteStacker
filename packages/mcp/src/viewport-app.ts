@@ -4,11 +4,17 @@
  */
 
 import { normalizeScale3 } from "@aastack/core";
-import type { SceneDocument, SceneWorld, Vec3 } from "@aastack/core";
+import type { SceneDocument, SceneWorld, Vec3, VolumeAsset } from "@aastack/core";
 import { computeWorldChecksum } from "@aastack/kernel";
 
 export const VIEWPORT_APP_URI = "ui://aastack/viewport.html";
 export const VIEWPORT_APP_MIME = "text/html;profile=mcp-app";
+
+export interface ViewportVoxelSlicePreview {
+  grid: [number, number, number];
+  palette: string[];
+  layers: string[];
+}
 
 export interface ViewportEntitySummary {
   id: string;
@@ -36,6 +42,7 @@ export interface ViewportAssetSummary {
   dimensions: [number, number, number];
   voxelScale: number;
   gpuTextureKB: number;
+  slicePreview?: ViewportVoxelSlicePreview;
 }
 
 export interface ViewportStructuredContent {
@@ -95,6 +102,119 @@ function cloneSceneDocument(doc: SceneDocument): SceneDocument {
   return JSON.parse(JSON.stringify(doc)) as SceneDocument;
 }
 
+const SLICE_PALETTE_CHARS = "0123456789abcdefghijklmnopqrstuv";
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const hr = Math.max(0, Math.min(255, r | 0)).toString(16).padStart(2, "0");
+  const hg = Math.max(0, Math.min(255, g | 0)).toString(16).padStart(2, "0");
+  const hb = Math.max(0, Math.min(255, b | 0)).toString(16).padStart(2, "0");
+  return `#${hr}${hg}${hb}`;
+}
+
+/**
+ * Downsample a VolumeAsset's RGBA voxel grid into a compact <= 12x12x12
+ * palette-indexed slice preview for the SEP-1865 2D canvas Voxel Slices mode.
+ */
+function buildAssetSlicePreview(asset: VolumeAsset): ViewportVoxelSlicePreview | undefined {
+  const { w, l, h, rgba } = asset;
+  const total = w * l * h;
+  if (total <= 0 || rgba.length < total * 4) return undefined;
+
+  const gw = Math.max(1, Math.min(12, w));
+  const gl = Math.max(1, Math.min(12, l));
+  const gh = Math.max(1, Math.min(12, h));
+  const area = w * l;
+
+  const paletteRgb: Array<[number, number, number]> = [];
+  const paletteHex: string[] = [];
+  const bucketToIdx = new Map<number, number>();
+
+  const colorCharFor = (r: number, g: number, b: number): string => {
+    const key = ((r >>> 3) << 10) | ((g >>> 3) << 5) | (b >>> 3);
+    const existing = bucketToIdx.get(key);
+    if (existing !== undefined) return SLICE_PALETTE_CHARS[existing];
+    if (paletteRgb.length < SLICE_PALETTE_CHARS.length) {
+      const idx = paletteRgb.length;
+      paletteRgb.push([r, g, b]);
+      paletteHex.push(rgbToHex(r, g, b));
+      bucketToIdx.set(key, idx);
+      return SLICE_PALETTE_CHARS[idx];
+    }
+    let bestIdx = 0;
+    let bestD2 = Infinity;
+    for (let i = 0; i < paletteRgb.length; i++) {
+      const pr = paletteRgb[i];
+      const dr = r - pr[0];
+      const dg = g - pr[1];
+      const db = b - pr[2];
+      const d2 = dr * dr + dg * dg + db * db;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestIdx = i;
+      }
+    }
+    bucketToIdx.set(key, bestIdx);
+    return SLICE_PALETTE_CHARS[bestIdx];
+  };
+
+  const layers: string[] = [];
+  let solidSamples = 0;
+
+  for (let gz = 0; gz < gh; gz++) {
+    const z0 = Math.floor((gz * h) / gh);
+    const z1 = Math.max(z0 + 1, Math.floor(((gz + 1) * h) / gh));
+    const chars: string[] = new Array(gw * gl);
+
+    for (let gy = 0; gy < gl; gy++) {
+      const y0 = Math.floor((gy * l) / gl);
+      const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * l) / gl));
+      for (let gx = 0; gx < gw; gx++) {
+        const x0 = Math.floor((gx * w) / gw);
+        const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * w) / gw));
+
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let hits = 0;
+        for (let z = z0; z < z1; z++) {
+          const zBase = z * area;
+          for (let y = y0; y < y1; y++) {
+            const rowBase = zBase + y * w;
+            for (let x = x0; x < x1; x++) {
+              const p = (rowBase + x) * 4;
+              if (rgba[p + 3] >= 128) {
+                rSum += rgba[p];
+                gSum += rgba[p + 1];
+                bSum += rgba[p + 2];
+                hits++;
+              }
+            }
+          }
+        }
+
+        if (hits > 0) {
+          solidSamples++;
+          chars[gy * gw + gx] = colorCharFor(
+            Math.round(rSum / hits),
+            Math.round(gSum / hits),
+            Math.round(bSum / hits),
+          );
+        } else {
+          chars[gy * gw + gx] = ".";
+        }
+      }
+    }
+    layers.push(chars.join(""));
+  }
+
+  if (solidSamples === 0) return undefined;
+  return {
+    grid: [gw, gl, gh],
+    palette: paletteHex,
+    layers,
+  };
+}
+
 /**
  * Build a deterministic, JSON-clean structured payload for BOTH the SEP-1865
  * MCP App viewport iframe and concise LLM text summaries.
@@ -110,12 +230,14 @@ export function buildViewportStructuredContent(
   const assets: ViewportAssetSummary[] = world.listAssets().map((a) => {
     const total = a.w * a.l * a.h;
     const gpuTextureKB = Number(((total * 10) / 1024).toFixed(1));
+    const slicePreview = buildAssetSlicePreview(a);
     return {
       id: a.id,
       name: a.name,
       dimensions: [a.w, a.l, a.h],
       voxelScale: a.voxelScale,
       gpuTextureKB,
+      ...(slicePreview ? { slicePreview } : {}),
     };
   });
 
@@ -503,6 +625,30 @@ export function renderViewportAppHtml(): string {
       color: var(--accent);
     }
 
+    .btn-group {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--surface-elev);
+    }
+
+    .btn-group button {
+      border: none;
+      border-radius: 0;
+      border-right: 1px solid var(--border);
+    }
+
+    .btn-group button:last-child {
+      border-right: none;
+    }
+
+    .btn-group button.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+    }
+
     .workspace {
       display: grid;
       grid-template-columns: minmax(220px, 1fr) 256px;
@@ -732,6 +878,11 @@ export function renderViewportAppHtml(): string {
         <span class="badge" id="style-badge">arcade-8bit</span>
       </div>
       <div class="controls">
+        <div class="btn-group" role="group" aria-label="View Mode">
+          <button id="btn-mode-box" class="active" type="button">Box Schematic</button>
+          <button id="btn-mode-voxel" type="button">Voxel Slices</button>
+        </div>
+        <button id="btn-outline" class="active" type="button" title="Toggle slice outline">Outline</button>
         <button id="btn-iso" class="active" type="button">Isometric</button>
         <button id="btn-top" type="button">Top-Down</button>
         <button id="btn-reset" type="button">Reset View</button>
@@ -744,7 +895,7 @@ export function renderViewportAppHtml(): string {
       <section class="canvas-pane">
         <canvas id="scene-canvas"></canvas>
         <div class="canvas-overlay">
-          <span class="chip" id="view-chip">ISO 2.5D | Drag to pan, scroll to zoom</span>
+          <span class="chip" id="view-chip">ISO 2.5D | Box Schematic | Drag to pan, scroll to zoom</span>
           <span class="chip" id="bounds-chip">Waiting for scene data...</span>
         </div>
       </section>
@@ -797,12 +948,15 @@ export function renderViewportAppHtml(): string {
 
       var state = {
         viewMode: "iso",
+        renderMode: "box",
+        showOutline: true,
         zoom: 1,
         panX: 0,
         panY: 0,
         selectedId: null,
         stepping: false,
         data: null,
+        assetMap: Object.create(null),
         hitTargets: []
       };
 
@@ -824,11 +978,52 @@ export function renderViewportAppHtml(): string {
       var statusMsgEl = document.getElementById("status-msg");
       var boundsChipEl = document.getElementById("bounds-chip");
       var viewChipEl = document.getElementById("view-chip");
+      var btnModeBox = document.getElementById("btn-mode-box");
+      var btnModeVoxel = document.getElementById("btn-mode-voxel");
+      var btnOutline = document.getElementById("btn-outline");
       var btnIso = document.getElementById("btn-iso");
       var btnTop = document.getElementById("btn-top");
       var btnReset = document.getElementById("btn-reset");
       var btnStep = document.getElementById("btn-step");
       var btnUnstack = document.getElementById("btn-unstack");
+
+      function updateViewChip() {
+        var projLabel = state.viewMode === "top" ? "TOP-DOWN XZ" : "ISO 2.5D";
+        var modeLabel = state.renderMode === "voxel" ? "Voxel Slices" : "Box Schematic";
+        viewChipEl.textContent = projLabel + " | " + modeLabel + " | Drag to pan, scroll to zoom";
+      }
+
+      function hexToRgb(hex) {
+        var clean = String(hex || "#818cf8").replace("#", "");
+        if (clean.length === 3) {
+          clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+        }
+        var num = parseInt(clean, 16);
+        if (isNaN(num)) return [129, 140, 248];
+        return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+      }
+
+      function shadeColor(hex, factor, delta) {
+        var rgb = hexToRgb(hex);
+        var d = delta || 0;
+        var r = Math.max(0, Math.min(255, Math.round(rgb[0] * factor + d)));
+        var g = Math.max(0, Math.min(255, Math.round(rgb[1] * factor + d)));
+        var b = Math.max(0, Math.min(255, Math.round(rgb[2] * factor + d)));
+        return "rgb(" + r + "," + g + "," + b + ")";
+      }
+
+      function rebuildAssetMap(assets) {
+        var map = Object.create(null);
+        if (Array.isArray(assets)) {
+          for (var i = 0; i < assets.length; i++) {
+            var a = assets[i];
+            if (a && typeof a.id === "string") {
+              map[a.id] = a;
+            }
+          }
+        }
+        state.assetMap = map;
+      }
 
       function postToHost(payload) {
         if (window.parent && window.parent !== window) {
@@ -960,9 +1155,52 @@ export function renderViewportAppHtml(): string {
               estimatedVramMB: prev ? prev.stats.estimatedVramMB : 0
             },
             bounds: prev ? prev.bounds : { minX: -20, maxX: 20, minY: 0, maxY: 20, minZ: -20, maxZ: 20 },
-            assets: prev ? prev.assets : [],
+            assets: Array.isArray(raw.assets) ? raw.assets : (prev ? prev.assets : []),
             entities: entities,
             scene: raw.scene || (prev ? prev.scene : { version: 1, seed: 7, entities: entities })
+          };
+        }
+        if (raw.slicePreview && typeof raw.slicePreview === "object") {
+          var bpId = String(raw.id || "blueprint");
+          var dims = Array.isArray(raw.dimensions) ? raw.dimensions : [16, 16, 16];
+          var vs = typeof raw.voxelScale === "number" ? raw.voxelScale : 0.25;
+          var sx = Math.max(1, dims[0] * vs);
+          var sy = Math.max(1, dims[2] * vs);
+          var sz = Math.max(1, dims[1] * vs);
+          return {
+            kind: "aastack.viewport.v1",
+            label: "Blueprint Preview: " + bpId,
+            style: "miniature-daylight",
+            aaMode: "voxel-dda",
+            camera: { mode: "orbit", pos: [0, sy * 1.5, sx * 2.5], target: [0, sy * 0.5, 0] },
+            sim: { seed: 0, tick: 0, time: 0, ticksStepped: 0, checksum: 0, checksumHex: "0x00000000" },
+            stats: {
+              entityCount: 1,
+              visibleEntities: 1,
+              assetCount: 1,
+              estimatedDrawCalls: 1,
+              estimatedVramKB: typeof raw.gpuTextureKB === "number" ? raw.gpuTextureKB : 0,
+              estimatedVramMB: typeof raw.gpuTextureKB === "number" ? Number((raw.gpuTextureKB / 1024).toFixed(3)) : 0
+            },
+            bounds: { minX: -sx, maxX: sx, minY: 0, maxY: sy * 1.5, minZ: -sz, maxZ: sz },
+            assets: [{ id: bpId, name: bpId, dimensions: dims, voxelScale: vs, gpuTextureKB: raw.gpuTextureKB || 0, slicePreview: raw.slicePreview }],
+            entities: [{
+              id: bpId,
+              assetId: bpId,
+              tag: "prop",
+              visible: true,
+              pos: [0, sy * 0.5, 0],
+              rot: [0, 0, 0, 1],
+              forward: [0, 0, -1],
+              yawDeg: 0,
+              scale: [1, 1, 1],
+              bounds: { size: [sx, sy, sz], min: [-sx * 0.5, 0, -sz * 0.5], max: [sx * 0.5, sy, sz * 0.5] },
+              sliceClip: null,
+              parentId: null,
+              alpha: 1,
+              slicePreview: raw.slicePreview
+            }],
+            scene: { version: 1, seed: 0, entities: [] }
           };
         }
         return null;
@@ -972,6 +1210,7 @@ export function renderViewportAppHtml(): string {
         var normalized = normalizePayload(payload);
         if (!normalized) return;
         state.data = normalized;
+        rebuildAssetMap(normalized.assets);
         if (state.selectedId && !normalized.entities.some(function (e) { return e.id === state.selectedId; })) {
           state.selectedId = null;
         }
@@ -1217,6 +1456,204 @@ export function renderViewportAppHtml(): string {
         }
       }
 
+      function drawEntityVoxelSlices(ent, project, isLight, col, isSel, bMin, bMax) {
+        var asset = state.assetMap[ent.assetId] || null;
+        var preview = (asset && asset.slicePreview) || ent.slicePreview || null;
+        var sizeX = Math.max(0.25, bMax[0] - bMin[0]);
+        var sizeY = Math.max(0.25, bMax[1] - bMin[1]);
+        var sizeZ = Math.max(0.25, bMax[2] - bMin[2]);
+
+        var clipMin = ent.sliceClip ? Math.max(0, Math.min(1, ent.sliceClip[0])) : 0;
+        var clipMax = ent.sliceClip ? Math.max(0, Math.min(1, ent.sliceClip[1])) : 1;
+        if (clipMax <= clipMin) clipMax = Math.min(1, clipMin + 0.08);
+
+        var fx = ent.forward && typeof ent.forward[0] === "number" ? ent.forward[0] : 0;
+        var fz = ent.forward && typeof ent.forward[2] === "number" ? ent.forward[2] : -1;
+        var fLen = Math.hypot(fx, fz);
+        if (fLen > 1e-4) {
+          fx /= fLen;
+          fz /= fLen;
+        } else {
+          fx = 0;
+          fz = -1;
+        }
+        // Local +X right = cross(forward, +Y) = (-fz, fx); Local +Y nose = forward = (fx, fz)
+        var rx = -fz;
+        var rz = fx;
+        var cx = (bMin[0] + bMax[0]) * 0.5;
+        var cz = (bMin[2] + bMax[2]) * 0.5;
+
+        function localToWorld(lx, ly, lz) {
+          return [
+            cx + lx * rx + lz * fx,
+            bMin[1] + ly,
+            cz + lx * rz + lz * fz
+          ];
+        }
+
+        function drawQuad(p0, p1, p2, p3, fillStyle, strokeStyle) {
+          ctx.fillStyle = fillStyle;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.lineTo(p3.x, p3.y);
+          ctx.closePath();
+          ctx.fill();
+          if (strokeStyle) {
+            ctx.strokeStyle = strokeStyle;
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+          }
+        }
+
+        var outlineCol = state.showOutline
+          ? (isSel ? "#ffffff" : (isLight ? "rgba(15, 23, 42, 0.55)" : "rgba(6, 10, 18, 0.78)"))
+          : null;
+
+        ctx.save();
+        ctx.globalAlpha = Math.max(0.25, ent.alpha);
+
+        if (preview && Array.isArray(preview.grid) && Array.isArray(preview.layers) && preview.layers.length > 0) {
+          var gw = preview.grid[0] || 1;
+          var gl = preview.grid[1] || 1;
+          var gh = preview.grid[2] || preview.layers.length;
+          var pal = Array.isArray(preview.palette) ? preview.palette : [col];
+          var cellX = sizeX / gw;
+          var cellZ = sizeZ / gl;
+          var cellY = sizeY / gh;
+
+          // Determine back-to-front painter's iteration order along grid X and Y
+          var pO = project(cx, bMin[1], cz);
+          var pDx = project(cx + rx, bMin[1], cz + rz);
+          var pDy = project(cx + fx, bMin[1], cz + fz);
+          var xStart = pDx.depth >= pO.depth ? 0 : gw - 1;
+          var xEnd = pDx.depth >= pO.depth ? gw : -1;
+          var xStep = pDx.depth >= pO.depth ? 1 : -1;
+          var yStart = pDy.depth >= pO.depth ? 0 : gl - 1;
+          var yEnd = pDy.depth >= pO.depth ? gl : -1;
+          var yStep = pDy.depth >= pO.depth ? 1 : -1;
+
+          var zIdxMin = Math.max(0, Math.floor(clipMin * gh));
+          var zIdxMax = Math.min(gh - 1, Math.max(zIdxMin, Math.ceil(clipMax * gh) - 1));
+
+          for (var iz = zIdxMin; iz <= zIdxMax; iz++) {
+            var layer = preview.layers[iz] || "";
+            var zNorm = gh > 1 ? iz / (gh - 1) : 1;
+            var shade = 0.74 + 0.32 * zNorm;
+            var ly0 = iz * cellY;
+            var ly1 = (iz + 1) * cellY;
+
+            for (var iy = yStart; iy !== yEnd; iy += yStep) {
+              var lz0 = -sizeZ * 0.5 + iy * cellZ;
+              var lz1 = lz0 + cellZ;
+              var rowOff = iy * gw;
+              for (var ix = xStart; ix !== xEnd; ix += xStep) {
+                var ch = layer.charAt(rowOff + ix);
+                if (!ch || ch === ".") continue;
+                var code = ch.charCodeAt(0);
+                var palIdx = code >= 48 && code <= 57 ? code - 48 : (code >= 97 ? code - 87 : 0);
+                var baseHex = pal[palIdx] || col;
+                var lx0 = -sizeX * 0.5 + ix * cellX;
+                var lx1 = lx0 + cellX;
+
+                var w00 = localToWorld(lx0, ly1, lz0);
+                var w10 = localToWorld(lx1, ly1, lz0);
+                var w11 = localToWorld(lx1, ly1, lz1);
+                var w01 = localToWorld(lx0, ly1, lz1);
+                var t0 = project(w00[0], w00[1], w00[2]);
+                var t1 = project(w10[0], w10[1], w10[2]);
+                var t2 = project(w11[0], w11[1], w11[2]);
+                var t3 = project(w01[0], w01[1], w01[2]);
+
+                if (state.viewMode !== "top") {
+                  var b00 = localToWorld(lx0, ly0, lz0);
+                  var b10 = localToWorld(lx1, ly0, lz0);
+                  var b11 = localToWorld(lx1, ly0, lz1);
+                  var b01 = localToWorld(lx0, ly0, lz1);
+                  var q0 = project(b00[0], b00[1], b00[2]);
+                  var q1 = project(b10[0], b10[1], b10[2]);
+                  var q2 = project(b11[0], b11[1], b11[2]);
+                  var q3 = project(b01[0], b01[1], b01[2]);
+                  var sideCol = shadeColor(baseHex, shade * 0.72, -6);
+                  var sideCol2 = shadeColor(baseHex, shade * 0.84, -3);
+                  drawQuad(q0, q1, t1, t0, sideCol, null);
+                  drawQuad(q1, q2, t2, t1, sideCol2, null);
+                  drawQuad(q2, q3, t3, t2, sideCol, null);
+                  drawQuad(q3, q0, t0, t3, sideCol2, null);
+                }
+                drawQuad(t0, t1, t2, t3, shadeColor(baseHex, shade, 4), outlineCol);
+              }
+            }
+          }
+        } else {
+          // Procedural stacked-slice preview from entity bounds, tag palette, and orientation
+          var sliceCount = 8;
+          var sStart = Math.max(0, Math.floor(clipMin * sliceCount));
+          var sEnd = Math.min(sliceCount - 1, Math.max(sStart, Math.ceil(clipMax * sliceCount) - 1));
+          var tagKey = String(ent.tag || "prop").toLowerCase();
+
+          for (var s = sStart; s <= sEnd; s++) {
+            var frac = sliceCount > 1 ? s / (sliceCount - 1) : 1;
+            var lyTop = ((s + 1) / sliceCount) * sizeY;
+            var lyBot = (s / sliceCount) * sizeY;
+            var shrinkX = 1.0;
+            var shrinkZ = 1.0;
+
+            if (tagKey === "tree" || tagKey === "foliage") {
+              if (frac < 0.3) { shrinkX = 0.32; shrinkZ = 0.32; }
+              else { shrinkX = Math.max(0.25, 1.15 - frac * 0.9); shrinkZ = shrinkX; }
+            } else if (tagKey === "cloud") {
+              var bulge = Math.sin(Math.max(0.15, frac) * Math.PI);
+              shrinkX = 0.58 + 0.42 * bulge;
+              shrinkZ = 0.58 + 0.42 * bulge;
+            } else if (tagKey === "player" || tagKey === "enemy") {
+              shrinkX = frac > 0.65 ? 0.55 : 0.92;
+              shrinkZ = frac > 0.65 ? 0.62 : 0.95;
+            } else {
+              shrinkX = frac > 0.78 ? 0.86 : 0.96;
+              shrinkZ = frac > 0.78 ? 0.86 : 0.96;
+            }
+
+            var hx = sizeX * 0.5 * shrinkX;
+            var hz = sizeZ * 0.5 * shrinkZ;
+            var sliceHex = col;
+            if ((tagKey === "tree" || tagKey === "foliage") && frac < 0.3) {
+              sliceHex = "#8b5a3c";
+            }
+
+            var st0 = localToWorld(-hx, lyTop, -hz);
+            var st1 = localToWorld(hx, lyTop, -hz);
+            var st2 = localToWorld(hx, lyTop, hz);
+            var st3 = localToWorld(-hx, lyTop, hz);
+            var pt0 = project(st0[0], st0[1], st0[2]);
+            var pt1 = project(st1[0], st1[1], st1[2]);
+            var pt2 = project(st2[0], st2[1], st2[2]);
+            var pt3 = project(st3[0], st3[1], st3[2]);
+
+            var sShade = 0.72 + 0.34 * frac;
+            if (state.viewMode !== "top") {
+              var sb0 = localToWorld(-hx, lyBot, -hz);
+              var sb1 = localToWorld(hx, lyBot, -hz);
+              var sb2 = localToWorld(hx, lyBot, hz);
+              var sb3 = localToWorld(-hx, lyBot, hz);
+              var pb0 = project(sb0[0], sb0[1], sb0[2]);
+              var pb1 = project(sb1[0], sb1[1], sb1[2]);
+              var pb2 = project(sb2[0], sb2[1], sb2[2]);
+              var pb3 = project(sb3[0], sb3[1], sb3[2]);
+              var skirtDark = shadeColor(sliceHex, sShade * 0.70, -8);
+              var skirtMid = shadeColor(sliceHex, sShade * 0.82, -4);
+              drawQuad(pb0, pb1, pt1, pt0, skirtDark, null);
+              drawQuad(pb1, pb2, pt2, pt1, skirtMid, null);
+              drawQuad(pb2, pb3, pt3, pt2, skirtDark, null);
+              drawQuad(pb3, pb0, pt0, pt3, skirtMid, null);
+            }
+            drawQuad(pt0, pt1, pt2, pt3, shadeColor(sliceHex, sShade, 8), outlineCol);
+          }
+        }
+        ctx.restore();
+      }
+
       function drawEntity(ent, project, isLight) {
         var col = colorForTag(ent.tag);
         var isSel = state.selectedId === ent.id;
@@ -1250,43 +1687,51 @@ export function renderViewportAppHtml(): string {
           ctx.fill();
         }
 
-        // Filled translucent base / top polygon
-        ctx.save();
-        ctx.globalAlpha = Math.max(0.25, ent.alpha * (isSel ? 0.42 : 0.22));
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.moveTo(c010.x, c010.y);
-        ctx.lineTo(c110.x, c110.y);
-        ctx.lineTo(c111.x, c111.y);
-        ctx.lineTo(c011.x, c011.y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-
-        // Bounding box wireframe
-        ctx.strokeStyle = isSel ? "#ffffff" : col;
-        ctx.lineWidth = isSel ? 2.2 : 1.4;
-        ctx.beginPath();
-        if (state.viewMode === "top") {
-          ctx.moveTo(c000.x, c000.y);
-          ctx.lineTo(c100.x, c100.y);
-          ctx.lineTo(c101.x, c101.y);
-          ctx.lineTo(c001.x, c001.y);
-          ctx.closePath();
-        } else {
-          // Bottom face
-          ctx.moveTo(c000.x, c000.y); ctx.lineTo(c100.x, c100.y);
-          ctx.lineTo(c101.x, c101.y); ctx.lineTo(c001.x, c001.y); ctx.closePath();
-          // Top face
-          ctx.moveTo(c010.x, c010.y); ctx.lineTo(c110.x, c110.y);
-          ctx.lineTo(c111.x, c111.y); ctx.lineTo(c011.x, c011.y); ctx.closePath();
-          // Vertical edges
-          ctx.moveTo(c000.x, c000.y); ctx.lineTo(c010.x, c010.y);
-          ctx.moveTo(c100.x, c100.y); ctx.lineTo(c110.x, c110.y);
-          ctx.moveTo(c101.x, c101.y); ctx.lineTo(c111.x, c111.y);
-          ctx.moveTo(c001.x, c001.y); ctx.lineTo(c011.x, c011.y);
+        if (state.renderMode === "voxel") {
+          drawEntityVoxelSlices(ent, project, isLight, col, isSel, bMin, bMax);
         }
-        ctx.stroke();
+
+        // Filled translucent base / top polygon (Box Schematic mode)
+        if (state.renderMode !== "voxel") {
+          ctx.save();
+          ctx.globalAlpha = Math.max(0.25, ent.alpha * (isSel ? 0.42 : 0.22));
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.moveTo(c010.x, c010.y);
+          ctx.lineTo(c110.x, c110.y);
+          ctx.lineTo(c111.x, c111.y);
+          ctx.lineTo(c011.x, c011.y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Bounding box wireframe (full in Box Schematic mode, selection highlight in Voxel Slices mode)
+        if (state.renderMode !== "voxel" || isSel) {
+          ctx.strokeStyle = isSel ? "#ffffff" : col;
+          ctx.lineWidth = isSel ? 2.2 : 1.4;
+          ctx.beginPath();
+          if (state.viewMode === "top") {
+            ctx.moveTo(c000.x, c000.y);
+            ctx.lineTo(c100.x, c100.y);
+            ctx.lineTo(c101.x, c101.y);
+            ctx.lineTo(c001.x, c001.y);
+            ctx.closePath();
+          } else {
+            // Bottom face
+            ctx.moveTo(c000.x, c000.y); ctx.lineTo(c100.x, c100.y);
+            ctx.lineTo(c101.x, c101.y); ctx.lineTo(c001.x, c001.y); ctx.closePath();
+            // Top face
+            ctx.moveTo(c010.x, c010.y); ctx.lineTo(c110.x, c110.y);
+            ctx.lineTo(c111.x, c111.y); ctx.lineTo(c011.x, c011.y); ctx.closePath();
+            // Vertical edges
+            ctx.moveTo(c000.x, c000.y); ctx.lineTo(c010.x, c010.y);
+            ctx.moveTo(c100.x, c100.y); ctx.lineTo(c110.x, c110.y);
+            ctx.moveTo(c101.x, c101.y); ctx.lineTo(c111.x, c111.y);
+            ctx.moveTo(c001.x, c001.y); ctx.lineTo(c011.x, c011.y);
+          }
+          ctx.stroke();
+        }
 
         // Orientation forward arrow
         var arrowLen = Math.max(2.5, Math.max(ent.bounds.size[0], ent.bounds.size[2]) * 0.85);
@@ -1381,11 +1826,37 @@ export function renderViewportAppHtml(): string {
       }
 
       // Wire UI controls
+      btnModeBox.addEventListener("click", function () {
+        state.renderMode = "box";
+        btnModeBox.classList.add("active");
+        btnModeVoxel.classList.remove("active");
+        updateViewChip();
+        draw();
+      });
+
+      btnModeVoxel.addEventListener("click", function () {
+        state.renderMode = "voxel";
+        btnModeVoxel.classList.add("active");
+        btnModeBox.classList.remove("active");
+        updateViewChip();
+        draw();
+      });
+
+      btnOutline.addEventListener("click", function () {
+        state.showOutline = !state.showOutline;
+        if (state.showOutline) {
+          btnOutline.classList.add("active");
+        } else {
+          btnOutline.classList.remove("active");
+        }
+        draw();
+      });
+
       btnIso.addEventListener("click", function () {
         state.viewMode = "iso";
         btnIso.classList.add("active");
         btnTop.classList.remove("active");
-        viewChipEl.textContent = "ISO 2.5D | Drag to pan, scroll to zoom";
+        updateViewChip();
         draw();
       });
 
@@ -1393,7 +1864,7 @@ export function renderViewportAppHtml(): string {
         state.viewMode = "top";
         btnTop.classList.add("active");
         btnIso.classList.remove("active");
-        viewChipEl.textContent = "TOP-DOWN XZ | Drag to pan, scroll to zoom";
+        updateViewChip();
         draw();
       });
 

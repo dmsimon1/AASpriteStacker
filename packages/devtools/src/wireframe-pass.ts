@@ -14,6 +14,7 @@ import {
   vec3Norm,
 } from "@aastack/core";
 import type { Quat, SceneWorld, Vec3, WorldPass, WorldPassContext } from "@aastack/core";
+import { resolveObb2DYaw } from "@aastack/kernel/physics";
 import type { BodyKind, ForceField, PhysicsWorld } from "@aastack/kernel/physics";
 
 /** Interleaved float layout per vertex: [x, y, z, r, g, b, a]. */
@@ -167,6 +168,49 @@ class LineVertexBuilder {
     this.line(x1, y0, z0, x1, y1, z0, color);
     this.line(x1, y0, z1, x1, y1, z1, color);
     this.line(x0, y0, z1, x0, y1, z1, color);
+  }
+
+  obb2d(
+    cx: number,
+    cy: number,
+    cz: number,
+    hx: number,
+    hy: number,
+    hz: number,
+    cosY: number,
+    sinY: number,
+    color: RgbaColor,
+  ): void {
+    const y0 = cy - hy;
+    const y1 = cy + hy;
+    // Local +X -> (cosY, -sinY), Local +Z -> (sinY, cosY) in right-handed Y-up
+    const ax = cosY * hx;
+    const az = -sinY * hx;
+    const bx = sinY * hz;
+    const bz = cosY * hz;
+
+    const c0x = cx - ax - bx, c0z = cz - az - bz;
+    const c1x = cx + ax - bx, c1z = cz + az - bz;
+    const c2x = cx + ax + bx, c2z = cz + az + bz;
+    const c3x = cx - ax + bx, c3z = cz - az + bz;
+
+    // Bottom rectangle
+    this.line(c0x, y0, c0z, c1x, y0, c1z, color);
+    this.line(c1x, y0, c1z, c2x, y0, c2z, color);
+    this.line(c2x, y0, c2z, c3x, y0, c3z, color);
+    this.line(c3x, y0, c3z, c0x, y0, c0z, color);
+
+    // Top rectangle
+    this.line(c0x, y1, c0z, c1x, y1, c1z, color);
+    this.line(c1x, y1, c1z, c2x, y1, c2z, color);
+    this.line(c2x, y1, c2z, c3x, y1, c3z, color);
+    this.line(c3x, y1, c3z, c0x, y1, c0z, color);
+
+    // Vertical pillars
+    this.line(c0x, y0, c0z, c0x, y1, c0z, color);
+    this.line(c1x, y0, c1z, c1x, y1, c1z, color);
+    this.line(c2x, y0, c2z, c2x, y1, c2z, color);
+    this.line(c3x, y0, c3z, c3x, y1, c3z, color);
   }
 
   ring(
@@ -332,6 +376,9 @@ export function buildWireframeVertices(
       const shape = body.shape;
       if (shape.type === "aabb") {
         builder.aabb(px, py, pz, shape.halfExtents[0], shape.halfExtents[1], shape.halfExtents[2], color);
+      } else if (shape.type === "obb2d") {
+        const [cosY, sinY] = resolveObb2DYaw(shape, body.rot);
+        builder.obb2d(px, py, pz, shape.halfExtents[0], shape.halfExtents[1], shape.halfExtents[2], cosY, sinY, color);
       } else if (shape.type === "sphere") {
         builder.sphere(px, py, pz, Math.max(0.01, shape.radius), segments, color);
       } else {

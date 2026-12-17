@@ -548,3 +548,5 @@ export function compileBlueprint(spec: BlueprintSpec, opts?: CompileBlueprintOpt
 
 export * from "./canvas.js";
 export * from "./presets.js";
+export * from "./rig.js";
+export * from "./preview.js";

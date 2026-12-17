@@ -11,11 +11,7 @@
 import {
   clamp,
   lerp,
-  normalizeScale3,
-  quatIdentity,
-  quatSlerp,
   SpriteStackAnimator,
-  vec3Lerp,
 } from "@aastack/core/sim";
 import type { Quat, SceneWorld, SpriteStackClip, Vec3 } from "@aastack/core/sim";
 
@@ -425,7 +421,110 @@ export class AnimFSM {
   }
 }
 
-// ---- Articulated Socket-Hierarchy RigAnimator ----
+// ---- O(1) 120 Hz Flat LUT Baked Motion Curves ----
+
+export interface BakedPartCurve {
+  partId: string;
+  loopSecs: number;
+  sampleRate: number;
+  sampleCount: number;
+  /** Flat 7 floats/sample: [px, py, pz, rx, ry, rz, scale] */
+  data: Float32Array;
+}
+
+export interface BakedCurveSample {
+  pos: Vec3;
+  rotEuler: Vec3;
+  scale: number;
+}
+
+/**
+ * Pre-bake a procedural periodic motion function into a flat 7-float/sample Float32Array LUT
+ * (default 120 Hz) for O(1) zero-GC crowd articulation sampling.
+ */
+export function bakeMotionCurve(
+  partId: string,
+  loopSecs: number,
+  fn: (t: number) => { pos?: Vec3; rotEuler?: Vec3; scale?: number },
+  opts?: { sampleRate?: number },
+): BakedPartCurve {
+  const sampleRate = Math.max(1, Math.round(opts?.sampleRate ?? 120));
+  const safeLoop = Math.max(1e-4, loopSecs);
+  const sampleCount = Math.max(2, Math.round(safeLoop * sampleRate));
+  const data = new Float32Array(sampleCount * 7);
+
+  for (let i = 0; i < sampleCount; i++) {
+    const t = (i / sampleCount) * safeLoop;
+    const s = fn(t);
+    const o = i * 7;
+    if (s.pos) {
+      data[o] = s.pos[0];
+      data[o + 1] = s.pos[1];
+      data[o + 2] = s.pos[2];
+    }
+    if (s.rotEuler) {
+      data[o + 3] = s.rotEuler[0];
+      data[o + 4] = s.rotEuler[1];
+      data[o + 5] = s.rotEuler[2];
+    }
+    data[o + 6] = s.scale ?? 1;
+  }
+
+  return { partId, loopSecs: safeLoop, sampleRate, sampleCount, data };
+}
+
+/**
+ * O(1) periodic LUT sampler with linear interpolation (or crisp stepped snap when `stepped === true`).
+ * Writes into `out` when provided for strictly zero-GC sampling.
+ */
+export function sampleBakedCurve(
+  lut: BakedPartCurve,
+  t: number,
+  out?: BakedCurveSample,
+  stepped = false,
+): BakedCurveSample {
+  const dst: BakedCurveSample = out ?? {
+    pos: [0, 0, 0],
+    rotEuler: [0, 0, 0],
+    scale: 1,
+  };
+  const n = lut.sampleCount;
+  const d = lut.data;
+  if (n <= 0 || d.length < 7) return dst;
+
+  const loop = lut.loopSecs > 1e-6 ? lut.loopSecs : 1;
+  const wrapped = ((t % loop) + loop) % loop;
+  const fIdx = (wrapped / loop) * n;
+  const iBase = Math.floor(fIdx);
+  const i0 = iBase >= n ? 0 : iBase < 0 ? 0 : iBase;
+  const o0 = i0 * 7;
+
+  if (stepped || n === 1) {
+    dst.pos[0] = d[o0];
+    dst.pos[1] = d[o0 + 1];
+    dst.pos[2] = d[o0 + 2];
+    dst.rotEuler[0] = d[o0 + 3];
+    dst.rotEuler[1] = d[o0 + 4];
+    dst.rotEuler[2] = d[o0 + 5];
+    dst.scale = d[o0 + 6];
+    return dst;
+  }
+
+  const frac = fIdx - iBase;
+  const i1 = i0 + 1 >= n ? 0 : i0 + 1;
+  const o1 = i1 * 7;
+
+  dst.pos[0] = d[o0] + (d[o1] - d[o0]) * frac;
+  dst.pos[1] = d[o0 + 1] + (d[o1 + 1] - d[o0 + 1]) * frac;
+  dst.pos[2] = d[o0 + 2] + (d[o1 + 2] - d[o0 + 2]) * frac;
+  dst.rotEuler[0] = d[o0 + 3] + (d[o1 + 3] - d[o0 + 3]) * frac;
+  dst.rotEuler[1] = d[o0 + 4] + (d[o1 + 4] - d[o0 + 4]) * frac;
+  dst.rotEuler[2] = d[o0 + 5] + (d[o1 + 5] - d[o0 + 5]) * frac;
+  dst.scale = d[o0 + 6] + (d[o1 + 6] - d[o0 + 6]) * frac;
+  return dst;
+}
+
+// ---- Articulated Socket-Hierarchy RigAnimator (Zero-GC Steady State) ----
 
 export interface RigKeyframe {
   time: number;
@@ -442,54 +541,236 @@ export interface RigClip {
   tracks: Record<string, RigKeyframe[]>;
 }
 
-interface SampledPose {
-  pos?: Vec3;
-  rot?: Quat;
-  scale?: Vec3;
+interface MutablePose {
+  hasPos: boolean;
+  px: number;
+  py: number;
+  pz: number;
+  hasRot: boolean;
+  rx: number;
+  ry: number;
+  rz: number;
+  rw: number;
+  hasScale: boolean;
+  sx: number;
+  sy: number;
+  sz: number;
 }
 
-function sampleTrack(frames: RigKeyframe[], time: number): SampledPose {
-  if (frames.length === 0) return {};
-  if (frames.length === 1 || time <= frames[0].time) {
+interface RigOverlayEntry {
+  clipId: string;
+  time: number;
+  weight: number;
+  mask: Set<string>;
+}
+
+function createMutablePose(): MutablePose {
+  return {
+    hasPos: false,
+    px: 0,
+    py: 0,
+    pz: 0,
+    hasRot: false,
+    rx: 0,
+    ry: 0,
+    rz: 0,
+    rw: 1,
+    hasScale: false,
+    sx: 1,
+    sy: 1,
+    sz: 1,
+  };
+}
+
+function resetPose(p: MutablePose): void {
+  p.hasPos = false;
+  p.hasRot = false;
+  p.hasScale = false;
+}
+
+function slerpIntoPose(
+  ax: number,
+  ay: number,
+  az: number,
+  aw: number,
+  bx: number,
+  by: number,
+  bz: number,
+  bw: number,
+  t: number,
+  out: MutablePose,
+): void {
+  let dot = ax * bx + ay * by + az * bz + aw * bw;
+  let qbx = bx;
+  let qby = by;
+  let qbz = bz;
+  let qbw = bw;
+  if (dot < 0) {
+    dot = -dot;
+    qbx = -qbx;
+    qby = -qby;
+    qbz = -qbz;
+    qbw = -qbw;
+  }
+  let rx: number;
+  let ry: number;
+  let rz: number;
+  let rw: number;
+  if (dot > 0.9995) {
+    rx = ax + (qbx - ax) * t;
+    ry = ay + (qby - ay) * t;
+    rz = az + (qbz - az) * t;
+    rw = aw + (qbw - aw) * t;
+  } else {
+    const theta = Math.acos(clamp(dot, -1, 1));
+    const invSin = 1 / Math.sin(theta);
+    const wa = Math.sin((1 - t) * theta) * invSin;
+    const wb = Math.sin(t * theta) * invSin;
+    rx = ax * wa + qbx * wb;
+    ry = ay * wa + qby * wb;
+    rz = az * wa + qbz * wb;
+    rw = aw * wa + qbw * wb;
+  }
+  const len = Math.hypot(rx, ry, rz, rw);
+  if (len > 1e-8) {
+    const inv = 1 / len;
+    out.rx = rx * inv;
+    out.ry = ry * inv;
+    out.rz = rz * inv;
+    out.rw = rw * inv;
+  } else {
+    out.rx = 0;
+    out.ry = 0;
+    out.rz = 0;
+    out.rw = 1;
+  }
+  out.hasRot = true;
+}
+
+function writeScaleInto(s: number | Vec3, out: MutablePose): void {
+  if (typeof s === "number") {
+    out.sx = s;
+    out.sy = s;
+    out.sz = s;
+  } else {
+    out.sx = s[0];
+    out.sy = s[1];
+    out.sz = s[2];
+  }
+  out.hasScale = true;
+}
+
+function sampleTrackInto(frames: RigKeyframe[], time: number, out: MutablePose): void {
+  resetPose(out);
+  const len = frames.length;
+  if (len === 0) return;
+
+  if (len === 1 || time <= frames[0].time) {
     const f = frames[0];
-    return {
-      pos: f.pos ? [...f.pos] : undefined,
-      rot: f.rot ? [...f.rot] : undefined,
-      scale: f.scale !== undefined ? normalizeScale3(f.scale) : undefined,
-    };
+    if (f.pos) {
+      out.px = f.pos[0];
+      out.py = f.pos[1];
+      out.pz = f.pos[2];
+      out.hasPos = true;
+    }
+    if (f.rot) {
+      out.rx = f.rot[0];
+      out.ry = f.rot[1];
+      out.rz = f.rot[2];
+      out.rw = f.rot[3];
+      out.hasRot = true;
+    }
+    if (f.scale !== undefined) writeScaleInto(f.scale, out);
+    return;
   }
-  const last = frames[frames.length - 1];
+
+  const last = frames[len - 1];
   if (time >= last.time) {
-    return {
-      pos: last.pos ? [...last.pos] : undefined,
-      rot: last.rot ? [...last.rot] : undefined,
-      scale: last.scale !== undefined ? normalizeScale3(last.scale) : undefined,
-    };
+    if (last.pos) {
+      out.px = last.pos[0];
+      out.py = last.pos[1];
+      out.pz = last.pos[2];
+      out.hasPos = true;
+    }
+    if (last.rot) {
+      out.rx = last.rot[0];
+      out.ry = last.rot[1];
+      out.rz = last.rot[2];
+      out.rw = last.rot[3];
+      out.hasRot = true;
+    }
+    if (last.scale !== undefined) writeScaleInto(last.scale, out);
+    return;
   }
+
   let idx = 0;
-  while (idx < frames.length - 2 && frames[idx + 1].time < time) idx++;
+  while (idx < len - 2 && frames[idx + 1].time < time) idx++;
   const a = frames[idx];
   const b = frames[idx + 1];
   const span = Math.max(1e-5, b.time - a.time);
   const t = clamp((time - a.time) / span, 0, 1);
 
-  return {
-    pos: a.pos && b.pos ? vec3Lerp(a.pos, b.pos, t) : a.pos ? [...a.pos] : b.pos ? [...b.pos] : undefined,
-    rot: a.rot && b.rot ? quatSlerp(a.rot, b.rot, t) : a.rot ? [...a.rot] : b.rot ? [...b.rot] : undefined,
-    scale:
-      a.scale !== undefined && b.scale !== undefined
-        ? vec3Lerp(normalizeScale3(a.scale), normalizeScale3(b.scale), t)
-        : a.scale !== undefined
-          ? normalizeScale3(a.scale)
-          : b.scale !== undefined
-            ? normalizeScale3(b.scale)
-            : undefined,
-  };
+  if (a.pos && b.pos) {
+    out.px = a.pos[0] + (b.pos[0] - a.pos[0]) * t;
+    out.py = a.pos[1] + (b.pos[1] - a.pos[1]) * t;
+    out.pz = a.pos[2] + (b.pos[2] - a.pos[2]) * t;
+    out.hasPos = true;
+  } else if (a.pos) {
+    out.px = a.pos[0];
+    out.py = a.pos[1];
+    out.pz = a.pos[2];
+    out.hasPos = true;
+  } else if (b.pos) {
+    out.px = b.pos[0];
+    out.py = b.pos[1];
+    out.pz = b.pos[2];
+    out.hasPos = true;
+  }
+
+  if (a.rot && b.rot) {
+    slerpIntoPose(a.rot[0], a.rot[1], a.rot[2], a.rot[3], b.rot[0], b.rot[1], b.rot[2], b.rot[3], t, out);
+  } else if (a.rot) {
+    out.rx = a.rot[0];
+    out.ry = a.rot[1];
+    out.rz = a.rot[2];
+    out.rw = a.rot[3];
+    out.hasRot = true;
+  } else if (b.rot) {
+    out.rx = b.rot[0];
+    out.ry = b.rot[1];
+    out.rz = b.rot[2];
+    out.rw = b.rot[3];
+    out.hasRot = true;
+  }
+
+  if (a.scale !== undefined && b.scale !== undefined) {
+    const asx = typeof a.scale === "number" ? a.scale : a.scale[0];
+    const asy = typeof a.scale === "number" ? a.scale : a.scale[1];
+    const asz = typeof a.scale === "number" ? a.scale : a.scale[2];
+    const bsx = typeof b.scale === "number" ? b.scale : b.scale[0];
+    const bsy = typeof b.scale === "number" ? b.scale : b.scale[1];
+    const bsz = typeof b.scale === "number" ? b.scale : b.scale[2];
+    out.sx = asx + (bsx - asx) * t;
+    out.sy = asy + (bsy - asy) * t;
+    out.sz = asz + (bsz - asz) * t;
+    out.hasScale = true;
+  } else if (a.scale !== undefined) {
+    writeScaleInto(a.scale, out);
+  } else if (b.scale !== undefined) {
+    writeScaleInto(b.scale, out);
+  }
+}
+
+function advanceClipTime(clip: RigClip, t: number, dt: number): number {
+  const next = t + dt;
+  if (clip.duration <= 1e-5) return 0;
+  return clip.loop !== false ? next % clip.duration : Math.min(clip.duration, next);
 }
 
 /**
  * Articulated socket-hierarchy rig animator with smooth quatSlerp crossfades,
  * part layer masks (e.g. lower-body walk + upper-body aim), and procedural aim overrides.
+ * Zero per-tick heap allocations in steady state via cached part ID lists and reusable scratch poses.
  */
 export class RigAnimator {
   private clips = new Map<string, RigClip>();
@@ -499,11 +780,21 @@ export class RigAnimator {
   private prevTime = 0;
   private fadeElapsed = 0;
   private fadeDuration = 0;
-  private overlays = new Map<string, { clipId: string; time: number; weight: number; mask: Set<string> }>();
+  private overlays = new Map<string, RigOverlayEntry>();
+  private overlayList: RigOverlayEntry[] = [];
   private aimOverrides = new Map<string, { rot: Quat; weight: number }>();
+
+  // Cached part list & reusable scratch poses for zero-GC step()
+  private allPartIds: string[] = [];
+  private partIdsDirty = true;
+  private scratchPartSet = new Set<string>();
+  private scratchPose = createMutablePose();
+  private scratchPrevPose = createMutablePose();
+  private scratchOverlayPose = createMutablePose();
 
   registerClip(clip: RigClip): void {
     this.clips.set(clip.id, clip);
+    this.partIdsDirty = true;
   }
 
   /** Play or smoothly crossfade to a registered rig clip. */
@@ -522,22 +813,68 @@ export class RigAnimator {
     this.currentTime = 0;
   }
 
+  private rebuildOverlayList(): void {
+    this.overlayList.length = 0;
+    for (const ov of this.overlays.values()) {
+      this.overlayList.push(ov);
+    }
+  }
+
   /** Layer a secondary clip over a subset of articulated socket parts (e.g. upper body aim/reload). */
   setLayerOverlay(layerName: string, clipId: string, partIds: string[], weight = 1): void {
     this.overlays.set(layerName, { clipId, time: 0, weight: clamp(weight, 0, 1), mask: new Set(partIds) });
+    this.rebuildOverlayList();
+    this.partIdsDirty = true;
   }
 
   clearLayerOverlay(layerName: string): void {
-    this.overlays.delete(layerName);
+    if (this.overlays.delete(layerName)) {
+      this.rebuildOverlayList();
+      this.partIdsDirty = true;
+    }
   }
 
   /** Apply a procedural look/aim rotation override on any socket child part (e.g. turret or head). */
   setAimOverride(partEntityId: string, rot: Quat, weight = 1): void {
-    this.aimOverrides.set(partEntityId, { rot: [...rot], weight: clamp(weight, 0, 1) });
+    const existing = this.aimOverrides.get(partEntityId);
+    if (existing) {
+      existing.rot[0] = rot[0];
+      existing.rot[1] = rot[1];
+      existing.rot[2] = rot[2];
+      existing.rot[3] = rot[3];
+      existing.weight = clamp(weight, 0, 1);
+    } else {
+      this.aimOverrides.set(partEntityId, { rot: [rot[0], rot[1], rot[2], rot[3]], weight: clamp(weight, 0, 1) });
+      this.partIdsDirty = true;
+    }
   }
 
   clearAimOverride(partEntityId: string): void {
-    this.aimOverrides.delete(partEntityId);
+    if (this.aimOverrides.delete(partEntityId)) {
+      this.partIdsDirty = true;
+    }
+  }
+
+  private ensurePartIds(): string[] {
+    if (this.partIdsDirty) {
+      const seen = this.scratchPartSet;
+      seen.clear();
+      for (const clip of this.clips.values()) {
+        for (const k in clip.tracks) {
+          seen.add(k);
+        }
+      }
+      for (let i = 0; i < this.overlayList.length; i++) {
+        for (const k of this.overlayList[i].mask) seen.add(k);
+      }
+      for (const k of this.aimOverrides.keys()) seen.add(k);
+
+      this.allPartIds.length = 0;
+      for (const k of seen) this.allPartIds.push(k);
+      seen.clear();
+      this.partIdsDirty = false;
+    }
+    return this.allPartIds;
   }
 
   step(world: SceneWorld, dt: number): void {
@@ -545,19 +882,13 @@ export class RigAnimator {
     const curClip = this.currentClipId ? this.clips.get(this.currentClipId) : undefined;
     if (!curClip) return;
 
-    const advanceTime = (clip: RigClip, t: number): number => {
-      const next = t + safeDt;
-      if (clip.duration <= 1e-5) return 0;
-      return clip.loop !== false ? next % clip.duration : Math.min(clip.duration, next);
-    };
-
-    this.currentTime = advanceTime(curClip, this.currentTime);
+    this.currentTime = advanceClipTime(curClip, this.currentTime, safeDt);
     let fadeW = 1;
     let prevClip: RigClip | undefined;
     if (this.prevClipId && this.fadeDuration > 0) {
       prevClip = this.clips.get(this.prevClipId);
       if (prevClip) {
-        this.prevTime = advanceTime(prevClip, this.prevTime);
+        this.prevTime = advanceClipTime(prevClip, this.prevTime, safeDt);
         this.fadeElapsed += safeDt;
         fadeW = clamp(this.fadeElapsed / this.fadeDuration, 0, 1);
         if (fadeW >= 1) {
@@ -568,60 +899,153 @@ export class RigAnimator {
       }
     }
 
-    // Collect all affected part entity IDs
-    const partIds = new Set<string>(Object.keys(curClip.tracks));
-    if (prevClip) for (const k of Object.keys(prevClip.tracks)) partIds.add(k);
-    for (const ov of this.overlays.values()) {
+    const overlays = this.overlayList;
+    const ovCount = overlays.length;
+    for (let i = 0; i < ovCount; i++) {
+      const ov = overlays[i];
       const ovClip = this.clips.get(ov.clipId);
       if (ovClip) {
-        ov.time = advanceTime(ovClip, ov.time);
-        for (const k of ov.mask) partIds.add(k);
+        ov.time = advanceClipTime(ovClip, ov.time, safeDt);
       }
     }
-    for (const k of this.aimOverrides.keys()) partIds.add(k);
 
-    for (const partId of partIds) {
+    const partIds = this.ensurePartIds();
+    const pose = this.scratchPose;
+    const prevPose = this.scratchPrevPose;
+    const ovPose = this.scratchOverlayPose;
+    const hasAim = this.aimOverrides.size > 0;
+
+    for (let pIdx = 0; pIdx < partIds.length; pIdx++) {
+      const partId = partIds[pIdx];
       const ent = world.getEntity(partId);
       if (!ent) continue;
 
-      let pose: SampledPose = curClip.tracks[partId]
-        ? sampleTrack(curClip.tracks[partId], this.currentTime)
-        : {};
-
-      if (prevClip && prevClip.tracks[partId] && fadeW < 1) {
-        const pPose = sampleTrack(prevClip.tracks[partId], this.prevTime);
-        if (pPose.pos && pose.pos) pose.pos = vec3Lerp(pPose.pos, pose.pos, fadeW);
-        else if (pPose.pos) pose.pos = pPose.pos;
-        if (pPose.rot && pose.rot) pose.rot = quatSlerp(pPose.rot, pose.rot, fadeW);
-        else if (pPose.rot) pose.rot = pPose.rot;
-        if (pPose.scale && pose.scale) pose.scale = vec3Lerp(pPose.scale, pose.scale, fadeW);
-        else if (pPose.scale) pose.scale = pPose.scale;
+      const curTrack = curClip.tracks[partId];
+      if (curTrack) {
+        sampleTrackInto(curTrack, this.currentTime, pose);
+      } else {
+        resetPose(pose);
       }
 
-      for (const ov of this.overlays.values()) {
+      if (prevClip && fadeW < 1) {
+        const prevTrack = prevClip.tracks[partId];
+        if (prevTrack) {
+          sampleTrackInto(prevTrack, this.prevTime, prevPose);
+          if (prevPose.hasPos) {
+            if (pose.hasPos) {
+              pose.px = prevPose.px + (pose.px - prevPose.px) * fadeW;
+              pose.py = prevPose.py + (pose.py - prevPose.py) * fadeW;
+              pose.pz = prevPose.pz + (pose.pz - prevPose.pz) * fadeW;
+            } else {
+              pose.px = prevPose.px;
+              pose.py = prevPose.py;
+              pose.pz = prevPose.pz;
+              pose.hasPos = true;
+            }
+          }
+          if (prevPose.hasRot) {
+            if (pose.hasRot) {
+              slerpIntoPose(prevPose.rx, prevPose.ry, prevPose.rz, prevPose.rw, pose.rx, pose.ry, pose.rz, pose.rw, fadeW, pose);
+            } else {
+              pose.rx = prevPose.rx;
+              pose.ry = prevPose.ry;
+              pose.rz = prevPose.rz;
+              pose.rw = prevPose.rw;
+              pose.hasRot = true;
+            }
+          }
+          if (prevPose.hasScale) {
+            if (pose.hasScale) {
+              pose.sx = prevPose.sx + (pose.sx - prevPose.sx) * fadeW;
+              pose.sy = prevPose.sy + (pose.sy - prevPose.sy) * fadeW;
+              pose.sz = prevPose.sz + (pose.sz - prevPose.sz) * fadeW;
+            } else {
+              pose.sx = prevPose.sx;
+              pose.sy = prevPose.sy;
+              pose.sz = prevPose.sz;
+              pose.hasScale = true;
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < ovCount; i++) {
+        const ov = overlays[i];
         if (!ov.mask.has(partId) || ov.weight <= 0) continue;
         const ovClip = this.clips.get(ov.clipId);
         const track = ovClip?.tracks[partId];
         if (!track) continue;
-        const oPose = sampleTrack(track, ov.time);
-        if (oPose.pos) pose.pos = pose.pos ? vec3Lerp(pose.pos, oPose.pos, ov.weight) : oPose.pos;
-        if (oPose.rot) pose.rot = pose.rot ? quatSlerp(pose.rot, oPose.rot, ov.weight) : oPose.rot;
-        if (oPose.scale) pose.scale = pose.scale ? vec3Lerp(pose.scale, oPose.scale, ov.weight) : oPose.scale;
+        sampleTrackInto(track, ov.time, ovPose);
+        const w = ov.weight;
+        if (ovPose.hasPos) {
+          if (pose.hasPos) {
+            pose.px = pose.px + (ovPose.px - pose.px) * w;
+            pose.py = pose.py + (ovPose.py - pose.py) * w;
+            pose.pz = pose.pz + (ovPose.pz - pose.pz) * w;
+          } else {
+            pose.px = ovPose.px;
+            pose.py = ovPose.py;
+            pose.pz = ovPose.pz;
+            pose.hasPos = true;
+          }
+        }
+        if (ovPose.hasRot) {
+          if (pose.hasRot) {
+            slerpIntoPose(pose.rx, pose.ry, pose.rz, pose.rw, ovPose.rx, ovPose.ry, ovPose.rz, ovPose.rw, w, pose);
+          } else {
+            pose.rx = ovPose.rx;
+            pose.ry = ovPose.ry;
+            pose.rz = ovPose.rz;
+            pose.rw = ovPose.rw;
+            pose.hasRot = true;
+          }
+        }
+        if (ovPose.hasScale) {
+          if (pose.hasScale) {
+            pose.sx = pose.sx + (ovPose.sx - pose.sx) * w;
+            pose.sy = pose.sy + (ovPose.sy - pose.sy) * w;
+            pose.sz = pose.sz + (ovPose.sz - pose.sz) * w;
+          } else {
+            pose.sx = ovPose.sx;
+            pose.sy = ovPose.sy;
+            pose.sz = ovPose.sz;
+            pose.hasScale = true;
+          }
+        }
       }
 
-      const aim = this.aimOverrides.get(partId);
-      if (aim && aim.weight > 0) {
-        const baseRot = pose.rot ?? ent.rot ?? quatIdentity();
-        pose.rot = quatSlerp(baseRot, aim.rot, aim.weight);
+      if (hasAim) {
+        const aim = this.aimOverrides.get(partId);
+        if (aim && aim.weight > 0) {
+          const brx = pose.hasRot ? pose.rx : ent.rot[0];
+          const bry = pose.hasRot ? pose.ry : ent.rot[1];
+          const brz = pose.hasRot ? pose.rz : ent.rot[2];
+          const brw = pose.hasRot ? pose.rw : ent.rot[3];
+          slerpIntoPose(brx, bry, brz, brw, aim.rot[0], aim.rot[1], aim.rot[2], aim.rot[3], aim.weight, pose);
+        }
       }
 
-      if (pose.pos) ent.pos = pose.pos;
-      if (pose.rot) ent.rot = pose.rot;
-      if (pose.scale) {
-        ent.scale =
-          pose.scale[0] === pose.scale[1] && pose.scale[1] === pose.scale[2]
-            ? pose.scale[0]
-            : pose.scale;
+      if (pose.hasPos) {
+        ent.pos[0] = pose.px;
+        ent.pos[1] = pose.py;
+        ent.pos[2] = pose.pz;
+      }
+      if (pose.hasRot) {
+        ent.rot[0] = pose.rx;
+        ent.rot[1] = pose.ry;
+        ent.rot[2] = pose.rz;
+        ent.rot[3] = pose.rw;
+      }
+      if (pose.hasScale) {
+        if (pose.sx === pose.sy && pose.sy === pose.sz) {
+          ent.scale = pose.sx;
+        } else if (Array.isArray(ent.scale)) {
+          ent.scale[0] = pose.sx;
+          ent.scale[1] = pose.sy;
+          ent.scale[2] = pose.sz;
+        } else {
+          ent.scale = [pose.sx, pose.sy, pose.sz];
+        }
       }
     }
   }

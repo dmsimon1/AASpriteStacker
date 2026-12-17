@@ -18,3 +18,11 @@ export {
   type BenchRunOptions,
   type BenchRuntimeInfo,
 } from "./runner.js";
+
+export {
+  compareImages,
+  formatCompareTable,
+  type ImageCompareOptions,
+  type ImageCompareResult,
+  type NamedImageCompareResult,
+} from "./compare.js";

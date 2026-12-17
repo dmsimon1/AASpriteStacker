@@ -10,6 +10,7 @@ export * from "./scene.js";
 export * from "./physics.js";
 export * from "./anim.js";
 export * from "./nav.js";
+export * from "./combat.js";
 export * from "./pilot.js";
 
 import {
@@ -41,9 +42,12 @@ import {
 
 export interface KernelPlugin {
   id: string;
+  /** Opt into receiving onBeforeStep/onAfterStep hooks during hit-stop freeze frames (default false). */
+  runDuringHitStop?: boolean;
   install?(app: GameApp): void;
   onBeforeStep?(dt: number, tick: number, app: GameApp): void;
   onAfterStep?(dt: number, tick: number, app: GameApp): void;
+  onHitStopStep?(dt: number, tick: number, app: GameApp): void;
   onRender?(alpha: number, app: GameApp): void;
   dispose?(app: GameApp): void;
 }
@@ -153,8 +157,32 @@ export class GameApp {
     return this;
   }
 
+  /** Trigger deterministic hit-stop freeze frames (freezes sim/physics/scenes while preserving input latching, camera & UI tweens). */
+  freezeSim(ticks: number): void {
+    this.loop.freezeSim(ticks);
+  }
+
   /** Execute one exact deterministic simulation tick (used by both browser fixed-loop and headless Node). */
   stepFixed(dt: number, tick: number): void {
+    if (this.loop.consumeHitStopTick()) {
+      this.input.step(dt, { decayBuffers: false });
+      this.ui.handleMenuInput(this.input);
+
+      for (const p of this.plugins) {
+        if (p.runDuringHitStop) p.onBeforeStep?.(dt, tick, this);
+        p.onHitStopStep?.(dt, tick, this);
+      }
+
+      this.tweens.step(dt, "ui");
+      this.tweens.step(dt, "camera");
+      this.ui.stepFloatingTexts(dt);
+
+      for (const p of this.plugins) {
+        if (p.runDuringHitStop) p.onAfterStep?.(dt, tick, this);
+      }
+      return;
+    }
+
     this.input.step(dt);
     const menuActive = this.ui.handleMenuInput(this.input);
 
@@ -165,9 +193,10 @@ export class GameApp {
       this.scenes.step(dt, tick);
       this.physics.step(dt, this.world);
       this.world.stepClock(dt);
-      // Lock world.doc.time to exact integer tick * fixedDt (zero floating-point drift)
-      this.world.doc.tick = tick;
-      this.world.doc.time = tick * this.loop.fixedDt;
+      // Lock world.doc.time to exact integer active sim tick * fixedDt (zero floating-point drift)
+      const simTick = Math.max(0, tick - this.loop.frozenTicks);
+      this.world.doc.tick = simTick;
+      this.world.doc.time = simTick * this.loop.fixedDt;
     }
 
     this.tweens.step(dt, "ui");

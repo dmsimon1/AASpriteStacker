@@ -37,6 +37,14 @@
     "./canvas": {
       "types": "./dist/canvas.d.ts",
       "import": "./dist/canvas.js"
+    },
+    "./rig": {
+      "types": "./dist/rig.d.ts",
+      "import": "./dist/rig.js"
+    },
+    "./preview": {
+      "types": "./dist/preview.d.ts",
+      "import": "./dist/preview.js"
     }
   },
   "dependencies": {
