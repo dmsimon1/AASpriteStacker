@@ -14,6 +14,7 @@ import {
   normalizeScale3,
   vec3Norm,
 } from "./math.js";
+import { CsrAabbGridXZ, StaticPointGridXZ } from "./spatial.js";
 import type {
   EntityState,
   Quat,
@@ -29,6 +30,19 @@ import type {
 const IDENTITY_QUAT: Quat = [0, 0, 0, 1];
 const ONE_SCALE: Vec3 = [1, 1, 1];
 const MAX_HIERARCHY_DEPTH = 10;
+
+function entityMaxScale(scale: number | Vec3): number {
+  if (typeof scale === "number") return Math.abs(scale);
+  return Math.max(Math.abs(scale[0]), Math.abs(scale[1]), Math.abs(scale[2]));
+}
+
+function computeAssetBoundR(ent: EntityState, asset: VolumeAsset, maxSc: number): number {
+  const bendPad = ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0;
+  const rx = Math.max(Math.abs(asset.pivot[0]), Math.abs(asset.w - asset.pivot[0])) + bendPad;
+  const ry = Math.max(Math.abs(asset.pivot[1]), Math.abs(asset.l - asset.pivot[1])) + bendPad;
+  const rz = Math.max(Math.abs(asset.pivot[2]), Math.abs(asset.h - asset.pivot[2]));
+  return Math.hypot(rx, ry, rz) * asset.voxelScale * maxSc * 1.12;
+}
 
 // Sin-free Dave Hoskins 2D hash (bit-consistent across JS & every WebGL2 mobile/desktop GPU)
 function hash21(px: number, py: number): number {
@@ -207,6 +221,26 @@ export class SceneWorld {
   private scratchSockA2lMats: Float32Array[] = [];
   private scratchTempMats: Float32Array[] = [];
   private scratchScaleVecs: Vec3[] = [];
+  private staticRevision = 0;
+  private staticPointGrid = new StaticPointGridXZ();
+  private staticPointGridEntityCount = -1;
+  private staticPointGridEntitiesRef: EntityState[] | null = null;
+  private staticPointGridCellSize = 8;
+  private staticAabbGrid = new CsrAabbGridXZ();
+  private staticAabbMovers = new Uint32Array(0);
+  private staticAabbMoverCount = 0;
+  private staticAabbRevision = -1;
+  private staticAabbEntityCount = -1;
+  private staticAabbEntitiesRef: EntityState[] | null = null;
+  private staticAabbMinXs = new Float32Array(0);
+  private staticAabbMinZs = new Float32Array(0);
+  private staticAabbMaxXs = new Float32Array(0);
+  private staticAabbMaxZs = new Float32Array(0);
+  private staticAabbResult: { grid: CsrAabbGridXZ; movers: Uint32Array; moverCount: number } = {
+    grid: this.staticAabbGrid,
+    movers: this.staticAabbMovers,
+    moverCount: 0,
+  };
 
   constructor(initial?: {
     seed?: number;
@@ -252,6 +286,7 @@ export class SceneWorld {
   /** Register or hot-swap a VolumeAsset in place (emits GPU re-upload notification). */
   registerAsset(asset: VolumeAsset): void {
     this.assets.set(asset.id, asset);
+    this.staticRevision++;
     for (const fn of this.onAssetChangeListeners) fn(asset.id);
   }
 
@@ -259,9 +294,113 @@ export class SceneWorld {
   unregisterAsset(id: string): boolean {
     const removed = this.assets.delete(id);
     if (removed) {
+      this.staticRevision++;
       for (const fn of this.onAssetRemoveListeners) fn(id);
     }
     return removed;
+  }
+
+  /** Mark static entity spatial acceleration grids dirty after in-place static entity mutations. */
+  markStaticDirty(): void {
+    this.staticRevision++;
+  }
+
+  /**
+   * Lazily built 2D XZ CSR point grid over static unparented entities (`ent.static === true && !ent.parentId`).
+   * Automatically rebuilds when `staticRevision`, entity count, entity array reference, or `cellSize` changes.
+   */
+  getStaticGrid(cellSize?: number): StaticPointGridXZ {
+    const ents = this.doc.entities;
+    const targetCell = cellSize ?? this.staticPointGridCellSize;
+    if (
+      this.staticPointGrid.revision !== this.staticRevision ||
+      this.staticPointGridEntityCount !== ents.length ||
+      this.staticPointGridEntitiesRef !== ents ||
+      targetCell !== this.staticPointGridCellSize
+    ) {
+      this.staticPointGridCellSize = targetCell;
+      this.staticPointGrid.rebuild(
+        ents,
+        (ent) => {
+          const asset = this.assets.get(ent.assetId);
+          return asset ? computeAssetBoundR(ent, asset, entityMaxScale(ent.scale)) : 0;
+        },
+        targetCell,
+      );
+      this.staticPointGrid.revision = this.staticRevision;
+      this.staticPointGridEntityCount = ents.length;
+      this.staticPointGridEntitiesRef = ents;
+    }
+    return this.staticPointGrid;
+  }
+
+  /**
+   * Lazily built multi-cell XZ AABB CSR grid over static unparented entities plus a dense `movers` index list.
+   * Indices emitted by `grid` and stored in `movers` map directly into `world.doc.entities`.
+   */
+  getStaticAabbGrid(): { grid: CsrAabbGridXZ; movers: Uint32Array; moverCount: number } {
+    const ents = this.doc.entities;
+    const n = ents.length;
+    if (
+      this.staticAabbRevision !== this.staticRevision ||
+      this.staticAabbEntityCount !== n ||
+      this.staticAabbEntitiesRef !== ents
+    ) {
+      if (this.staticAabbMinXs.length < n) {
+        let cap = Math.max(32, this.staticAabbMinXs.length);
+        while (cap < n) cap *= 2;
+        this.staticAabbMinXs = new Float32Array(cap);
+        this.staticAabbMinZs = new Float32Array(cap);
+        this.staticAabbMaxXs = new Float32Array(cap);
+        this.staticAabbMaxZs = new Float32Array(cap);
+      }
+      if (this.staticAabbMovers.length < n) {
+        let cap = Math.max(32, this.staticAabbMovers.length);
+        while (cap < n) cap *= 2;
+        this.staticAabbMovers = new Uint32Array(cap);
+      }
+      const minXs = this.staticAabbMinXs;
+      const minZs = this.staticAabbMinZs;
+      const maxXs = this.staticAabbMaxXs;
+      const maxZs = this.staticAabbMaxZs;
+      const movers = this.staticAabbMovers;
+      let moverCount = 0;
+
+      for (let i = 0; i < n; i++) {
+        const ent = ents[i];
+        if (ent.static === true && !ent.parentId) {
+          const asset = this.assets.get(ent.assetId);
+          if (asset) {
+            const r = computeAssetBoundR(ent, asset, entityMaxScale(ent.scale));
+            minXs[i] = ent.pos[0] - r;
+            maxXs[i] = ent.pos[0] + r;
+            minZs[i] = ent.pos[2] - r;
+            maxZs[i] = ent.pos[2] + r;
+          } else {
+            minXs[i] = 1;
+            maxXs[i] = -1;
+            minZs[i] = 1;
+            maxZs[i] = -1;
+          }
+        } else {
+          minXs[i] = 1;
+          maxXs[i] = -1;
+          minZs[i] = 1;
+          maxZs[i] = -1;
+          movers[moverCount++] = i;
+        }
+      }
+
+      this.staticAabbGrid.rebuild(minXs, minZs, maxXs, maxZs, n, 4);
+      this.staticAabbMoverCount = moverCount;
+      this.staticAabbRevision = this.staticRevision;
+      this.staticAabbEntityCount = n;
+      this.staticAabbEntitiesRef = ents;
+      this.staticAabbResult.grid = this.staticAabbGrid;
+      this.staticAabbResult.movers = this.staticAabbMovers;
+      this.staticAabbResult.moverCount = this.staticAabbMoverCount;
+    }
+    return this.staticAabbResult;
   }
 
   getAsset(id: string): VolumeAsset | undefined {
@@ -323,7 +462,10 @@ export class SceneWorld {
     for (const op of ops) {
       if (op.op === "set") {
         setByPath(this.doc as unknown as Record<string, unknown>, op.path, op.value);
-        if (op.path === "entities") this.rebuildEntityIndex();
+        if (op.path === "entities" || op.path.startsWith("entities.")) {
+          this.rebuildEntityIndex();
+          this.staticRevision++;
+        }
       } else if (op.op === "spawn") {
         const existing = this.getEntity(op.entity.id);
         const cloned = cloneValue(op.entity);
@@ -335,6 +477,7 @@ export class SceneWorld {
           this.doc.entities.push(cloned);
           this.indexedEntitiesRef = this.doc.entities;
         }
+        this.staticRevision++;
       } else if (op.op === "remove") {
         if (op.cascade) {
           const toRemove = new Set<string>([op.entityId]);
@@ -362,9 +505,16 @@ export class SceneWorld {
           this.doc.entities = this.doc.entities.filter((e) => e.id !== op.entityId);
         }
         this.rebuildEntityIndex();
+        this.staticRevision++;
       } else if (op.op === "updateEntity") {
         const ent = this.getEntity(op.entityId);
-        if (ent) Object.assign(ent, cloneValue(op.patch));
+        if (ent) {
+          const wasStatic = ent.static === true;
+          Object.assign(ent, cloneValue(op.patch));
+          if (wasStatic || ent.static === true) {
+            this.staticRevision++;
+          }
+        }
       }
     }
   }
@@ -400,6 +550,7 @@ export class SceneWorld {
   restore(snap: string): void {
     this.doc = JSON.parse(snap) as SceneDocument;
     this.rebuildEntityIndex();
+    this.staticRevision++;
   }
 
   /**
@@ -484,8 +635,8 @@ export class SceneWorld {
 
   /**
    * Exact 3D voxel-DDA spatial raycast against all visible entities in the scene.
-   * Matches rendered pixels 1:1, honors `EntityState.sliceClip`, non-uniform scale normals,
-   * and optional tag / ignoreIds filters.
+   * Accelerated via static AABB CSR grid DDA + bounding-sphere reject, matches rendered pixels 1:1,
+   * honors `EntityState.sliceClip`, non-uniform scale normals, `VolumeAsset.occupancyBits`, and filters.
    */
   raycastEntities(
     roWorld: Vec3,
@@ -503,23 +654,60 @@ export class SceneWorld {
       : null;
     const reqTag = filter?.tag;
 
-    for (const ent of this.doc.entities) {
-      if (ent.visible === false) continue;
-      if (ignoreSet && ignoreSet.has(ent.id)) continue;
-      if (reqTag !== undefined && ent.tag !== reqTag) continue;
+    const testEntity = (ent: EntityState): void => {
+      if (ent.visible === false) return;
+      if (ignoreSet && ignoreSet.has(ent.id)) return;
+      if (reqTag !== undefined && ent.tag !== reqTag) return;
       const asset = this.assets.get(ent.assetId);
-      if (!asset) continue;
+      if (!asset) return;
+
+      const useBits = asset.rgba.length === 0 && asset.occupancyBits !== undefined;
+      if (!useBits && asset.rgba.length === 0) return;
 
       const clipMin = ent.sliceClip ? clamp(ent.sliceClip[0], 0, 1) : 0;
       const clipMax = ent.sliceClip ? clamp(ent.sliceClip[1], 0, 1) : 1;
       const zMinF = clipMin * asset.h;
       const zMaxF = clipMax * asset.h;
-      if (zMaxF <= zMinF + 1e-4) continue;
+      if (zMaxF <= zMinF + 1e-4) return;
+
+      // Bounding-sphere reject BEFORE computing voxel-to-world matrix or mat4Invert
+      let entM: Float32Array | null = null;
+      let cx = ent.pos[0];
+      let cy = ent.pos[1];
+      let cz = ent.pos[2];
+      let maxSc = entityMaxScale(ent.scale);
+      if (ent.parentId) {
+        entM = this.getEntityWorldMatrix(ent.id, 0, this.scratchEntMat);
+        cx = entM[12];
+        cy = entM[13];
+        cz = entM[14];
+        maxSc = Math.max(
+          Math.hypot(entM[0], entM[1], entM[2]),
+          Math.hypot(entM[4], entM[5], entM[6]),
+          Math.hypot(entM[8], entM[9], entM[10]),
+        );
+      }
+      const boundR = computeAssetBoundR(ent, asset, maxSc);
+      const ocx = cx - roWorld[0];
+      const ocy = cy - roWorld[1];
+      const ocz = cz - roWorld[2];
+      const proj = ocx * rdWorld[0] + ocy * rdWorld[1] + ocz * rdWorld[2];
+      const curMax = best ? best.distance : maxDist;
+      if (proj + boundR < 0 || proj - boundR > curMax) return;
+      const d2 = ocx * ocx + ocy * ocy + ocz * ocz - proj * proj;
+      if (d2 > boundR * boundR) return;
+
       const izMin = clamp(Math.floor(zMinF), 0, asset.h - 1);
       const izMax = clamp(Math.ceil(zMaxF) - 1, 0, asset.h - 1);
 
-      const v2w = this.getVoxelToWorldMatrix(ent, this.scratchRayV2w);
-      if (!v2w) continue;
+      let v2w: Float32Array | null;
+      if (entM !== null) {
+        const a2l = mat4AssetToLocal(asset.pivot, asset.voxelScale, this.scratchA2lMat);
+        v2w = mat4Mul(entM, a2l, this.scratchRayV2w);
+      } else {
+        v2w = this.getVoxelToWorldMatrix(ent, this.scratchRayV2w);
+      }
+      if (!v2w) return;
       const w2v = mat4Invert(v2w, this.scratchRayW2v);
 
       const ro = mat4TransformPoint(w2v, roWorld);
@@ -538,7 +726,7 @@ export class SceneWorld {
 
       const tEnter = Math.max(tminX, tminY, tminZ, 0);
       const tExit = Math.min(tmaxX, tmaxY, tmaxZ, best ? best.distance : maxDist);
-      if (tExit <= tEnter + 1e-4) continue;
+      if (tExit <= tEnter + 1e-4) return;
 
       const te = tEnter + 1e-4;
       const px = ro[0] + rd[0] * te;
@@ -569,10 +757,15 @@ export class SceneWorld {
       let tCur = 0;
       const area = asset.w * asset.l;
       const maxSteps = asset.w + asset.l + asset.h + 2;
+      const occBits = useBits ? asset.occupancyBits! : null;
+      const rgba = asset.rgba;
 
       for (let s = 0; s < maxSteps; s++) {
         const idx = iz * area + iy * asset.w + ix;
-        if (asset.rgba[idx * 4 + 3] >= 128) {
+        const solid = occBits !== null
+          ? ((occBits[idx >>> 5] >>> (idx & 31)) & 1) !== 0
+          : rgba[idx * 4 + 3] >= 128;
+        if (solid) {
           const hitDist = te + tCur;
           if (!best || hitDist < best.distance) {
             const hitWorld: Vec3 = [
@@ -606,6 +799,23 @@ export class SceneWorld {
         if (ix < 0 || ix >= asset.w || iy < 0 || iy >= asset.l || iz < izMin || iz > izMax) break;
         if (te + tCur > tExit) break;
       }
+    };
+
+    const ents = this.doc.entities;
+    const { grid, movers, moverCount } = this.getStaticAabbGrid();
+    for (let i = 0; i < moverCount; i++) {
+      testEntity(ents[movers[i]]);
+    }
+
+    if (grid.cols > 0 && grid.rows > 0) {
+      const segLen = Number.isFinite(maxDist) ? maxDist : 1e6;
+      const x0 = roWorld[0];
+      const z0 = roWorld[2];
+      const x1 = x0 + rdWorld[0] * segLen;
+      const z1 = z0 + rdWorld[2] * segLen;
+      grid.forEachAlongSegment(x0, z0, x1, z1, 0, 0, (idx) => {
+        testEntity(ents[idx]);
+      });
     }
 
     return best;

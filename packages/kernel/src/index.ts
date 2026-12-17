@@ -10,6 +10,7 @@ export * from "./scene.js";
 export * from "./physics.js";
 export * from "./anim.js";
 export * from "./nav.js";
+export * from "./pilot.js";
 
 import {
   AASpriteRenderer,

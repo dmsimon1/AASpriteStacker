@@ -6,7 +6,7 @@
  */
 
 import {
-  loadAnimatedStripGridPixels,
+  createSpriteStackClip,
   type AnimatedStripGridOptions,
   type SpriteStackClip,
 } from "./animator-core.js";
@@ -36,6 +36,7 @@ export type VolumeWorkerRequest =
       width: number;
       height: number;
       opts: AnimatedStripGridOptions;
+      frameOffset?: number;
     }
   | { id: number; kind: "volume"; opts: CreateVolumeAssetOptions };
 
@@ -43,6 +44,46 @@ export type VolumeWorkerResponse =
   | { id: number; ok: true; kind: "asset"; asset: VolumeAsset }
   | { id: number; ok: true; kind: "clip"; clip: SpriteStackClip }
   | { id: number; ok: false; error: string };
+
+function compileAnimGridRange(
+  gridRgba: Uint8Array | Uint8ClampedArray,
+  gridWidth: number,
+  gridHeight: number,
+  opts: AnimatedStripGridOptions,
+  frameOffset = 0,
+): SpriteStackClip {
+  const numFrames = opts.frames;
+  if (numFrames < 1 || gridHeight % numFrames !== 0) {
+    throw new Error(`Grid height ${gridHeight} is not evenly divisible by frames=${numFrames}`);
+  }
+  const frameH = gridHeight / numFrames;
+  const frameBytes = frameH * gridWidth * 4;
+  const frames: VolumeAsset[] = new Array(numFrames);
+
+  for (let f = 0; f < numFrames; f++) {
+    const absFrame = frameOffset + f;
+    const sliceBuf = gridRgba.subarray(f * frameBytes, (f + 1) * frameBytes);
+    frames[f] = loadSliceStripPixels(sliceBuf, gridWidth, frameH, {
+      id: `${opts.id}#f${absFrame}`,
+      name: `${opts.id} [frame ${absFrame}]`,
+      slices: opts.slices,
+      voxelScale: opts.voxelScale,
+      pivot: opts.pivot,
+      computeSdf: opts.computeSdf,
+      skipEdgeDilation: opts.skipEdgeDilation,
+      autoEmissive: opts.autoEmissive,
+      sockets: opts.sockets,
+    });
+  }
+
+  return createSpriteStackClip({
+    id: opts.id,
+    frames,
+    fps: opts.fps,
+    loop: opts.loop,
+    pingPong: opts.pingPong,
+  });
+}
 
 /** Collect unique transferable ArrayBuffers owned by a VolumeAsset (deduplicated to avoid DataCloneError). */
 export function collectVolumeTransferables(asset: VolumeAsset, into?: Set<ArrayBuffer>): ArrayBuffer[] {
@@ -57,6 +98,7 @@ export function collectVolumeTransferables(asset: VolumeAsset, into?: Set<ArrayB
   add(asset.emisU8);
   add(asset.materialU8);
   add(asset.uvPhaseU8);
+  add(asset.occupancyBits);
   return Array.from(set);
 }
 
@@ -77,7 +119,7 @@ export function handleVolumeWorkerMessage(
       const asset = loadSliceStripPixels(req.pixels, req.width, req.height, req.opts);
       post({ id: req.id, ok: true, kind: "asset", asset }, collectVolumeTransferables(asset));
     } else if (req.kind === "animGrid") {
-      const clip = loadAnimatedStripGridPixels(req.pixels, req.width, req.height, req.opts);
+      const clip = compileAnimGridRange(req.pixels, req.width, req.height, req.opts, req.frameOffset ?? 0);
       const set = new Set<ArrayBuffer>();
       for (const f of clip.frames) collectVolumeTransferables(f, set);
       post({ id: req.id, ok: true, kind: "clip", clip }, Array.from(set));
@@ -95,25 +137,29 @@ export interface VolumeWorkerPoolOptions {
   maxWorkers?: number;
   /** Optional module Worker script URL (e.g. from Vite `new URL("./worker.ts", import.meta.url)`). */
   workerUrl?: string | URL;
+  /** Default transferOwnership setting when not passed per call (default false: copies input buffers to keep caller data intact). */
+  transferOwnership?: boolean;
 }
 
 export interface VolumeWorkerPool {
   readonly mode: "worker" | "sync";
   readonly maxWorkers: number;
-  compileVox(buffer: ArrayBuffer, opts: VoxParseOptions): Promise<VolumeAsset>;
+  compileVox(buffer: ArrayBuffer, opts: VoxParseOptions, transferOwnership?: boolean): Promise<VolumeAsset>;
   compileSliceStrip(
     pixels: Uint8Array | Uint8ClampedArray,
     width: number,
     height: number,
     opts: SliceStripOptions,
+    transferOwnership?: boolean,
   ): Promise<VolumeAsset>;
   compileAnimatedGrid(
     pixels: Uint8Array | Uint8ClampedArray,
     width: number,
     height: number,
     opts: AnimatedStripGridOptions,
+    transferOwnership?: boolean,
   ): Promise<SpriteStackClip>;
-  compileVolume(opts: CreateVolumeAssetOptions): Promise<VolumeAsset>;
+  compileVolume(opts: CreateVolumeAssetOptions, transferOwnership?: boolean): Promise<VolumeAsset>;
   dispose(): void;
 }
 
@@ -128,6 +174,7 @@ export function createVolumeWorkerPool(opts: VolumeWorkerPoolOptions = {}): Volu
   const hw = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 2;
   const maxWorkers = Math.max(1, Math.min(8, opts.maxWorkers ?? Math.max(1, Math.min(4, hw - 1))));
   const canUseWorkers = Boolean(opts.workerUrl && typeof Worker !== "undefined");
+  const defaultTransfer = Boolean(opts.transferOwnership);
 
   const workers: Array<{ worker: Worker; busy: boolean; activeId: number | null }> = [];
   const pending = new Map<number, PendingJob>();
@@ -197,7 +244,7 @@ export function createVolumeWorkerPool(opts: VolumeWorkerPoolOptions = {}): Volu
         if (req.kind === "vox") return parseVox(req.buffer, req.opts) as T;
         if (req.kind === "slices") return loadSliceStripPixels(req.pixels, req.width, req.height, req.opts) as T;
         if (req.kind === "animGrid") {
-          return loadAnimatedStripGridPixels(req.pixels, req.width, req.height, req.opts) as T;
+          return compileAnimGridRange(req.pixels, req.width, req.height, req.opts, req.frameOffset ?? 0) as T;
         }
         return createVolumeAsset(req.opts) as T;
       });
@@ -213,54 +260,136 @@ export function createVolumeWorkerPool(opts: VolumeWorkerPoolOptions = {}): Volu
     });
   };
 
+  const canTransferTight = (view: ArrayBufferView): boolean =>
+    view.buffer instanceof ArrayBuffer &&
+    view.byteOffset === 0 &&
+    view.byteLength === view.buffer.byteLength;
+
   return {
     mode: canUseWorkers ? "worker" : "sync",
     maxWorkers,
-    compileVox(buffer, parseOpts) {
+    compileVox(buffer, parseOpts, transferOwnership) {
       const id = nextId++;
-      // Transfer a copy if caller might reuse buffer, or direct when unique; copy keeps caller safe
-      const copy = buffer.slice(0);
-      return runJob<VolumeAsset>({ id, kind: "vox", buffer: copy, opts: parseOpts }, [copy]);
+      const shouldTransfer = transferOwnership ?? defaultTransfer;
+      const payload = !canUseWorkers || shouldTransfer ? buffer : buffer.slice(0);
+      const xfer = canUseWorkers ? [payload] : [];
+      return runJob<VolumeAsset>({ id, kind: "vox", buffer: payload, opts: parseOpts }, xfer);
     },
-    compileSliceStrip(pixels, width, height, stripOpts) {
+    compileSliceStrip(pixels, width, height, stripOpts, transferOwnership) {
       const id = nextId++;
-      const copy = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice();
-      return runJob<VolumeAsset>({ id, kind: "slices", pixels: copy, width, height, opts: stripOpts }, [copy.buffer]);
+      const shouldTransfer = transferOwnership ?? defaultTransfer;
+      const payload =
+        !canUseWorkers || (shouldTransfer && canTransferTight(pixels))
+          ? pixels
+          : new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice();
+      const xfer = canUseWorkers && payload.buffer instanceof ArrayBuffer ? [payload.buffer] : [];
+      return runJob<VolumeAsset>({ id, kind: "slices", pixels: payload, width, height, opts: stripOpts }, xfer);
     },
-    compileAnimatedGrid(pixels, width, height, gridOpts) {
-      const id = nextId++;
-      const copy = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice();
-      return runJob<SpriteStackClip>(
-        { id, kind: "animGrid", pixels: copy, width, height, opts: gridOpts },
-        [copy.buffer],
-      );
+    compileAnimatedGrid(pixels, width, height, gridOpts, transferOwnership) {
+      const numFrames = gridOpts.frames;
+      if (numFrames < 1 || height % numFrames !== 0) {
+        return Promise.reject(new Error(`Grid height ${height} is not evenly divisible by frames=${numFrames}`));
+      }
+      const shouldTransfer = transferOwnership ?? defaultTransfer;
+      const chunkCount = canUseWorkers ? Math.min(maxWorkers, numFrames) : 1;
+      if (chunkCount <= 1) {
+        const id = nextId++;
+        const payload =
+          !canUseWorkers || (shouldTransfer && canTransferTight(pixels))
+            ? pixels
+            : new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength).slice();
+        const xfer = canUseWorkers && payload.buffer instanceof ArrayBuffer ? [payload.buffer] : [];
+        return runJob<SpriteStackClip>(
+          { id, kind: "animGrid", pixels: payload, width, height, opts: gridOpts, frameOffset: 0 },
+          xfer,
+        );
+      }
+
+      const frameH = height / numFrames;
+      const frameBytes = frameH * width * 4;
+      const baseCount = Math.floor(numFrames / chunkCount);
+      const rem = numFrames % chunkCount;
+      const jobs: Array<Promise<SpriteStackClip>> = [];
+      let cursor = 0;
+
+      for (let c = 0; c < chunkCount; c++) {
+        const count = baseCount + (c < rem ? 1 : 0);
+        const byteStart = pixels.byteOffset + cursor * frameBytes;
+        const byteLen = count * frameBytes;
+        const chunkPixels = new Uint8Array(pixels.buffer, byteStart, byteLen).slice();
+        const id = nextId++;
+        jobs.push(
+          runJob<SpriteStackClip>(
+            {
+              id,
+              kind: "animGrid",
+              pixels: chunkPixels,
+              width,
+              height: count * frameH,
+              opts: { ...gridOpts, frames: count },
+              frameOffset: cursor,
+            },
+            [chunkPixels.buffer],
+          ),
+        );
+        cursor += count;
+      }
+
+      return Promise.all(jobs).then((clips) => {
+        const allFrames: VolumeAsset[] = [];
+        for (const clip of clips) {
+          for (const frame of clip.frames) allFrames.push(frame);
+        }
+        return createSpriteStackClip({
+          id: gridOpts.id,
+          frames: allFrames,
+          fps: gridOpts.fps,
+          loop: gridOpts.loop,
+          pingPong: gridOpts.pingPong,
+        });
+      });
     },
-    compileVolume(volOpts) {
+    compileVolume(volOpts, transferOwnership) {
       const id = nextId++;
-      const rgbaCopy = new Uint8Array(volOpts.rgba);
-      const transfer: ArrayBuffer[] = [rgbaCopy.buffer];
-      const nextOpts: CreateVolumeAssetOptions = { ...volOpts, rgba: rgbaCopy };
+      const shouldTransfer = transferOwnership ?? defaultTransfer;
+      if (!canUseWorkers) {
+        return runJob<VolumeAsset>({ id, kind: "volume", opts: volOpts }, []);
+      }
+      const xferSet = new Set<ArrayBuffer>();
+      const rgbaPayload = shouldTransfer && canTransferTight(volOpts.rgba)
+        ? volOpts.rgba
+        : new Uint8Array(volOpts.rgba);
+      if (rgbaPayload.buffer instanceof ArrayBuffer) xferSet.add(rgbaPayload.buffer);
+      const nextOpts: CreateVolumeAssetOptions = { ...volOpts, rgba: rgbaPayload };
       if (volOpts.explicitSdf) {
-        const sdfCopy = new Float32Array(volOpts.explicitSdf);
-        nextOpts.explicitSdf = sdfCopy;
-        transfer.push(sdfCopy.buffer);
+        const sdfPayload = shouldTransfer && canTransferTight(volOpts.explicitSdf)
+          ? volOpts.explicitSdf
+          : new Float32Array(volOpts.explicitSdf);
+        nextOpts.explicitSdf = sdfPayload;
+        if (sdfPayload.buffer instanceof ArrayBuffer) xferSet.add(sdfPayload.buffer);
       }
       if (volOpts.explicitEmissive) {
-        const emisCopy = new Uint8Array(volOpts.explicitEmissive);
-        nextOpts.explicitEmissive = emisCopy;
-        transfer.push(emisCopy.buffer);
+        const emisPayload = shouldTransfer && canTransferTight(volOpts.explicitEmissive)
+          ? volOpts.explicitEmissive
+          : new Uint8Array(volOpts.explicitEmissive);
+        nextOpts.explicitEmissive = emisPayload;
+        if (emisPayload.buffer instanceof ArrayBuffer) xferSet.add(emisPayload.buffer);
       }
       if (volOpts.explicitMaterial) {
-        const matCopy = new Uint8Array(volOpts.explicitMaterial);
-        nextOpts.explicitMaterial = matCopy;
-        transfer.push(matCopy.buffer);
+        const matPayload = shouldTransfer && canTransferTight(volOpts.explicitMaterial)
+          ? volOpts.explicitMaterial
+          : new Uint8Array(volOpts.explicitMaterial);
+        nextOpts.explicitMaterial = matPayload;
+        if (matPayload.buffer instanceof ArrayBuffer) xferSet.add(matPayload.buffer);
       }
       if (volOpts.explicitUvPhase) {
-        const uvCopy = new Uint8Array(volOpts.explicitUvPhase);
-        nextOpts.explicitUvPhase = uvCopy;
-        transfer.push(uvCopy.buffer);
+        const uvPayload = shouldTransfer && canTransferTight(volOpts.explicitUvPhase)
+          ? volOpts.explicitUvPhase
+          : new Uint8Array(volOpts.explicitUvPhase);
+        nextOpts.explicitUvPhase = uvPayload;
+        if (uvPayload.buffer instanceof ArrayBuffer) xferSet.add(uvPayload.buffer);
       }
-      return runJob<VolumeAsset>({ id, kind: "volume", opts: nextOpts }, transfer);
+      return runJob<VolumeAsset>({ id, kind: "volume", opts: nextOpts }, Array.from(xferSet));
     },
     dispose() {
       disposed = true;

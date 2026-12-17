@@ -104,6 +104,8 @@ export interface VolumeAsset {
   materialU8?: Uint8Array;
   /** Optional seam-free periodic wrapped surface UV volume (RGBA8: cos(2pi*u), sin(2pi*u), cos(2pi*v), sin(2pi*v)). */
   uvPhaseU8?: Uint8Array;
+  /** Optional 1-bit packed voxel occupancy bitset retained after `releaseCpuVolume()` for CPU raycasting. */
+  occupancyBits?: Uint32Array;
   /** True when sdfF32 holds an exact analytic/procedural continuous SDF (not a binary voxel EDT). */
   hasExactSdf?: boolean;
   /** Named semantic attachment sockets (e.g. thrusterL, wingtipR, cockpitCam). */
@@ -143,6 +145,14 @@ export interface EntityState {
   tint?: [number, number, number, number];
   /** Optional per-instance alpha multiplier in [0..1] (defaults to 1.0). */
   alpha?: number;
+  /** Hint that this entity does not move; indexed into SceneWorld's static XZ spatial grid for O(visible) culling & raycasts. */
+  static?: boolean;
+  /** Optional wind/foliage sway amplitude multiplier. */
+  sway?: number;
+  /** Optional ground-contact tread animation flag. */
+  tread?: boolean;
+  /** Optional per-entity toggle for local 3D self-shadowing (defaults to true when lighting.selfShadow is enabled). */
+  receiveSelfShadow?: boolean;
   /** Custom user metadata tag (e.g. "player", "npc", "prop"). */
   tag?: string;
   visible?: boolean;
@@ -302,4 +312,13 @@ export interface SpatialHit {
   point: Vec3;
   normal: Vec3;
   voxel: Vec3;
+}
+
+declare module "./animator-core.js" {
+  interface AnimatedStripGridOptions {
+    /** Skip 3-pass RGB edge dilation (defaults to true when computeSdf is false). */
+    skipEdgeDilation?: boolean;
+    /** Run automatic bright-voxel emissive detection when no explicit emissive mask is provided (default true). */
+    autoEmissive?: boolean;
+  }
 }

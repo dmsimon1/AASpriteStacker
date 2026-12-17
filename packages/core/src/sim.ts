@@ -9,4 +9,5 @@ export * from "./camera.js";
 export * from "./volume.js";
 export * from "./parsers.js";
 export * from "./animator-core.js";
+export * from "./spatial.js";
 export * from "./scene.js";

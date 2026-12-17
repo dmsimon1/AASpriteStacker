@@ -40,6 +40,10 @@
       "types": "./dist/sim.d.ts",
       "import": "./dist/sim.js"
     },
+    "./spatial": {
+      "types": "./dist/spatial.d.ts",
+      "import": "./dist/spatial.js"
+    },
     "./terrain": {
       "types": "./dist/terrain-shader.d.ts",
       "import": "./dist/terrain-shader.js"

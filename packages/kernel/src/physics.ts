@@ -6,6 +6,7 @@
 
 import {
   clamp,
+  CsrAabbGridXZ,
   quatFromAxisAngle,
   quatIdentity,
   quatMul,
@@ -99,6 +100,26 @@ export interface SweepHit {
   normal: Vec3;
 }
 
+export interface RaycastHit {
+  bodyId: string;
+  entityId?: string;
+  /** Hit distance along the normalized ray direction (world units in [0, maxDist]). */
+  distance: number;
+  /** Normalized fraction along the ray segment in [0, 1] (`distance / maxDist`). */
+  t: number;
+  point: Vec3;
+  normal: Vec3;
+}
+
+export interface PhysicsWorldSnapshot {
+  gravity: Vec3;
+  groundY: number | null;
+  useTerrain: boolean;
+  bodies: PhysicsBody[];
+  forceFields: ForceField[];
+  activeTriggers: string[];
+}
+
 export interface MoveAndSlideResult {
   pos: Vec3;
   vel: Vec3;
@@ -145,10 +166,90 @@ export interface PhysicsWorldOptions {
   useTerrain?: boolean;
 }
 
-function shapeHalfExtents(shape: ColliderShape): Vec3 {
-  if (shape.type === "aabb") return shape.halfExtents;
-  if (shape.type === "sphere") return [shape.radius, shape.radius, shape.radius];
-  return [shape.radius, shape.halfHeight + shape.radius, shape.radius];
+function shapeHalfX(shape: ColliderShape): number {
+  return shape.type === "aabb" ? shape.halfExtents[0] : shape.radius;
+}
+
+function shapeHalfY(shape: ColliderShape): number {
+  return shape.type === "aabb"
+    ? shape.halfExtents[1]
+    : shape.type === "sphere"
+      ? shape.radius
+      : shape.halfHeight + shape.radius;
+}
+
+function shapeHalfZ(shape: ColliderShape): number {
+  return shape.type === "aabb" ? shape.halfExtents[2] : shape.radius;
+}
+
+function cloneShape(shape: ColliderShape): ColliderShape {
+  if (shape.type === "aabb") {
+    return {
+      type: "aabb",
+      halfExtents: [shape.halfExtents[0], shape.halfExtents[1], shape.halfExtents[2]],
+    };
+  }
+  if (shape.type === "sphere") {
+    return { type: "sphere", radius: shape.radius };
+  }
+  return { type: "capsule", radius: shape.radius, halfHeight: shape.halfHeight };
+}
+
+function cloneBody(b: PhysicsBody): PhysicsBody {
+  return {
+    id: b.id,
+    entityId: b.entityId,
+    kind: b.kind,
+    shape: cloneShape(b.shape),
+    pos: [b.pos[0], b.pos[1], b.pos[2]],
+    vel: [b.vel[0], b.vel[1], b.vel[2]],
+    angVel: [b.angVel[0], b.angVel[1], b.angVel[2]],
+    rot: [b.rot[0], b.rot[1], b.rot[2], b.rot[3]],
+    mass: b.mass,
+    invMass: b.invMass,
+    restitution: b.restitution,
+    friction: b.friction,
+    gravityScale: b.gravityScale,
+    layer: b.layer,
+    mask: b.mask,
+    ccd: b.ccd,
+    sleeping: b.sleeping,
+    sleepTimer: b.sleepTimer,
+    onFloor: b.onFloor,
+    lifetime: b.lifetime,
+    age: b.age,
+    sliceComOffsetY: b.sliceComOffsetY,
+    tag: b.tag,
+    userData: b.userData,
+  };
+}
+
+function cloneForceField(f: ForceField): ForceField {
+  return {
+    ...f,
+    pos: [f.pos[0], f.pos[1], f.pos[2]],
+    dir: f.dir ? [f.dir[0], f.dir[1], f.dir[2]] : undefined,
+  };
+}
+
+function sortAndDedupInt32(buf: Int32Array, count: number): number {
+  if (count <= 1) return count;
+  for (let i = 1; i < count; i++) {
+    const v = buf[i];
+    let j = i - 1;
+    while (j >= 0 && buf[j] > v) {
+      buf[j + 1] = buf[j];
+      j--;
+    }
+    buf[j + 1] = v;
+  }
+  let out = 1;
+  for (let i = 1; i < count; i++) {
+    if (buf[i] !== buf[out - 1]) {
+      buf[out++] = buf[i];
+    }
+  }
+  return out;
 }
 
 function layersMatch(a: PhysicsBody, b: PhysicsBody): boolean {
@@ -291,44 +392,303 @@ function testOverlap(a: PhysicsBody, b: PhysicsBody): { normal: Vec3; penetratio
   return { normal: n, penetration: rSum - d, point: [b.pos[0] + n[0] * rSum * 0.5, by, b.pos[2] + n[2] * rSum * 0.5] };
 }
 
-/** Exact analytical ray-vs-AABB slab intersection for swept TOI CCD. */
-function intersectRayAabb(
-  ro: Vec3,
-  rd: Vec3,
-  bMin: Vec3,
-  bMax: Vec3,
-): { t: number; normal: Vec3 } | null {
+// Module-level scratch for zero-GC analytical ray/sweep hit normals
+let _hitNx = 0;
+let _hitNy = 0;
+let _hitNz = 0;
+
+/** Exact analytical ray-vs-AABB slab intersection returning t in [0, maxT], or -1 on miss. */
+function intersectRayAabbScalar(
+  rox: number,
+  roy: number,
+  roz: number,
+  rdx: number,
+  rdy: number,
+  rdz: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+  maxT: number,
+  allowInside: boolean,
+): number {
   let tMin = 0;
-  let tMax = 1;
+  let tMax = maxT;
   let hitAxis = -1;
   let hitSign = 1;
 
-  for (let axis = 0; axis < 3; axis++) {
-    const d = rd[axis];
-    if (Math.abs(d) < 1e-8) {
-      if (ro[axis] < bMin[axis] || ro[axis] > bMax[axis]) return null;
+  // X slab
+  if (Math.abs(rdx) < 1e-8) {
+    if (rox < minX || rox > maxX) return -1;
+  } else {
+    const inv = 1 / rdx;
+    let t1 = (minX - rox) * inv;
+    let t2 = (maxX - rox) * inv;
+    let sign = -1;
+    if (t1 > t2) {
+      const tmp = t1; t1 = t2; t2 = tmp;
+      sign = 1;
+    }
+    if (t1 > tMin) {
+      tMin = t1;
+      hitAxis = 0;
+      hitSign = sign;
+    }
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+
+  // Y slab
+  if (Math.abs(rdy) < 1e-8) {
+    if (roy < minY || roy > maxY) return -1;
+  } else {
+    const inv = 1 / rdy;
+    let t1 = (minY - roy) * inv;
+    let t2 = (maxY - roy) * inv;
+    let sign = -1;
+    if (t1 > t2) {
+      const tmp = t1; t1 = t2; t2 = tmp;
+      sign = 1;
+    }
+    if (t1 > tMin) {
+      tMin = t1;
+      hitAxis = 1;
+      hitSign = sign;
+    }
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+
+  // Z slab
+  if (Math.abs(rdz) < 1e-8) {
+    if (roz < minZ || roz > maxZ) return -1;
+  } else {
+    const inv = 1 / rdz;
+    let t1 = (minZ - roz) * inv;
+    let t2 = (maxZ - roz) * inv;
+    let sign = -1;
+    if (t1 > t2) {
+      const tmp = t1; t1 = t2; t2 = tmp;
+      sign = 1;
+    }
+    if (t1 > tMin) {
+      tMin = t1;
+      hitAxis = 2;
+      hitSign = sign;
+    }
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return -1;
+  }
+
+  if (hitAxis < 0) {
+    if (!allowInside) return -1;
+    const len = Math.hypot(rdx, rdy, rdz);
+    if (len > 1e-8) {
+      _hitNx = -rdx / len;
+      _hitNy = -rdy / len;
+      _hitNz = -rdz / len;
     } else {
-      const inv = 1 / d;
-      let t1 = (bMin[axis] - ro[axis]) * inv;
-      let t2 = (bMax[axis] - ro[axis]) * inv;
-      let sign = -1;
-      if (t1 > t2) {
-        const tmp = t1; t1 = t2; t2 = tmp;
-        sign = 1;
+      _hitNx = 0;
+      _hitNy = 1;
+      _hitNz = 0;
+    }
+    return 0;
+  }
+
+  _hitNx = hitAxis === 0 ? hitSign : 0;
+  _hitNy = hitAxis === 1 ? hitSign : 0;
+  _hitNz = hitAxis === 2 ? hitSign : 0;
+  return tMin;
+}
+
+/** Exact analytical unit-ray vs sphere intersection returning distance in [0, maxT], or -1 on miss. */
+function intersectRaySphereScalar(
+  rox: number,
+  roy: number,
+  roz: number,
+  ux: number,
+  uy: number,
+  uz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  r: number,
+  maxT: number,
+): number {
+  const ocx = rox - cx;
+  const ocy = roy - cy;
+  const ocz = roz - cz;
+  const b = ocx * ux + ocy * uy + ocz * uz;
+  const c = ocx * ocx + ocy * ocy + ocz * ocz - r * r;
+  if (c <= 0) {
+    _hitNx = -ux;
+    _hitNy = -uy;
+    _hitNz = -uz;
+    return 0;
+  }
+  if (b > 0) return -1;
+  const disc = b * b - c;
+  if (disc < 0) return -1;
+  const t = -b - Math.sqrt(disc);
+  if (t < 0 || t > maxT) return -1;
+  const invR = r > 1e-8 ? 1 / r : 1;
+  _hitNx = (ocx + ux * t) * invR;
+  _hitNy = (ocy + uy * t) * invR;
+  _hitNz = (ocz + uz * t) * invR;
+  return t;
+}
+
+/** Exact analytical unit-ray vs vertical Y-capsule intersection returning distance in [0, maxT], or -1 on miss. */
+function intersectRayCapsuleScalar(
+  rox: number,
+  roy: number,
+  roz: number,
+  ux: number,
+  uy: number,
+  uz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  r: number,
+  hh: number,
+  maxT: number,
+): number {
+  const minY = cy - hh;
+  const maxY = cy + hh;
+  const clampedY = clamp(roy, minY, maxY);
+  const dx0 = rox - cx;
+  const dy0 = roy - clampedY;
+  const dz0 = roz - cz;
+  if (dx0 * dx0 + dy0 * dy0 + dz0 * dz0 <= r * r) {
+    _hitNx = -ux;
+    _hitNy = -uy;
+    _hitNz = -uz;
+    return 0;
+  }
+
+  let bestT = -1;
+  let bestNx = 0;
+  let bestNy = 1;
+  let bestNz = 0;
+  let curLimit = maxT;
+
+  // Finite vertical cylinder wall
+  const a = ux * ux + uz * uz;
+  if (a > 1e-10) {
+    const ocx = rox - cx;
+    const ocz = roz - cz;
+    const b = ocx * ux + ocz * uz;
+    const c = ocx * ocx + ocz * ocz - r * r;
+    const disc = b * b - a * c;
+    if (disc >= 0) {
+      const tCyl = (-b - Math.sqrt(disc)) / a;
+      if (tCyl >= 0 && tCyl <= curLimit) {
+        const hy = roy + uy * tCyl;
+        if (hy >= minY && hy <= maxY) {
+          const invR = r > 1e-8 ? 1 / r : 1;
+          bestT = tCyl;
+          curLimit = tCyl;
+          bestNx = (ocx + ux * tCyl) * invR;
+          bestNy = 0;
+          bestNz = (ocz + uz * tCyl) * invR;
+        }
       }
-      if (t1 > tMin) {
-        tMin = t1;
-        hitAxis = axis;
-        hitSign = sign;
-      }
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) return null;
     }
   }
-  if (hitAxis < 0) return null;
-  const normal: Vec3 = [0, 0, 0];
-  normal[hitAxis] = hitSign;
-  return { t: tMin, normal };
+
+  // Top hemisphere cap
+  const tTop = intersectRaySphereScalar(rox, roy, roz, ux, uy, uz, cx, maxY, cz, r, curLimit);
+  if (tTop >= 0 && (bestT < 0 || tTop < bestT)) {
+    bestT = tTop;
+    curLimit = tTop;
+    bestNx = _hitNx;
+    bestNy = _hitNy;
+    bestNz = _hitNz;
+  }
+
+  // Bottom hemisphere cap
+  const tBot = intersectRaySphereScalar(rox, roy, roz, ux, uy, uz, cx, minY, cz, r, curLimit);
+  if (tBot >= 0 && (bestT < 0 || tBot < bestT)) {
+    bestT = tBot;
+    bestNx = _hitNx;
+    bestNy = _hitNy;
+    bestNz = _hitNz;
+  }
+
+  if (bestT < 0) return -1;
+  _hitNx = bestNx;
+  _hitNy = bestNy;
+  _hitNz = bestNz;
+  return bestT;
+}
+
+/** Exact analytical unit-ray vs PhysicsBody collider intersection returning distance in [0, maxT], or -1 on miss. */
+function intersectRayBodyScalar(
+  rox: number,
+  roy: number,
+  roz: number,
+  ux: number,
+  uy: number,
+  uz: number,
+  b: PhysicsBody,
+  maxT: number,
+): number {
+  const s = b.shape;
+  if (s.type === "aabb") {
+    const he = s.halfExtents;
+    return intersectRayAabbScalar(
+      rox, roy, roz,
+      ux, uy, uz,
+      b.pos[0] - he[0], b.pos[1] - he[1], b.pos[2] - he[2],
+      b.pos[0] + he[0], b.pos[1] + he[1], b.pos[2] + he[2],
+      maxT,
+      true,
+    );
+  }
+  if (s.type === "sphere") {
+    return intersectRaySphereScalar(rox, roy, roz, ux, uy, uz, b.pos[0], b.pos[1], b.pos[2], s.radius, maxT);
+  }
+  return intersectRayCapsuleScalar(
+    rox, roy, roz, ux, uy, uz,
+    b.pos[0], b.pos[1], b.pos[2],
+    s.radius, s.halfHeight, maxT,
+  );
+}
+
+/** Exact 3D sphere-vs-PhysicsBody overlap test (zero allocations). */
+function testSphereBodyOverlap(
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+  b: PhysicsBody,
+): boolean {
+  const s = b.shape;
+  if (s.type === "sphere") {
+    const dx = cx - b.pos[0];
+    const dy = cy - b.pos[1];
+    const dz = cz - b.pos[2];
+    const rSum = radius + s.radius;
+    return dx * dx + dy * dy + dz * dz <= rSum * rSum;
+  }
+  if (s.type === "aabb") {
+    const he = s.halfExtents;
+    const qx = clamp(cx, b.pos[0] - he[0], b.pos[0] + he[0]);
+    const qy = clamp(cy, b.pos[1] - he[1], b.pos[1] + he[1]);
+    const qz = clamp(cz, b.pos[2] - he[2], b.pos[2] + he[2]);
+    const dx = cx - qx;
+    const dy = cy - qy;
+    const dz = cz - qz;
+    return dx * dx + dy * dy + dz * dz <= radius * radius;
+  }
+  const qy = clamp(cy, b.pos[1] - s.halfHeight, b.pos[1] + s.halfHeight);
+  const dx = cx - b.pos[0];
+  const dy = cy - qy;
+  const dz = cz - b.pos[2];
+  const rSum = radius + s.radius;
+  return dx * dx + dy * dy + dz * dz <= rSum * rSum;
 }
 
 export class PhysicsWorld {
@@ -337,7 +697,40 @@ export class PhysicsWorld {
   public useTerrain: boolean;
   private cellSize: number;
   private bodies = new Map<string, PhysicsBody>();
-  private grid = new Map<string, string[]>();
+  private staticBodies: PhysicsBody[] = [];
+  private dynamicBodies: PhysicsBody[] = [];
+  private staticGrid = new CsrAabbGridXZ();
+  private dynamicGrid = new CsrAabbGridXZ();
+  private staticDirty = true;
+  private dynamicOrderDirty = true;
+  private dynamicGridDirty = true;
+  private timedStaticCount = 0;
+
+  // Reusable scratch bounds arrays (grow monotonically, 0 B/tick GC in steady state)
+  private staticMinX = new Float32Array(64);
+  private staticMinZ = new Float32Array(64);
+  private staticMaxX = new Float32Array(64);
+  private staticMaxZ = new Float32Array(64);
+  private dynMinX = new Float32Array(64);
+  private dynMinZ = new Float32Array(64);
+  private dynMaxX = new Float32Array(64);
+  private dynMaxZ = new Float32Array(64);
+
+  // Reusable scratch candidate index arrays for deterministic sorted narrowphase & depenetration
+  private candStatic = new Int32Array(64);
+  private candStaticCount = 0;
+  private candDyn = new Int32Array(64);
+  private candDynCount = 0;
+  private queryMinDynIdx = -1;
+
+  private candMoveStatic = new Int32Array(32);
+  private candMoveStaticCount = 0;
+  private candMoveDyn = new Int32Array(32);
+  private candMoveDynCount = 0;
+
+  private expiredIds: string[] = [];
+  private nextTriggers = new Map<string, TriggerEvent>();
+
   private forceFields = new Map<string, ForceField>();
   private bendVelocities = new Map<string, [number, number]>();
 
@@ -347,6 +740,43 @@ export class PhysicsWorld {
   private triggerExitListeners: Array<(ev: TriggerEvent) => void> = [];
   private contactListeners: Array<(m: ContactManifold) => void> = [];
 
+  private readonly onStaticCand = (idx: number): void => {
+    if (this.candStaticCount >= this.candStatic.length) {
+      const next = new Int32Array(this.candStatic.length * 2);
+      next.set(this.candStatic);
+      this.candStatic = next;
+    }
+    this.candStatic[this.candStaticCount++] = idx;
+  };
+
+  private readonly onDynCand = (idx: number): void => {
+    if (idx <= this.queryMinDynIdx) return;
+    if (this.candDynCount >= this.candDyn.length) {
+      const next = new Int32Array(this.candDyn.length * 2);
+      next.set(this.candDyn);
+      this.candDyn = next;
+    }
+    this.candDyn[this.candDynCount++] = idx;
+  };
+
+  private readonly onMoveStaticCand = (idx: number): void => {
+    if (this.candMoveStaticCount >= this.candMoveStatic.length) {
+      const next = new Int32Array(this.candMoveStatic.length * 2);
+      next.set(this.candMoveStatic);
+      this.candMoveStatic = next;
+    }
+    this.candMoveStatic[this.candMoveStaticCount++] = idx;
+  };
+
+  private readonly onMoveDynCand = (idx: number): void => {
+    if (this.candMoveDynCount >= this.candMoveDyn.length) {
+      const next = new Int32Array(this.candMoveDyn.length * 2);
+      next.set(this.candMoveDyn);
+      this.candMoveDyn = next;
+    }
+    this.candMoveDyn[this.candMoveDynCount++] = idx;
+  };
+
   constructor(opts: PhysicsWorldOptions = {}) {
     this.gravity = opts.gravity ? [...opts.gravity] : [0, -28, 0];
     this.cellSize = Math.max(1, opts.cellSize ?? 6);
@@ -354,7 +784,44 @@ export class PhysicsWorld {
     this.useTerrain = Boolean(opts.useTerrain);
   }
 
+  private static compareBodyIds(a: PhysicsBody, b: PhysicsBody): number {
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  }
+
+  private removeBodyFromPartition(body: PhysicsBody): void {
+    if (body.kind === "static") {
+      const idx = this.staticBodies.indexOf(body);
+      if (idx >= 0) {
+        const last = this.staticBodies.length - 1;
+        if (idx !== last) this.staticBodies[idx] = this.staticBodies[last];
+        this.staticBodies.pop();
+      }
+      if (body.lifetime !== undefined && this.timedStaticCount > 0) {
+        this.timedStaticCount--;
+      }
+      this.staticDirty = true;
+    } else {
+      const idx = this.dynamicBodies.indexOf(body);
+      if (idx >= 0) {
+        const last = this.dynamicBodies.length - 1;
+        if (idx !== last) this.dynamicBodies[idx] = this.dynamicBodies[last];
+        this.dynamicBodies.pop();
+      }
+      this.dynamicOrderDirty = true;
+      this.dynamicGridDirty = true;
+    }
+  }
+
+  /** Force static CSR broadphase rebuild on the next query or step (call after mutating a static body's pos/shape). */
+  markStaticDirty(): void {
+    this.staticDirty = true;
+  }
+
   addBody(opts: CreateBodyOptions): PhysicsBody {
+    const existing = this.bodies.get(opts.id);
+    if (existing) {
+      this.removeBodyFromPartition(existing);
+    }
     const kind = opts.kind ?? "dynamic";
     const mass = kind === "dynamic" ? Math.max(1e-3, opts.mass ?? 1) : 0;
     const body: PhysicsBody = {
@@ -384,6 +851,15 @@ export class PhysicsWorld {
       userData: opts.userData,
     };
     this.bodies.set(body.id, body);
+    if (kind === "static") {
+      this.staticBodies.push(body);
+      if (body.lifetime !== undefined) this.timedStaticCount++;
+      this.staticDirty = true;
+    } else {
+      this.dynamicBodies.push(body);
+      this.dynamicOrderDirty = true;
+      this.dynamicGridDirty = true;
+    }
     return body;
   }
 
@@ -392,19 +868,79 @@ export class PhysicsWorld {
   }
 
   removeBody(id: string): boolean {
-    const removed = this.bodies.delete(id);
-    if (removed) {
+    const existing = this.bodies.get(id);
+    if (!existing) return false;
+    this.bodies.delete(id);
+    this.removeBodyFromPartition(existing);
+    if (this.activeTriggers.size > 0) {
       for (const k of Array.from(this.activeTriggers)) {
         if (k.startsWith(`${id}|`) || k.endsWith(`|${id}`)) {
           this.activeTriggers.delete(k);
         }
       }
     }
-    return removed;
+    return true;
   }
 
   listBodies(): PhysicsBody[] {
     return Array.from(this.bodies.values());
+  }
+
+  listForceFields(): ForceField[] {
+    return Array.from(this.forceFields.values());
+  }
+
+  /** Capture a deep snapshot of all bodies, force fields, and active triggers. */
+  snapshot(): PhysicsWorldSnapshot {
+    const bodies: PhysicsBody[] = [];
+    for (const b of this.bodies.values()) bodies.push(cloneBody(b));
+    bodies.sort(PhysicsWorld.compareBodyIds);
+    const forceFields: ForceField[] = [];
+    for (const f of this.forceFields.values()) forceFields.push(cloneForceField(f));
+    return {
+      gravity: [this.gravity[0], this.gravity[1], this.gravity[2]],
+      groundY: this.groundY,
+      useTerrain: this.useTerrain,
+      bodies,
+      forceFields,
+      activeTriggers: Array.from(this.activeTriggers).sort(),
+    };
+  }
+
+  /** Restore a previously captured snapshot and mark both CSR broadphase grids dirty. */
+  restore(snap: PhysicsWorldSnapshot): void {
+    this.gravity = [snap.gravity[0], snap.gravity[1], snap.gravity[2]];
+    this.groundY = snap.groundY;
+    this.useTerrain = snap.useTerrain;
+    this.bodies.clear();
+    this.staticBodies.length = 0;
+    this.dynamicBodies.length = 0;
+    this.timedStaticCount = 0;
+    this.forceFields.clear();
+    this.bendVelocities.clear();
+    this.activeTriggers.clear();
+    this.nextTriggers.clear();
+
+    for (const src of snap.bodies) {
+      const b = cloneBody(src);
+      this.bodies.set(b.id, b);
+      if (b.kind === "static") {
+        this.staticBodies.push(b);
+        if (b.lifetime !== undefined) this.timedStaticCount++;
+      } else {
+        this.dynamicBodies.push(b);
+      }
+    }
+    for (const f of snap.forceFields) {
+      this.forceFields.set(f.id, cloneForceField(f));
+    }
+    for (const key of snap.activeTriggers) {
+      this.activeTriggers.add(key);
+    }
+
+    this.staticDirty = true;
+    this.dynamicOrderDirty = true;
+    this.dynamicGridDirty = true;
   }
 
   wakeBody(id: string): void {
@@ -462,54 +998,87 @@ export class PhysicsWorld {
     };
   }
 
-  private rebuildGrid(): void {
-    this.grid.clear();
-    const inv = 1 / this.cellSize;
-    for (const b of this.bodies.values()) {
-      const he = shapeHalfExtents(b.shape);
-      const x0 = Math.floor((b.pos[0] - he[0]) * inv);
-      const x1 = Math.floor((b.pos[0] + he[0]) * inv);
-      const y0 = Math.floor((b.pos[1] - he[1]) * inv);
-      const y1 = Math.floor((b.pos[1] + he[1]) * inv);
-      const z0 = Math.floor((b.pos[2] - he[2]) * inv);
-      const z1 = Math.floor((b.pos[2] + he[2]) * inv);
-      for (let x = x0; x <= x1; x++) {
-        for (let y = y0; y <= y1; y++) {
-          for (let z = z0; z <= z1; z++) {
-            const key = `${x},${y},${z}`;
-            let cell = this.grid.get(key);
-            if (!cell) {
-              cell = [];
-              this.grid.set(key, cell);
-            }
-            cell.push(b.id);
-          }
-        }
+  private ensureStaticCapacity(n: number): void {
+    if (n <= this.staticMinX.length) return;
+    let cap = this.staticMinX.length;
+    while (cap < n) cap *= 2;
+    this.staticMinX = new Float32Array(cap);
+    this.staticMinZ = new Float32Array(cap);
+    this.staticMaxX = new Float32Array(cap);
+    this.staticMaxZ = new Float32Array(cap);
+  }
+
+  private ensureDynamicCapacity(n: number): void {
+    if (n <= this.dynMinX.length) return;
+    let cap = this.dynMinX.length;
+    while (cap < n) cap *= 2;
+    this.dynMinX = new Float32Array(cap);
+    this.dynMinZ = new Float32Array(cap);
+    this.dynMaxX = new Float32Array(cap);
+    this.dynMaxZ = new Float32Array(cap);
+  }
+
+  private ensureStaticGrid(): void {
+    if (!this.staticDirty) return;
+    const count = this.staticBodies.length;
+    if (count > 1) {
+      this.staticBodies.sort(PhysicsWorld.compareBodyIds);
+    }
+    this.ensureStaticCapacity(count);
+    const minX = this.staticMinX;
+    const minZ = this.staticMinZ;
+    const maxX = this.staticMaxX;
+    const maxZ = this.staticMaxZ;
+    for (let i = 0; i < count; i++) {
+      const b = this.staticBodies[i];
+      const hx = shapeHalfX(b.shape);
+      const hz = shapeHalfZ(b.shape);
+      const epsX = Math.max(1e-4, Math.abs(b.pos[0]) * 1e-6);
+      const epsZ = Math.max(1e-4, Math.abs(b.pos[2]) * 1e-6);
+      minX[i] = b.pos[0] - hx - epsX;
+      minZ[i] = b.pos[2] - hz - epsZ;
+      maxX[i] = b.pos[0] + hx + epsX;
+      maxZ[i] = b.pos[2] + hz + epsZ;
+    }
+    this.staticGrid.rebuild(minX, minZ, maxX, maxZ, count, this.cellSize);
+    this.staticDirty = false;
+  }
+
+  private rebuildDynamicGrid(): void {
+    const count = this.dynamicBodies.length;
+    if (this.dynamicOrderDirty) {
+      if (count > 1) {
+        this.dynamicBodies.sort(PhysicsWorld.compareBodyIds);
       }
+      this.dynamicOrderDirty = false;
+    }
+    this.ensureDynamicCapacity(count);
+    const minX = this.dynMinX;
+    const minZ = this.dynMinZ;
+    const maxX = this.dynMaxX;
+    const maxZ = this.dynMaxZ;
+    for (let i = 0; i < count; i++) {
+      const b = this.dynamicBodies[i];
+      const hx = shapeHalfX(b.shape);
+      const hz = shapeHalfZ(b.shape);
+      const epsX = Math.max(1e-4, Math.abs(b.pos[0]) * 1e-6);
+      const epsZ = Math.max(1e-4, Math.abs(b.pos[2]) * 1e-6);
+      minX[i] = b.pos[0] - hx - epsX;
+      minZ[i] = b.pos[2] - hz - epsZ;
+      maxX[i] = b.pos[0] + hx + epsX;
+      maxZ[i] = b.pos[2] + hz + epsZ;
+    }
+    this.dynamicGrid.rebuild(minX, minZ, maxX, maxZ, count, this.cellSize);
+    this.dynamicGridDirty = false;
+  }
+
+  private ensureDynamicGrid(): void {
+    if (this.dynamicGridDirty || this.dynamicOrderDirty) {
+      this.rebuildDynamicGrid();
     }
   }
 
-  private queryCandidates(pos: Vec3, he: Vec3): Set<string> {
-    const out = new Set<string>();
-    const inv = 1 / this.cellSize;
-    const x0 = Math.floor((pos[0] - he[0]) * inv);
-    const x1 = Math.floor((pos[0] + he[0]) * inv);
-    const y0 = Math.floor((pos[1] - he[1]) * inv);
-    const y1 = Math.floor((pos[1] + he[1]) * inv);
-    const z0 = Math.floor((pos[2] - he[2]) * inv);
-    const z1 = Math.floor((pos[2] + he[2]) * inv);
-    for (let x = x0; x <= x1; x++) {
-      for (let y = y0; y <= y1; y++) {
-        for (let z = z0; z <= z1; z++) {
-          const cell = this.grid.get(`${x},${y},${z}`);
-          if (cell) for (const id of cell) out.add(id);
-        }
-      }
-    }
-    return out;
-  }
-
-  /** Swept continuous collision test along `pos -> pos + delta` against non-sensor solid colliders. */
+  /** Swept continuous collision test along `pos -> pos + delta` against non-sensor solid colliders via CSR DDA. */
   sweepShape(
     pos: Vec3,
     delta: Vec3,
@@ -517,37 +1086,216 @@ export class PhysicsWorld {
     mask = LAYER_ALL,
     ignoreId?: string,
   ): SweepHit | null {
-    const he = shapeHalfExtents(shape);
-    let best: SweepHit | null = null;
-    for (const other of this.bodies.values()) {
-      if (other.id === ignoreId || other.kind === "sensor") continue;
-      if ((other.layer & mask) === 0) continue;
-      const ohe = shapeHalfExtents(other.shape);
-      const bMin: Vec3 = [
-        other.pos[0] - ohe[0] - he[0],
-        other.pos[1] - ohe[1] - he[1],
-        other.pos[2] - ohe[2] - he[2],
-      ];
-      const bMax: Vec3 = [
-        other.pos[0] + ohe[0] + he[0],
-        other.pos[1] + ohe[1] + he[1],
-        other.pos[2] + ohe[2] + he[2],
-      ];
-      const hit = intersectRayAabb(pos, delta, bMin, bMax);
-      if (hit && (!best || hit.t < best.t)) {
-        best = {
-          bodyId: other.id,
-          t: hit.t,
-          point: [
-            pos[0] + delta[0] * hit.t,
-            pos[1] + delta[1] * hit.t,
-            pos[2] + delta[2] * hit.t,
-          ],
-          normal: hit.normal,
-        };
+    this.ensureStaticGrid();
+    this.ensureDynamicGrid();
+
+    const rox = pos[0];
+    const roy = pos[1];
+    const roz = pos[2];
+    const rdx = delta[0];
+    const rdy = delta[1];
+    const rdz = delta[2];
+    const hx = shapeHalfX(shape);
+    const hy = shapeHalfY(shape);
+    const hz = shapeHalfZ(shape);
+
+    let bestBody: PhysicsBody | null = null;
+    let bestT = 2;
+    let bestNx = 0;
+    let bestNy = 1;
+    let bestNz = 0;
+
+    const testCandidate = (other: PhysicsBody): void => {
+      if (other.id === ignoreId || other.kind === "sensor") return;
+      if ((other.layer & mask) === 0) return;
+      const ohx = shapeHalfX(other.shape) + hx;
+      const ohy = shapeHalfY(other.shape) + hy;
+      const ohz = shapeHalfZ(other.shape) + hz;
+      const t = intersectRayAabbScalar(
+        rox, roy, roz,
+        rdx, rdy, rdz,
+        other.pos[0] - ohx, other.pos[1] - ohy, other.pos[2] - ohz,
+        other.pos[0] + ohx, other.pos[1] + ohy, other.pos[2] + ohz,
+        1,
+        false,
+      );
+      if (t >= 0 && (t < bestT || (t === bestT && (!bestBody || other.id < bestBody.id)))) {
+        bestT = t;
+        bestBody = other;
+        bestNx = _hitNx;
+        bestNy = _hitNy;
+        bestNz = _hitNz;
+      }
+    };
+
+    const padX = hx + 1e-4;
+    const padZ = hz + 1e-4;
+    const verticalOnly = Math.abs(rdx) < 1e-9 && Math.abs(rdz) < 1e-9;
+
+    if (this.staticBodies.length > 0) {
+      if (verticalOnly) {
+        this.staticGrid.forEachInAabb(rox - padX, roz - padZ, rox + padX, roz + padZ, (idx) => {
+          testCandidate(this.staticBodies[idx]);
+        });
+      } else {
+        this.staticGrid.forEachAlongSegment(rox, roz, rox + rdx, roz + rdz, padX, padZ, (idx) => {
+          testCandidate(this.staticBodies[idx]);
+        });
       }
     }
-    return best;
+
+    if (this.dynamicBodies.length > 0) {
+      if (verticalOnly) {
+        this.dynamicGrid.forEachInAabb(rox - padX, roz - padZ, rox + padX, roz + padZ, (idx) => {
+          testCandidate(this.dynamicBodies[idx]);
+        });
+      } else {
+        this.dynamicGrid.forEachAlongSegment(rox, roz, rox + rdx, roz + rdz, padX, padZ, (idx) => {
+          testCandidate(this.dynamicBodies[idx]);
+        });
+      }
+    }
+
+    if (!bestBody) return null;
+    const hitBody: PhysicsBody = bestBody;
+    return {
+      bodyId: hitBody.id,
+      t: bestT,
+      point: [rox + rdx * bestT, roy + rdy * bestT, roz + rdz * bestT],
+      normal: [bestNx, bestNy, bestNz],
+    };
+  }
+
+  /** Analytical 3D raycast against non-sensor solid colliders accelerated by CSR DDA traversal. */
+  raycast(
+    origin: Vec3,
+    dir: Vec3,
+    maxDist = 100,
+    mask = LAYER_ALL,
+    ignoreId?: string,
+  ): RaycastHit | null {
+    const dirLen = Math.hypot(dir[0], dir[1], dir[2]);
+    if (dirLen < 1e-8 || maxDist <= 0) return null;
+
+    this.ensureStaticGrid();
+    this.ensureDynamicGrid();
+
+    const rox = origin[0];
+    const roy = origin[1];
+    const roz = origin[2];
+    const invLen = 1 / dirLen;
+    const ux = dir[0] * invLen;
+    const uy = dir[1] * invLen;
+    const uz = dir[2] * invLen;
+
+    let bestBody: PhysicsBody | null = null;
+    let bestDist = maxDist;
+    let bestNx = 0;
+    let bestNy = 1;
+    let bestNz = 0;
+
+    const testCandidate = (other: PhysicsBody): void => {
+      if (other.id === ignoreId || other.kind === "sensor") return;
+      if ((other.layer & mask) === 0) return;
+      const d = intersectRayBodyScalar(rox, roy, roz, ux, uy, uz, other, bestDist);
+      if (d >= 0 && (bestBody === null || d < bestDist || (d === bestDist && other.id < bestBody.id))) {
+        bestDist = d;
+        bestBody = other;
+        bestNx = _hitNx;
+        bestNy = _hitNy;
+        bestNz = _hitNz;
+      }
+    };
+
+    const endX = rox + ux * maxDist;
+    const endZ = roz + uz * maxDist;
+    const verticalOnly = Math.abs(ux) < 1e-9 && Math.abs(uz) < 1e-9;
+
+    if (this.staticBodies.length > 0) {
+      if (verticalOnly) {
+        this.staticGrid.forEachInAabb(rox - 1e-4, roz - 1e-4, rox + 1e-4, roz + 1e-4, (idx) => {
+          testCandidate(this.staticBodies[idx]);
+        });
+      } else {
+        this.staticGrid.forEachAlongSegment(rox, roz, endX, endZ, 1e-4, 1e-4, (idx) => {
+          testCandidate(this.staticBodies[idx]);
+        });
+      }
+    }
+
+    if (this.dynamicBodies.length > 0) {
+      if (verticalOnly) {
+        this.dynamicGrid.forEachInAabb(rox - 1e-4, roz - 1e-4, rox + 1e-4, roz + 1e-4, (idx) => {
+          testCandidate(this.dynamicBodies[idx]);
+        });
+      } else {
+        this.dynamicGrid.forEachAlongSegment(rox, roz, endX, endZ, 1e-4, 1e-4, (idx) => {
+          testCandidate(this.dynamicBodies[idx]);
+        });
+      }
+    }
+
+    if (!bestBody) return null;
+    const hitBody: PhysicsBody = bestBody;
+    return {
+      bodyId: hitBody.id,
+      entityId: hitBody.entityId,
+      distance: bestDist,
+      t: bestDist / maxDist,
+      point: [rox + ux * bestDist, roy + uy * bestDist, roz + uz * bestDist],
+      normal: [bestNx, bestNy, bestNz],
+    };
+  }
+
+  /** Broadphase-accelerated sphere overlap query returning matching bodies in deterministic id order. */
+  overlapSphere(
+    center: Vec3,
+    radius: number,
+    mask = LAYER_ALL,
+    ignoreId?: string,
+    includeSensors = true,
+  ): PhysicsBody[] {
+    if (radius < 0) return [];
+    this.ensureStaticGrid();
+    this.ensureDynamicGrid();
+
+    const cx = center[0];
+    const cy = center[1];
+    const cz = center[2];
+    const pad = radius + 1e-4;
+    const out: PhysicsBody[] = [];
+
+    const testCandidate = (other: PhysicsBody): void => {
+      if (other.id === ignoreId) return;
+      if (!includeSensors && other.kind === "sensor") return;
+      if ((other.layer & mask) === 0) return;
+      if (testSphereBodyOverlap(cx, cy, cz, radius, other)) {
+        out.push(other);
+      }
+    };
+
+    if (this.staticBodies.length > 0) {
+      this.staticGrid.forEachInAabb(cx - pad, cz - pad, cx + pad, cz + pad, (idx) => {
+        testCandidate(this.staticBodies[idx]);
+      });
+    }
+    if (this.dynamicBodies.length > 0) {
+      this.dynamicGrid.forEachInAabb(cx - pad, cz - pad, cx + pad, cz + pad, (idx) => {
+        testCandidate(this.dynamicBodies[idx]);
+      });
+    }
+
+    if (out.length > 1) {
+      out.sort(PhysicsWorld.compareBodyIds);
+      let write = 1;
+      for (let i = 1; i < out.length; i++) {
+        if (out[i].id !== out[write - 1].id) {
+          out[write++] = out[i];
+        }
+      }
+      out.length = write;
+    }
+    return out;
   }
 
   private sampleGround(x: number, z: number, world?: SceneWorld): number | null {
@@ -586,7 +1334,9 @@ export class PhysicsWorld {
     const maxSlopeCos = Math.cos(((opts.maxSlopeDeg ?? 46) * Math.PI) / 180);
     const stepHeight = Math.max(0, opts.stepHeight ?? 0.65);
     const wasGrounded = body.onFloor;
-    const he = shapeHalfExtents(body.shape);
+    const hx = shapeHalfX(body.shape);
+    const hy = shapeHalfY(body.shape);
+    const hz = shapeHalfZ(body.shape);
 
     let vx = velocity[0];
     let vy = velocity[1];
@@ -620,9 +1370,9 @@ export class PhysicsWorld {
         (wasGrounded || onFloor) &&
         Math.abs(hit.normal[1]) < maxSlopeCos
       ) {
-        const hitHe = shapeHalfExtents(hitBody.shape);
-        const obstacleTop = hitBody.pos[1] + hitHe[1];
-        const feetY = body.pos[1] - he[1];
+        const hitHy = shapeHalfY(hitBody.shape);
+        const obstacleTop = hitBody.pos[1] + hitHy;
+        const feetY = body.pos[1] - hy;
         const climb = obstacleTop - feetY;
         if (climb > 0.01 && climb <= stepHeight + 0.02) {
           const testPos: Vec3 = [body.pos[0], body.pos[1] + climb + 0.02, body.pos[2]];
@@ -675,27 +1425,62 @@ export class PhysicsWorld {
       }
     }
 
-    // Depenetrate any resting overlaps against static/kinematic bodies
-    for (const other of this.bodies.values()) {
-      if (other.id === body.id || other.kind === "sensor" || !layersMatch(body, other)) continue;
-      if (other.kind === "dynamic") continue;
-      const ov = testOverlap(body, other);
-      if (ov && ov.penetration > 0) {
-        body.pos[0] += ov.normal[0] * ov.penetration;
-        body.pos[1] += ov.normal[1] * ov.penetration;
-        body.pos[2] += ov.normal[2] * ov.penetration;
-        if (ov.normal[1] >= maxSlopeCos) {
-          onFloor = true;
-          floorNormal = ov.normal;
-          if (vy < 0) vy = 0;
+    // Depenetrate any resting overlaps against static/kinematic bodies via CSR grids
+    this.ensureStaticGrid();
+    this.ensureDynamicGrid();
+    const depMinX = body.pos[0] - hx - 1e-4;
+    const depMaxX = body.pos[0] + hx + 1e-4;
+    const depMinZ = body.pos[2] - hz - 1e-4;
+    const depMaxZ = body.pos[2] + hz + 1e-4;
+
+    if (this.staticBodies.length > 0) {
+      this.candMoveStaticCount = 0;
+      this.staticGrid.forEachInAabb(depMinX, depMinZ, depMaxX, depMaxZ, this.onMoveStaticCand);
+      const sCount = sortAndDedupInt32(this.candMoveStatic, this.candMoveStaticCount);
+      for (let k = 0; k < sCount; k++) {
+        const other = this.staticBodies[this.candMoveStatic[k]];
+        if (other.id === body.id || !layersMatch(body, other)) continue;
+        if (Math.abs(body.pos[1] - other.pos[1]) >= hy + shapeHalfY(other.shape)) continue;
+        const ov = testOverlap(body, other);
+        if (ov && ov.penetration > 0) {
+          body.pos[0] += ov.normal[0] * ov.penetration;
+          body.pos[1] += ov.normal[1] * ov.penetration;
+          body.pos[2] += ov.normal[2] * ov.penetration;
+          if (ov.normal[1] >= maxSlopeCos) {
+            onFloor = true;
+            floorNormal = ov.normal;
+            if (vy < 0) vy = 0;
+          }
+        }
+      }
+    }
+
+    if (this.dynamicBodies.length > 1) {
+      this.candMoveDynCount = 0;
+      this.dynamicGrid.forEachInAabb(depMinX, depMinZ, depMaxX, depMaxZ, this.onMoveDynCand);
+      const dCount = sortAndDedupInt32(this.candMoveDyn, this.candMoveDynCount);
+      for (let k = 0; k < dCount; k++) {
+        const other = this.dynamicBodies[this.candMoveDyn[k]];
+        if (other.id === body.id || other.kind !== "kinematic" || !layersMatch(body, other)) continue;
+        if (Math.abs(body.pos[1] - other.pos[1]) >= hy + shapeHalfY(other.shape)) continue;
+        const ov = testOverlap(body, other);
+        if (ov && ov.penetration > 0) {
+          body.pos[0] += ov.normal[0] * ov.penetration;
+          body.pos[1] += ov.normal[1] * ov.penetration;
+          body.pos[2] += ov.normal[2] * ov.penetration;
+          if (ov.normal[1] >= maxSlopeCos) {
+            onFloor = true;
+            floorNormal = ov.normal;
+            if (vy < 0) vy = 0;
+          }
         }
       }
     }
 
     // Ground plane / terrain grounding
     const g = this.sampleGround(body.pos[0], body.pos[2], opts.world);
-    if (g !== null && body.pos[1] - he[1] <= g + 1e-4) {
-      body.pos[1] = g + he[1];
+    if (g !== null && body.pos[1] - hy <= g + 1e-4) {
+      body.pos[1] = g + hy;
       if (vy < 0) vy = 0;
       onFloor = true;
       floorNormal = opts.world && this.useTerrain ? opts.world.sampleTerrainNormal(body.pos[0], body.pos[2]) : [0, 1, 0];
@@ -703,6 +1488,11 @@ export class PhysicsWorld {
 
     body.vel = [vx, vy, vz];
     body.onFloor = onFloor;
+    if (body.kind === "static") {
+      this.staticDirty = true;
+    } else {
+      this.dynamicGridDirty = true;
+    }
     if (opts.world && body.entityId) {
       const ent = opts.world.getEntity(body.entityId);
       if (ent) ent.pos = [body.pos[0], body.pos[1], body.pos[2]];
@@ -711,16 +1501,95 @@ export class PhysicsWorld {
     return { pos: [...body.pos], vel: [...body.vel], onFloor, onWall, onCeiling, steppedUp, floorNormal, hitIds };
   }
 
+  private resolvePair(a: PhysicsBody, b: PhysicsBody): boolean {
+    if (!layersMatch(a, b)) return false;
+    if (a.kind === "static" && b.kind === "static") return false;
+    if (Math.abs(a.pos[1] - b.pos[1]) >= shapeHalfY(a.shape) + shapeHalfY(b.shape)) return false;
+
+    const ov = testOverlap(a, b);
+    if (!ov) return false;
+
+    if (a.kind === "sensor" || b.kind === "sensor") {
+      const sensor = a.kind === "sensor" ? a : b;
+      const other = a.kind === "sensor" ? b : a;
+      const tKey = `${sensor.id}|${other.id}`;
+      this.nextTriggers.set(tKey, {
+        sensorId: sensor.id,
+        otherId: other.id,
+        sensorEntityId: sensor.entityId,
+        otherEntityId: other.entityId,
+      });
+      return false;
+    }
+
+    // Resolve solid impulse & positional separation
+    let moved = false;
+    const totalInvMass = a.invMass + b.invMass;
+    if (totalInvMass > 0) {
+      const corr = ov.penetration / totalInvMass;
+      a.pos[0] += ov.normal[0] * corr * a.invMass;
+      a.pos[1] += ov.normal[1] * corr * a.invMass;
+      a.pos[2] += ov.normal[2] * corr * a.invMass;
+      b.pos[0] -= ov.normal[0] * corr * b.invMass;
+      b.pos[1] -= ov.normal[1] * corr * b.invMass;
+      b.pos[2] -= ov.normal[2] * corr * b.invMass;
+      moved = true;
+
+      const rvx = a.vel[0] - b.vel[0];
+      const rvy = a.vel[1] - b.vel[1];
+      const rvz = a.vel[2] - b.vel[2];
+      const vn = rvx * ov.normal[0] + rvy * ov.normal[1] + rvz * ov.normal[2];
+      if (vn < 0) {
+        const e = Math.min(a.restitution, b.restitution);
+        const j = (-(1 + e) * vn) / totalInvMass;
+        a.vel[0] += ov.normal[0] * j * a.invMass;
+        a.vel[1] += ov.normal[1] * j * a.invMass;
+        a.vel[2] += ov.normal[2] * j * a.invMass;
+        b.vel[0] -= ov.normal[0] * j * b.invMass;
+        b.vel[1] -= ov.normal[1] * j * b.invMass;
+        b.vel[2] -= ov.normal[2] * j * b.invMass;
+        a.sleeping = false;
+        b.sleeping = false;
+      }
+      if (ov.normal[1] > 0.65) a.onFloor = true;
+      if (ov.normal[1] < -0.65) b.onFloor = true;
+    }
+
+    if (this.contactListeners.length > 0) {
+      const manifold: ContactManifold = {
+        bodyA: a.id,
+        bodyB: b.id,
+        normal: ov.normal,
+        penetration: ov.penetration,
+        point: ov.point,
+      };
+      for (const fn of this.contactListeners) fn(manifold);
+    }
+    return moved;
+  }
+
   /** Advance dynamic bodies, CCD sweeps, impulse resolution, sorted trigger events, and GPU force fields. */
   step(dt: number, world?: SceneWorld): void {
     const safeDt = Math.max(0, dt);
-    const expired: string[] = [];
+    const expired = this.expiredIds;
+    expired.length = 0;
 
     // 1. Apply force fields to dynamic bodies & GPU foliage bending
     this.stepForceFields(safeDt, world);
 
     // 2. Integrate dynamic bodies (with swept TOI CCD when enabled)
-    for (const b of this.bodies.values()) {
+    if (this.timedStaticCount > 0) {
+      for (let i = 0; i < this.staticBodies.length; i++) {
+        const b = this.staticBodies[i];
+        if (b.lifetime !== undefined) {
+          b.age += safeDt;
+          if (b.age >= b.lifetime) expired.push(b.id);
+        }
+      }
+    }
+
+    for (let i = 0; i < this.dynamicBodies.length; i++) {
+      const b = this.dynamicBodies[i];
       b.age += safeDt;
       if (b.lifetime !== undefined && b.age >= b.lifetime) {
         expired.push(b.id);
@@ -751,14 +1620,16 @@ export class PhysicsWorld {
             b.vel[1] += hit.normal[1] * j;
             b.vel[2] += hit.normal[2] * j;
           }
-          const manifold: ContactManifold = {
-            bodyA: b.id,
-            bodyB: hit.bodyId,
-            normal: hit.normal,
-            penetration: 0,
-            point: hit.point,
-          };
-          for (const fn of this.contactListeners) fn(manifold);
+          if (this.contactListeners.length > 0) {
+            const manifold: ContactManifold = {
+              bodyA: b.id,
+              bodyB: hit.bodyId,
+              normal: hit.normal,
+              penetration: 0,
+              point: hit.point,
+            };
+            for (const fn of this.contactListeners) fn(manifold);
+          }
         } else {
           b.pos[0] += dx;
           b.pos[1] += dy;
@@ -780,16 +1651,16 @@ export class PhysicsWorld {
         b.rot = quatNorm(quatMul(dq, b.rot));
       }
 
-      // Ground plane / terrain bounce + friction
-      const he = shapeHalfExtents(b.shape);
+      // Ground plane / terrain bounce + exact frame-rate-independent exponential drag
+      const hy = shapeHalfY(b.shape);
       const g = this.sampleGround(b.pos[0], b.pos[2], world);
-      if (g !== null && b.pos[1] - he[1] <= g) {
-        b.pos[1] = g + he[1];
+      if (g !== null && b.pos[1] - hy <= g) {
+        b.pos[1] = g + hy;
         b.onFloor = true;
         if (b.vel[1] < 0) {
           b.vel[1] = Math.abs(b.vel[1]) > 1.2 ? -b.vel[1] * b.restitution : 0;
         }
-        const drag = Math.max(0, 1 - b.friction * 8 * safeDt);
+        const drag = Math.exp(-b.friction * 8 * safeDt);
         b.vel[0] *= drag;
         b.vel[2] *= drag;
         b.angVel[0] *= drag;
@@ -803,124 +1674,106 @@ export class PhysicsWorld {
         b.sleepTimer += safeDt;
         if (b.sleepTimer > 0.45) {
           b.sleeping = true;
-          b.vel = [0, 0, 0];
-          b.angVel = [0, 0, 0];
+          b.vel[0] = 0;
+          b.vel[1] = 0;
+          b.vel[2] = 0;
+          b.angVel[0] = 0;
+          b.angVel[1] = 0;
+          b.angVel[2] = 0;
         }
       } else {
         b.sleepTimer = 0;
       }
     }
 
-    // 3. Broadphase spatial hash & narrowphase impulse / trigger resolution
-    this.rebuildGrid();
-    const visitedPairs = new Set<string>();
-    const nextTriggers = new Map<string, TriggerEvent>();
-    const sortedIds = Array.from(this.bodies.keys()).sort();
+    // 3. Static/Dynamic CSR broadphase & deterministic integer-index narrowphase resolution
+    this.ensureStaticGrid();
+    this.rebuildDynamicGrid();
+    if (this.nextTriggers.size > 0) this.nextTriggers.clear();
 
-    for (const idA of sortedIds) {
-      const a = this.bodies.get(idA);
+    const dynCount = this.dynamicBodies.length;
+    const staticCount = this.staticBodies.length;
+    let anySeparated = false;
+
+    for (let i = 0; i < dynCount; i++) {
+      const a = this.dynamicBodies[i];
       if (!a) continue;
-      const candidates = this.queryCandidates(a.pos, shapeHalfExtents(a.shape));
-      const sortedCand = Array.from(candidates).sort();
+      const hx = shapeHalfX(a.shape);
+      const hz = shapeHalfZ(a.shape);
+      const minX = a.pos[0] - hx;
+      const maxX = a.pos[0] + hx;
+      const minZ = a.pos[2] - hz;
+      const maxZ = a.pos[2] + hz;
 
-      for (const idB of sortedCand) {
-        if (idA >= idB) continue;
-        const pairKey = `${idA}|${idB}`;
-        if (visitedPairs.has(pairKey)) continue;
-        visitedPairs.add(pairKey);
-
-        const b = this.bodies.get(idB);
-        if (!b || !layersMatch(a, b)) continue;
-        if (a.kind === "static" && b.kind === "static") continue;
-
-        const ov = testOverlap(a, b);
-        if (!ov) continue;
-
-        if (a.kind === "sensor" || b.kind === "sensor") {
-          const sensor = a.kind === "sensor" ? a : b;
-          const other = a.kind === "sensor" ? b : a;
-          const tKey = `${sensor.id}|${other.id}`;
-          nextTriggers.set(tKey, {
-            sensorId: sensor.id,
-            otherId: other.id,
-            sensorEntityId: sensor.entityId,
-            otherEntityId: other.entityId,
-          });
-          continue;
-        }
-
-        // Resolve solid impulse & positional separation
-        const totalInvMass = a.invMass + b.invMass;
-        if (totalInvMass > 0) {
-          const corr = ov.penetration / totalInvMass;
-          a.pos[0] += ov.normal[0] * corr * a.invMass;
-          a.pos[1] += ov.normal[1] * corr * a.invMass;
-          a.pos[2] += ov.normal[2] * corr * a.invMass;
-          b.pos[0] -= ov.normal[0] * corr * b.invMass;
-          b.pos[1] -= ov.normal[1] * corr * b.invMass;
-          b.pos[2] -= ov.normal[2] * corr * b.invMass;
-
-          const rvx = a.vel[0] - b.vel[0];
-          const rvy = a.vel[1] - b.vel[1];
-          const rvz = a.vel[2] - b.vel[2];
-          const vn = rvx * ov.normal[0] + rvy * ov.normal[1] + rvz * ov.normal[2];
-          if (vn < 0) {
-            const e = Math.min(a.restitution, b.restitution);
-            const j = (-(1 + e) * vn) / totalInvMass;
-            a.vel[0] += ov.normal[0] * j * a.invMass;
-            a.vel[1] += ov.normal[1] * j * a.invMass;
-            a.vel[2] += ov.normal[2] * j * a.invMass;
-            b.vel[0] -= ov.normal[0] * j * b.invMass;
-            b.vel[1] -= ov.normal[1] * j * b.invMass;
-            b.vel[2] -= ov.normal[2] * j * b.invMass;
-            a.sleeping = false;
-            b.sleeping = false;
-          }
-          if (ov.normal[1] > 0.65) a.onFloor = true;
-          if (ov.normal[1] < -0.65) b.onFloor = true;
-        }
-
-        const manifold: ContactManifold = {
-          bodyA: a.id,
-          bodyB: b.id,
-          normal: ov.normal,
-          penetration: ov.penetration,
-          point: ov.point,
-        };
-        for (const fn of this.contactListeners) fn(manifold);
+      let sCount = 0;
+      if (staticCount > 0) {
+        this.candStaticCount = 0;
+        this.staticGrid.forEachInAabb(minX, minZ, maxX, maxZ, this.onStaticCand);
+        sCount = sortAndDedupInt32(this.candStatic, this.candStaticCount);
       }
+
+      let dCount = 0;
+      if (dynCount > 1) {
+        this.candDynCount = 0;
+        this.queryMinDynIdx = i;
+        this.dynamicGrid.forEachInAabb(minX, minZ, maxX, maxZ, this.onDynCand);
+        dCount = sortAndDedupInt32(this.candDyn, this.candDynCount);
+      }
+
+      for (let k = 0; k < sCount; k++) {
+        const sIdx = this.candStatic[k];
+        if (sIdx >= this.staticBodies.length) continue;
+        const stat = this.staticBodies[sIdx];
+        const first = a.id < stat.id ? a : stat;
+        const second = a.id < stat.id ? stat : a;
+        if (this.resolvePair(first, second)) anySeparated = true;
+      }
+
+      for (let k = 0; k < dCount; k++) {
+        const j = this.candDyn[k];
+        if (j >= this.dynamicBodies.length) continue;
+        const other = this.dynamicBodies[j];
+        if (this.resolvePair(a, other)) anySeparated = true;
+      }
+    }
+
+    if (anySeparated) {
+      this.dynamicGridDirty = true;
     }
 
     // 4. Deterministic sorted trigger enter / stay / exit dispatch
-    const sortedNextKeys = Array.from(nextTriggers.keys()).sort();
-    const sortedPrevKeys = Array.from(this.activeTriggers).sort();
+    if (this.nextTriggers.size > 0 || this.activeTriggers.size > 0) {
+      const sortedNextKeys = Array.from(this.nextTriggers.keys()).sort();
+      const sortedPrevKeys = Array.from(this.activeTriggers).sort();
 
-    for (const key of sortedNextKeys) {
-      const ev = nextTriggers.get(key)!;
-      if (!this.activeTriggers.has(key)) {
-        for (const fn of this.triggerEnterListeners) fn(ev);
-      } else {
-        for (const fn of this.triggerStayListeners) fn(ev);
+      for (const key of sortedNextKeys) {
+        const ev = this.nextTriggers.get(key)!;
+        if (!this.activeTriggers.has(key)) {
+          for (const fn of this.triggerEnterListeners) fn(ev);
+        } else {
+          for (const fn of this.triggerStayListeners) fn(ev);
+        }
       }
-    }
-    for (const key of sortedPrevKeys) {
-      if (!nextTriggers.has(key)) {
-        const [sensorId, otherId] = key.split("|");
-        const ev: TriggerEvent = {
-          sensorId,
-          otherId,
-          sensorEntityId: this.bodies.get(sensorId)?.entityId,
-          otherEntityId: this.bodies.get(otherId)?.entityId,
-        };
-        for (const fn of this.triggerExitListeners) fn(ev);
+      for (const key of sortedPrevKeys) {
+        if (!this.nextTriggers.has(key)) {
+          const [sensorId, otherId] = key.split("|");
+          const ev: TriggerEvent = {
+            sensorId,
+            otherId,
+            sensorEntityId: this.bodies.get(sensorId)?.entityId,
+            otherEntityId: this.bodies.get(otherId)?.entityId,
+          };
+          for (const fn of this.triggerExitListeners) fn(ev);
+        }
       }
+      this.activeTriggers.clear();
+      for (const key of sortedNextKeys) this.activeTriggers.add(key);
     }
-    this.activeTriggers.clear();
-    for (const key of sortedNextKeys) this.activeTriggers.add(key);
 
     // 5. Sync dynamic bodies back to SceneWorld entities and clean up expired debris
     if (world) {
-      for (const b of this.bodies.values()) {
+      for (let i = 0; i < this.dynamicBodies.length; i++) {
+        const b = this.dynamicBodies[i];
         if (b.kind !== "dynamic" || !b.entityId) continue;
         const ent = world.getEntity(b.entityId);
         if (!ent) continue;
@@ -935,7 +1788,8 @@ export class PhysicsWorld {
           ent.alpha = clamp(1 - (b.age - b.lifetime * 0.72) / (b.lifetime * 0.28), 0, 1);
         }
       }
-      for (const id of expired) {
+      for (let i = 0; i < expired.length; i++) {
+        const id = expired[i];
         const b = this.bodies.get(id);
         if (b?.entityId) {
           world.applyPatch([{ op: "remove", entityId: b.entityId }], false);
@@ -943,17 +1797,22 @@ export class PhysicsWorld {
         this.removeBody(id);
       }
     } else {
-      for (const id of expired) this.removeBody(id);
+      for (let i = 0; i < expired.length; i++) this.removeBody(expired[i]);
     }
   }
 
   /** Apply radial/vortex/directional force fields to dynamic bodies and GPU foliage `EntityState.bend`. */
   private stepForceFields(dt: number, world?: SceneWorld): void {
-    const activeFields = Array.from(this.forceFields.values()).filter((f) => f.enabled !== false);
+    if (this.forceFields.size === 0 && this.bendVelocities.size === 0) return;
+    const activeFields: ForceField[] = [];
+    for (const f of this.forceFields.values()) {
+      if (f.enabled !== false) activeFields.push(f);
+    }
 
     // A. Dynamic physics bodies
     if (activeFields.length > 0) {
-      for (const b of this.bodies.values()) {
+      for (let i = 0; i < this.dynamicBodies.length; i++) {
+        const b = this.dynamicBodies[i];
         if (b.kind !== "dynamic") continue;
         for (const f of activeFields) {
           if (f.mask !== undefined && (b.layer & f.mask) === 0) continue;

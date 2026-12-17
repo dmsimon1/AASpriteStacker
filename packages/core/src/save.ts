@@ -549,6 +549,14 @@ export interface SaveSlotResult {
   ok: boolean;
   checksum: string;
   bytes: number;
+  error?: string;
+}
+
+export interface DebouncedSaver<T> {
+  markDirty(value: T): void;
+  tick(dt: number): void;
+  flush(): Promise<void>;
+  isDirty(): boolean;
 }
 
 export interface LoadSlotResult<TState> {
@@ -617,6 +625,78 @@ interface ExportBundle {
 }
 
 const BACKUP_SUFFIX = ":__bak";
+const QUARANTINE_SUFFIX_PREFIX = ":__unreadable_";
+const MAX_QUARANTINE_SLOTS = 5;
+const QUARANTINE_KEY_RE = /:__unreadable_[1-9]\d*$/;
+
+function findNonFiniteNumberPath(root: unknown): string | null {
+  const visited = new Set<object>();
+  const stack: Array<{ value: unknown; path: string }> = [{ value: root, path: "$" }];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const val = current.value;
+    if (typeof val === "number") {
+      if (!Number.isFinite(val)) {
+        return current.path;
+      }
+      continue;
+    }
+    if (val === null || typeof val !== "object") {
+      continue;
+    }
+    if (visited.has(val)) {
+      continue;
+    }
+    visited.add(val);
+
+    if (Array.isArray(val)) {
+      for (let i = val.length - 1; i >= 0; i--) {
+        stack.push({ value: val[i], path: `${current.path}[${i}]` });
+      }
+      continue;
+    }
+
+    if (val instanceof Float32Array || val instanceof Float64Array) {
+      for (let i = 0; i < val.length; i++) {
+        if (!Number.isFinite(val[i])) {
+          return `${current.path}[${i}]`;
+        }
+      }
+      continue;
+    }
+
+    if (ArrayBuffer.isView(val)) {
+      continue;
+    }
+
+    const keys = Object.keys(val);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      stack.push({
+        value: (val as Record<string, unknown>)[k],
+        path: `${current.path}.${k}`,
+      });
+    }
+  }
+
+  return null;
+}
+
+function extractSchemaVersion(raw: string, expectedGameId: string, expectedSlot: string): number | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Partial<SaveEnvelope>;
+    if (rec.gameId !== expectedGameId || rec.slot !== expectedSlot) return null;
+    if (typeof rec.version === "number" && Number.isInteger(rec.version) && rec.version >= 1) {
+      return rec.version;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 function computeEnvelopeChecksum(payload: EnvelopePayload): string {
   return fnv1a32(
@@ -720,6 +800,37 @@ export class SaveSystem<TState = Record<string, unknown>> {
     return `${this.slotPrefix}${slot}${BACKUP_SUFFIX}`;
   }
 
+  private quarantinePrefix(slot: string): string {
+    return `${this.slotPrefix}${slot}${QUARANTINE_SUFFIX_PREFIX}`;
+  }
+
+  private quarantineKey(slot: string, index: number): string {
+    return `${this.slotPrefix}${slot}${QUARANTINE_SUFFIX_PREFIX}${index}`;
+  }
+
+  private async quarantineCorruptPrimary(cleanSlot: string, corruptRaw: string): Promise<void> {
+    const entries: Array<string | null> = [];
+    for (let i = 1; i <= MAX_QUARANTINE_SLOTS; i++) {
+      const existing = await this.backend.getItem(this.quarantineKey(cleanSlot, i));
+      if (existing === corruptRaw) {
+        return;
+      }
+      entries.push(existing);
+    }
+
+    const emptyIdx = entries.indexOf(null);
+    if (emptyIdx !== -1) {
+      await this.backend.setItem(this.quarantineKey(cleanSlot, emptyIdx + 1), corruptRaw);
+      return;
+    }
+
+    const full = entries.filter((v): v is string => v !== null);
+    const nextRing = [...full.slice(1), corruptRaw];
+    for (let i = 0; i < nextRing.length; i++) {
+      await this.backend.setItem(this.quarantineKey(cleanSlot, i + 1), nextRing[i]);
+    }
+  }
+
   private replayKey(id: string): string {
     return `${this.replayPrefix}${id}`;
   }
@@ -774,9 +885,21 @@ export class SaveSystem<TState = Record<string, unknown>> {
   /** Write a versioned, checksummed save envelope while maintaining a rotating `${slot}:__bak` backup. */
   async saveSlot(slot: string, data: TState): Promise<SaveSlotResult> {
     const cleanSlot = slot.trim();
-    if (!cleanSlot || cleanSlot.endsWith(BACKUP_SUFFIX)) {
-      return { ok: false, checksum: "", bytes: 0 };
+    if (!cleanSlot || cleanSlot.endsWith(BACKUP_SUFFIX) || QUARANTINE_KEY_RE.test(cleanSlot)) {
+      return { ok: false, checksum: "", bytes: 0, error: "Invalid slot name." };
     }
+
+    // Pre-write NaN / Infinity guard (non-mutating traversal before touching storage)
+    const nonFinitePath = findNonFiniteNumberPath(data);
+    if (nonFinitePath !== null) {
+      return {
+        ok: false,
+        checksum: "",
+        bytes: 0,
+        error: `Save payload contains non-finite number at ${nonFinitePath}.`,
+      };
+    }
+
     const primaryKey = this.slotKey(cleanSlot);
     const bakKey = this.backupKey(cleanSlot);
     const payload: EnvelopePayload = {
@@ -786,35 +909,107 @@ export class SaveSystem<TState = Record<string, unknown>> {
       savedAt: Date.now(),
       data,
     };
-    const checksum = computeEnvelopeChecksum(payload);
-    const envelope: SaveEnvelope<TState> = {
-      gameId: payload.gameId,
-      slot: payload.slot,
-      version: payload.version,
-      savedAt: payload.savedAt,
-      checksum,
-      data,
-    };
-    const serialized = JSON.stringify(envelope);
+
+    let checksum: string;
+    let serialized: string;
+    try {
+      checksum = computeEnvelopeChecksum(payload);
+      const envelope: SaveEnvelope<TState> = {
+        gameId: payload.gameId,
+        slot: payload.slot,
+        version: payload.version,
+        savedAt: payload.savedAt,
+        checksum,
+        data,
+      };
+      serialized = JSON.stringify(envelope);
+    } catch (err) {
+      return {
+        ok: false,
+        checksum: "",
+        bytes: 0,
+        error: `Failed to serialize save payload: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    // Pre-write round-trip parse and schema validator check before touching primary or backup
+    const roundTrip = parseAndVerifyEnvelope(serialized, this.gameId, cleanSlot);
+    if (!roundTrip.ok) {
+      return {
+        ok: false,
+        checksum: "",
+        bytes: 0,
+        error: `Pre-write round-trip verification failed: ${roundTrip.error}`,
+      };
+    }
+    if (this.validate) {
+      try {
+        if (!this.validate(roundTrip.envelope.data)) {
+          return {
+            ok: false,
+            checksum: "",
+            bytes: 0,
+            error: "Save payload failed pre-write validation.",
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          checksum: "",
+          bytes: 0,
+          error: `Save payload validator threw: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
     const bytes = utf8Encode(serialized).byteLength;
 
     try {
       const prevRaw = await this.backend.getItem(primaryKey);
+      const prevBak = await this.backend.getItem(bakKey);
+      const prevBakCheck =
+        prevBak !== null ? parseAndVerifyEnvelope(prevBak, this.gameId, cleanSlot) : null;
+      const prevBakVersion =
+        prevBakCheck && prevBakCheck.ok
+          ? prevBakCheck.envelope.version
+          : prevBak !== null
+            ? extractSchemaVersion(prevBak, this.gameId, cleanSlot)
+            : null;
+      const bakHasNewerVersion = prevBakVersion !== null && prevBakVersion > this.version;
+      const bakIsValid = Boolean(prevBakCheck && prevBakCheck.ok);
+
       if (prevRaw !== null) {
         const prevCheck = parseAndVerifyEnvelope(prevRaw, this.gameId, cleanSlot);
         if (prevCheck.ok) {
-          await this.backend.setItem(bakKey, prevRaw);
+          const preserveNewerBak =
+            bakHasNewerVersion && prevBakVersion !== null && prevBakVersion > prevCheck.envelope.version;
+          if (!preserveNewerBak) {
+            await this.backend.setItem(bakKey, prevRaw);
+          }
+        } else {
+          // Quarantine corrupt primary into capped 5-slot ring BEFORE overwriting primary.
+          await this.quarantineCorruptPrimary(cleanSlot, prevRaw);
+          // Never rotate corrupt primary over a valid :__bak or overwrite a newer-version :__bak.
+          if (!bakIsValid && !bakHasNewerVersion) {
+            await this.backend.setItem(bakKey, serialized);
+          }
         }
       } else {
-        const prevBak = await this.backend.getItem(bakKey);
-        if (prevBak === null) {
+        // Primary is missing: never overwrite a valid or newer-version :__bak.
+        if (!bakIsValid && !bakHasNewerVersion) {
           await this.backend.setItem(bakKey, serialized);
         }
       }
+
       await this.backend.setItem(primaryKey, serialized);
       return { ok: true, checksum, bytes };
-    } catch {
-      return { ok: false, checksum, bytes };
+    } catch (err) {
+      return {
+        ok: false,
+        checksum,
+        bytes,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -880,22 +1075,49 @@ export class SaveSystem<TState = Record<string, unknown>> {
     return { ok: false, data: null, error: primaryError ?? `Save slot "${cleanSlot}" not found.` };
   }
 
-  /** Delete a save slot and its rotating backup. */
+  /** Delete a save slot, its quarantine snapshots, and its rotating backup (quarantine & backup first, primary last). */
   async deleteSlot(slot: string): Promise<void> {
     const cleanSlot = slot.trim();
     if (!cleanSlot) return;
-    await this.backend.removeItem(this.slotKey(cleanSlot));
+    let existingQuarantineKeys: Set<string> | null = null;
+    try {
+      const found = await this.backend.keys(this.quarantinePrefix(cleanSlot));
+      existingQuarantineKeys = new Set(found);
+    } catch {
+      existingQuarantineKeys = null;
+    }
+    for (let i = 1; i <= MAX_QUARANTINE_SLOTS; i++) {
+      const qKey = this.quarantineKey(cleanSlot, i);
+      if (existingQuarantineKeys === null || existingQuarantineKeys.has(qKey)) {
+        await this.backend.removeItem(qKey);
+      }
+    }
     await this.backend.removeItem(this.backupKey(cleanSlot));
+    await this.backend.removeItem(this.slotKey(cleanSlot));
   }
 
-  /** List all saved slot names (excluding internal rotating backups). */
+  /** List quarantined corrupt primary payloads stored for a slot (`${slot}:__unreadable_1..5`). */
+  async listQuarantinedSlots(slot: string): Promise<string[]> {
+    const cleanSlot = slot.trim();
+    if (!cleanSlot) return [];
+    const out: string[] = [];
+    for (let i = 1; i <= MAX_QUARANTINE_SLOTS; i++) {
+      const val = await this.backend.getItem(this.quarantineKey(cleanSlot, i));
+      if (val !== null) {
+        out.push(val);
+      }
+    }
+    return out;
+  }
+
+  /** List all saved slot names (excluding internal rotating backups and quarantine snapshots). */
   async listSlots(): Promise<string[]> {
     const allKeys = await this.backend.keys(this.slotPrefix);
     const slots = new Set<string>();
     for (const k of allKeys) {
       if (!k.startsWith(this.slotPrefix)) continue;
       const rel = k.slice(this.slotPrefix.length);
-      if (!rel || rel.endsWith(BACKUP_SUFFIX)) continue;
+      if (!rel || rel.endsWith(BACKUP_SUFFIX) || QUARANTINE_KEY_RE.test(rel)) continue;
       slots.add(rel);
     }
     return Array.from(slots).sort();
@@ -911,6 +1133,93 @@ export class SaveSystem<TState = Record<string, unknown>> {
       data: settings,
     });
     await this.backend.setItem(this.settingsKey, wrapped);
+  }
+
+  /**
+   * Create a debounced settings saver that coalesces rapid UI changes (such as volume sliders),
+   * auto-saves after `settleSec` seconds of idle time via `tick(dt)`, and saves immediately on `flush()`.
+   */
+  createDebouncedSettingsSaver(settleSec = 0.5): DebouncedSaver<Record<string, unknown>> {
+    const threshold = Number.isFinite(settleSec) ? Math.max(0, settleSec) : 0.5;
+    let dirty = false;
+    let pendingValue: Record<string, unknown> | undefined;
+    let idleSec = 0;
+    let inFlight: Promise<void> | null = null;
+
+    const runSave = (value: Record<string, unknown>): Promise<void> => {
+      const p = this.saveSettings(value).then(
+        () => {
+          if (inFlight === p) {
+            inFlight = null;
+          }
+          if (dirty && pendingValue !== undefined && idleSec + 1e-9 >= threshold) {
+            const nextValue = pendingValue;
+            dirty = false;
+            pendingValue = undefined;
+            idleSec = 0;
+            void runSave(nextValue).catch(() => {
+              // Dirty state is restored on failure so a subsequent tick or flush can retry.
+            });
+          }
+        },
+        (err) => {
+          if (inFlight === p) {
+            inFlight = null;
+          }
+          if (!dirty) {
+            dirty = true;
+            pendingValue = value;
+            idleSec = 0;
+          }
+          throw err;
+        },
+      );
+      inFlight = p;
+      return p;
+    };
+
+    const flush = async (): Promise<void> => {
+      while (inFlight || (dirty && pendingValue !== undefined)) {
+        if (inFlight) {
+          await inFlight;
+        }
+        if (dirty && pendingValue !== undefined) {
+          const toSave = pendingValue;
+          dirty = false;
+          pendingValue = undefined;
+          idleSec = 0;
+          await runSave(toSave);
+        }
+      }
+    };
+
+    return {
+      markDirty(value: Record<string, unknown>): void {
+        pendingValue = value;
+        dirty = true;
+        idleSec = 0;
+      },
+      tick(dt: number): void {
+        if (!dirty || !Number.isFinite(dt) || dt < 0) return;
+        idleSec += dt;
+        if (idleSec + 1e-9 >= threshold) {
+          if (inFlight || pendingValue === undefined) {
+            return;
+          }
+          const toSave = pendingValue;
+          dirty = false;
+          pendingValue = undefined;
+          idleSec = 0;
+          void runSave(toSave).catch(() => {
+            // Dirty state is restored on failure so a subsequent tick or flush can retry.
+          });
+        }
+      },
+      flush,
+      isDirty(): boolean {
+        return dirty;
+      },
+    };
   }
 
   /** Load user settings merged over provided defaults (never throws on missing or corrupt data). */
