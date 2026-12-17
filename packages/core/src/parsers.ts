@@ -1,11 +1,11 @@
 /**
  * Pure ES2022, zero-DOM volumetric asset parsers for @aastack/core & @aastack/core/sim:
- *  - MagicaVoxel `.vox` binary parser (zero external deps, supports SIZE, XYZI, RGBA, nTRN, nGRP, nSHP)
+ *  - MagicaVoxel `.vox` binary parser (zero external deps, supports SIZE, XYZI, RGBA, MATL, nTRN, nGRP, nSHP)
  *  - Horizontal `slices.png` raw pixel strip compiler (compatible with sprite-stacking & Aseprite strips)
  */
 
 import { createVolumeAsset } from "./volume.js";
-import type { SocketDef, Vec3, VolumeAsset } from "./types.js";
+import { MATERIAL_ID, type SocketDef, type Vec3, type VolumeAsset } from "./types.js";
 
 // Official MagicaVoxel default 256-color palette (subset generator matching ephtracy spec)
 function defaultVoxPalette(): Uint8Array {
@@ -39,6 +39,10 @@ export interface VoxParseOptions {
   voxelScale?: number;
   pivot?: Vec3;
   computeSdf?: boolean;
+  /** Skip 3-pass RGB edge dilation (defaults to true when computeSdf is false). */
+  skipEdgeDilation?: boolean;
+  /** Run automatic bright-voxel emissive heuristic when no MATL _emit chunk is present (default true). */
+  autoEmissive?: boolean;
   /** Optional explicit sub-model index to extract instead of stitching the full nTRN/nSHP scene graph. */
   modelIndex?: number;
   sockets?: Record<string, SocketDef>;
@@ -48,7 +52,18 @@ interface RawVoxModel {
   sx: number;
   sy: number;
   sz: number;
-  voxels: Array<[number, number, number, number]>;
+  xyziOffset: number;
+  xyziCount: number;
+}
+
+type Mat3Tuple = [number, number, number, number, number, number, number, number, number];
+
+interface VoxShapePlacement {
+  modelIdx: number;
+  rot: Mat3Tuple;
+  tx: number;
+  ty: number;
+  tz: number;
 }
 
 interface VoxTransformNode {
@@ -151,6 +166,10 @@ export function parseVox(buffer: ArrayBuffer, opts: VoxParseOptions): VolumeAsse
   const nodes = new Map<number, VoxSceneNode>();
   const referencedChildren = new Set<number>();
   let palette = defaultVoxPalette();
+  const matByColor = new Uint8Array(256);
+  const emisByColor = new Uint8Array(256);
+  let hasMatlMat = false;
+  let hasMatlEmis = false;
 
   let offset = 8;
   const end = buffer.byteLength;
@@ -169,16 +188,15 @@ export function parseVox(buffer: ArrayBuffer, opts: VoxParseOptions): VolumeAsse
         sx: view.getInt32(contentStart, true),
         sy: view.getInt32(contentStart + 4, true),
         sz: view.getInt32(contentStart + 8, true),
-        voxels: [],
+        xyziOffset: 0,
+        xyziCount: 0,
       });
     } else if (id === "XYZI" && contentBytes >= 4 && models.length > 0) {
       const target = models[models.length - 1];
-      const count = view.getInt32(contentStart, true);
-      for (let i = 0; i < count; i++) {
-        const p = contentStart + 4 + i * 4;
-        if (p + 4 > childStart) break;
-        target.voxels.push([u8[p], u8[p + 1], u8[p + 2], u8[p + 3]]);
-      }
+      const rawCount = view.getInt32(contentStart, true);
+      const maxAvail = Math.max(0, ((childStart - (contentStart + 4)) / 4) | 0);
+      target.xyziOffset = contentStart + 4;
+      target.xyziCount = Math.max(0, Math.min(rawCount, maxAvail));
     } else if (id === "RGBA" && contentBytes >= 1024) {
       const pal = new Uint8Array(256 * 4);
       for (let i = 0; i < 255; i++) {
@@ -190,6 +208,25 @@ export function parseVox(buffer: ArrayBuffer, opts: VoxParseOptions): VolumeAsse
         pal[dst + 3] = u8[src + 3];
       }
       palette = pal;
+    } else if (id === "MATL" && contentBytes >= 8) {
+      const matId = view.getInt32(contentStart, true);
+      if (matId >= 1 && matId <= 255) {
+        const { dict } = readDict(contentStart + 4, childStart);
+        const mType = dict._type;
+        if (mType === "_metal") {
+          matByColor[matId] = MATERIAL_ID.metal;
+          hasMatlMat = true;
+        } else if (mType === "_glass") {
+          matByColor[matId] = MATERIAL_ID.glass;
+          hasMatlMat = true;
+        } else if (mType === "_emit") {
+          const rawE = dict._emit !== undefined ? Number(dict._emit) : 1.0;
+          const e = Number.isFinite(rawE) ? Math.max(0, Math.min(1, rawE)) : 1.0;
+          const q = Math.round(e * 255);
+          emisByColor[matId] = q;
+          if (q > 0) hasMatlEmis = true;
+        }
+      }
     } else if (id === "nTRN" && contentBytes >= 24) {
       const nodeId = view.getInt32(contentStart, true);
       const { dict: attrs, next: p1 } = readDict(contentStart + 4, childStart);
@@ -265,25 +302,26 @@ export function parseVox(buffer: ArrayBuffer, opts: VoxParseOptions): VolumeAsse
   }
 
   let sizeX = 0, sizeY = 0, sizeZ = 0;
-  let finalVoxels: Array<[number, number, number, number]>;
+  let singleModel: RawVoxModel | null = null;
+  let placements: VoxShapePlacement[] | null = null;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
   const useSceneGraph = opts.modelIndex === undefined && nodes.size > 0;
   if (!useSceneGraph) {
     const mIdx = Math.max(0, Math.min(models.length - 1, opts.modelIndex ?? 0));
-    const m = models[mIdx];
-    sizeX = m.sx; sizeY = m.sy; sizeZ = m.sz;
-    finalVoxels = m.voxels;
+    singleModel = models[mIdx];
+    sizeX = singleModel.sx;
+    sizeY = singleModel.sy;
+    sizeZ = singleModel.sz;
   } else {
-    const placed: Array<[number, number, number, number]> = [];
-    let minX = Infinity, minY = Infinity, minZ = Infinity;
-    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-    let shapeCount = 0;
+    const collected: VoxShapePlacement[] = [];
     let hasRotation = false;
-    let lastModelIdx = 0;
+    let totalPlaced = 0;
 
     const visit = (
       nodeId: number,
-      rot: [number, number, number, number, number, number, number, number, number],
+      rot: Mat3Tuple,
       tx: number,
       ty: number,
       tz: number,
@@ -306,55 +344,111 @@ export function parseVox(buffer: ArrayBuffer, opts: VoxParseOptions): VolumeAsse
         const mid = node.modelIds[0];
         const m = mid !== undefined ? models[mid] : undefined;
         if (!m) return;
-        shapeCount++;
-        lastModelIdx = mid;
+        collected.push({ modelIdx: mid, rot, tx, ty, tz });
         const cx = Math.floor(m.sx / 2);
         const cy = Math.floor(m.sy / 2);
         const cz = Math.floor(m.sz / 2);
-        for (const [vx, vy, vz, ci] of m.voxels) {
+        const base = m.xyziOffset;
+        const cnt = m.xyziCount;
+        for (let i = 0; i < cnt; i++) {
+          const vp = base + i * 4;
+          const ci = u8[vp + 3];
           if (ci === 0) continue;
-          const lx = vx - cx, ly = vy - cy, lz = vz - cz;
+          const lx = u8[vp] - cx;
+          const ly = u8[vp + 1] - cy;
+          const lz = u8[vp + 2] - cz;
           const wx = Math.round(tx + rot[0] * lx + rot[1] * ly + rot[2] * lz);
           const wy = Math.round(ty + rot[3] * lx + rot[4] * ly + rot[5] * lz);
           const wz = Math.round(tz + rot[6] * lx + rot[7] * ly + rot[8] * lz);
           if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
           if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
           if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
-          placed.push([wx, wy, wz, ci]);
+          totalPlaced++;
         }
       }
     };
 
-    const ident: [number, number, number, number, number, number, number, number, number] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    const ident: Mat3Tuple = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     const roots = Array.from(nodes.keys()).filter((id) => !referencedChildren.has(id));
     for (const rootId of roots.length > 0 ? roots : [0]) {
       visit(rootId, ident, 0, 0, 0, 0);
     }
 
-    if (placed.length === 0 || (shapeCount === 1 && !hasRotation)) {
-      const m = models[shapeCount === 1 ? lastModelIdx : 0];
-      sizeX = m.sx; sizeY = m.sy; sizeZ = m.sz;
-      finalVoxels = m.voxels;
+    if (totalPlaced === 0 || (collected.length === 1 && !hasRotation)) {
+      singleModel = models[collected.length === 1 ? collected[0].modelIdx : 0];
+      sizeX = singleModel.sx;
+      sizeY = singleModel.sy;
+      sizeZ = singleModel.sz;
     } else {
       sizeX = Math.min(256, maxX - minX + 1);
       sizeY = Math.min(256, maxY - minY + 1);
       sizeZ = Math.min(128, maxZ - minZ + 1);
-      finalVoxels = placed.map(([wx, wy, wz, ci]) => [wx - minX, wy - minY, wz - minZ, ci]);
+      placements = collected;
     }
   }
 
   const area = sizeX * sizeY;
-  const rgba = new Uint8Array(sizeZ * area * 4);
-  for (const [vx, vy, vz, ci] of finalVoxels) {
-    if (vx < 0 || vy < 0 || vz < 0 || vx >= sizeX || vy >= sizeY || vz >= sizeZ || ci === 0) continue;
-    // MagicaVoxel is Z-up; flip Y so nose (+Y) matches sprite-stacking convention
-    const idx = vz * area + (sizeY - 1 - vy) * sizeX + vx;
-    const p = idx * 4;
-    const cp = ci * 4;
-    rgba[p + 0] = palette[cp + 0];
-    rgba[p + 1] = palette[cp + 1];
-    rgba[p + 2] = palette[cp + 2];
-    rgba[p + 3] = palette[cp + 3] || 255;
+  const totalVoxels = sizeZ * area;
+  const rgba = new Uint8Array(totalVoxels * 4);
+  const materialU8 = hasMatlMat ? new Uint8Array(totalVoxels) : undefined;
+  const explicitEmissive = hasMatlEmis ? new Uint8Array(totalVoxels) : undefined;
+
+  if (singleModel) {
+    const base = singleModel.xyziOffset;
+    const cnt = singleModel.xyziCount;
+    for (let i = 0; i < cnt; i++) {
+      const vp = base + i * 4;
+      const vx = u8[vp];
+      const vy = u8[vp + 1];
+      const vz = u8[vp + 2];
+      const ci = u8[vp + 3];
+      if (vx >= sizeX || vy >= sizeY || vz >= sizeZ || ci === 0) continue;
+      // MagicaVoxel is Z-up; flip Y so nose (+Y) matches sprite-stacking convention
+      const idx = vz * area + (sizeY - 1 - vy) * sizeX + vx;
+      const p = idx * 4;
+      const cp = ci * 4;
+      rgba[p + 0] = palette[cp + 0];
+      rgba[p + 1] = palette[cp + 1];
+      rgba[p + 2] = palette[cp + 2];
+      rgba[p + 3] = palette[cp + 3] || 255;
+      if (materialU8) materialU8[idx] = matByColor[ci];
+      if (explicitEmissive) explicitEmissive[idx] = emisByColor[ci];
+    }
+  } else if (placements) {
+    for (let pi = 0; pi < placements.length; pi++) {
+      const pl = placements[pi];
+      const m = models[pl.modelIdx];
+      const rot = pl.rot;
+      const tx = pl.tx;
+      const ty = pl.ty;
+      const tz = pl.tz;
+      const cx = Math.floor(m.sx / 2);
+      const cy = Math.floor(m.sy / 2);
+      const cz = Math.floor(m.sz / 2);
+      const base = m.xyziOffset;
+      const cnt = m.xyziCount;
+      for (let i = 0; i < cnt; i++) {
+        const vp = base + i * 4;
+        const ci = u8[vp + 3];
+        if (ci === 0) continue;
+        const lx = u8[vp] - cx;
+        const ly = u8[vp + 1] - cy;
+        const lz = u8[vp + 2] - cz;
+        const vx = Math.round(tx + rot[0] * lx + rot[1] * ly + rot[2] * lz) - minX;
+        const vy = Math.round(ty + rot[3] * lx + rot[4] * ly + rot[5] * lz) - minY;
+        const vz = Math.round(tz + rot[6] * lx + rot[7] * ly + rot[8] * lz) - minZ;
+        if (vx < 0 || vy < 0 || vz < 0 || vx >= sizeX || vy >= sizeY || vz >= sizeZ) continue;
+        const idx = vz * area + (sizeY - 1 - vy) * sizeX + vx;
+        const p = idx * 4;
+        const cp = ci * 4;
+        rgba[p + 0] = palette[cp + 0];
+        rgba[p + 1] = palette[cp + 1];
+        rgba[p + 2] = palette[cp + 2];
+        rgba[p + 3] = palette[cp + 3] || 255;
+        if (materialU8) materialU8[idx] = matByColor[ci];
+        if (explicitEmissive) explicitEmissive[idx] = emisByColor[ci];
+      }
+    }
   }
 
   return createVolumeAsset({
@@ -367,6 +461,10 @@ export function parseVox(buffer: ArrayBuffer, opts: VoxParseOptions): VolumeAsse
     voxelScale: opts.voxelScale ?? 1.0,
     pivot: opts.pivot,
     computeSdf: opts.computeSdf,
+    skipEdgeDilation: opts.skipEdgeDilation,
+    autoEmissive: opts.autoEmissive,
+    explicitMaterial: materialU8,
+    explicitEmissive,
     sockets: opts.sockets,
     provenance: { kind: "vox", source: opts.id },
   });
@@ -379,6 +477,10 @@ export interface SliceStripOptions {
   voxelScale?: number;
   pivot?: Vec3;
   computeSdf?: boolean;
+  /** Skip 3-pass RGB edge dilation (defaults to true when computeSdf is false). */
+  skipEdgeDilation?: boolean;
+  /** Run automatic bright-voxel emissive heuristic (default true). */
+  autoEmissive?: boolean;
   sockets?: Record<string, SocketDef>;
 }
 
@@ -398,12 +500,30 @@ export function loadSliceStripPixels(
   const area = w * l;
   const rgba = new Uint8Array(h * area * 4);
 
-  for (let z = 0; z < h; z++) {
-    const zBase = z * area;
-    for (let y = 0; y < l; y++) {
-      const srcRow = (y * stripWidth + z * w) * 4;
-      const dstRow = (zBase + y * w) * 4;
-      rgba.set(stripRgba.subarray(srcRow, srcRow + w * 4), dstRow);
+  if ((stripRgba.byteOffset & 3) === 0 && (stripRgba.byteLength & 3) === 0) {
+    const src32 = new Uint32Array(stripRgba.buffer, stripRgba.byteOffset, stripRgba.byteLength >>> 2);
+    const dst32 = new Uint32Array(rgba.buffer, 0, h * area);
+    for (let z = 0; z < h; z++) {
+      const zBase = z * area;
+      const zCol = z * w;
+      for (let y = 0; y < l; y++) {
+        let s = y * stripWidth + zCol;
+        let d = zBase + y * w;
+        const dEnd = d + w;
+        while (d < dEnd) dst32[d++] = src32[s++];
+      }
+    }
+  } else {
+    const rowBytes = w * 4;
+    for (let z = 0; z < h; z++) {
+      const zBase = z * area;
+      const zCol = z * w;
+      for (let y = 0; y < l; y++) {
+        let s = (y * stripWidth + zCol) * 4;
+        let d = (zBase + y * w) * 4;
+        const dEnd = d + rowBytes;
+        while (d < dEnd) rgba[d++] = stripRgba[s++];
+      }
     }
   }
 
@@ -417,6 +537,8 @@ export function loadSliceStripPixels(
     voxelScale: opts.voxelScale ?? 1.0,
     pivot: opts.pivot,
     computeSdf: opts.computeSdf,
+    skipEdgeDilation: opts.skipEdgeDilation,
+    autoEmissive: opts.autoEmissive,
     sockets: opts.sockets,
     provenance: { kind: "slices", source: opts.id },
   });

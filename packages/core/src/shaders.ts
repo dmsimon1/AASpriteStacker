@@ -358,8 +358,9 @@ vec3 evalPointLights(vec3 worldPos, vec3 worldN, vec3 viewDirW, vec3 baseLin, fl
     vec4 lp = uPointLights[i];
     vec4 lc = uPointLightCols[i];
     vec3 toL = lp.xyz - worldPos;
-    float dist = length(toL);
-    if (dist >= lp.w || dist < 1e-4) continue;
+    float distSq = dot(toL, toL);
+    if (distSq >= lp.w * lp.w || distSq < 1e-8) continue;
+    float dist = sqrt(distSq);
     vec3 L = toL / dist;
     float q = 1.0 - dist / lp.w;
     float atten = (q * q) / (1.0 + dist * dist * 0.016);
@@ -902,6 +903,12 @@ void shadeSmoothSdfHit(
   outEmis = ef;
 }
 
+vec3 computeViewDirW(vec2 baseNdc) {
+  vec4 nearW = uInvViewProj * vec4(baseNdc, -1.0, 1.0); nearW /= nearW.w;
+  vec4 farW  = uInvViewProj * vec4(baseNdc,  1.0, 1.0); farW  /= farW.w;
+  return normalize(nearW.xyz - farW.xyz);
+}
+
 void main() {
   if (uDebugOverlay == 5) {
     outColor = vec4(0.0, uOverdrawUnit, 0.0, 1.0);
@@ -943,9 +950,6 @@ void main() {
 
   // Exact homogeneous column-step RGSS ray setup using flat clip columns (zero redundant mat4 muls!)
   vec2 baseNdc = (basePx / uResolution) * 2.0 - 1.0;
-  vec4 nearW = uInvViewProj * vec4(baseNdc, -1.0, 1.0); nearW /= nearW.w;
-  vec4 farW  = uInvViewProj * vec4(baseNdc,  1.0, 1.0); farW  /= farW.w;
-  vec3 viewDirW = normalize(nearW.xyz - farW.xyz);
   vec4 xyBase = vClipCol0 * baseNdc.x + vClipCol1 * baseNdc.y + vClipCol3;
   vec4 nearBase = xyBase - vClipCol2;
   vec4 farBase  = xyBase + vClipCol2;
@@ -956,6 +960,8 @@ void main() {
 
   vec3 accLin = vec3(0.0);
   vec3 accNorm = vec3(0.0);
+  vec3 accBaseLin = vec3(0.0);
+  float accAo = 0.0;
   float accEmis = 0.0;
   float hits = 0.0;
   float minT = 1e20;
@@ -985,6 +991,7 @@ void main() {
 
     if (spp <= 1) {
       if (!hit0) discard;
+      vec3 viewDirW = computeViewDirW(baseNdc);
       vec3 dxAtT = (nX.xyz + rdX * t0) - hp0;
       vec3 dyAtT = (nY.xyz + rdY * t0) - hp0;
       float pxVox = max(length(dxAtT), length(dyAtT));
@@ -1030,6 +1037,7 @@ void main() {
 
       if (!needSubpixel) {
         // Deep interior surface pixel (~85% of object pixels): 1 trace + 1 shade!
+        vec3 viewDirW = computeViewDirW(baseNdc);
         vec3 cLin; vec3 wN; float em;
         shadeSmoothSdfHit(hp0, nLoc0, pxVox, baseNdc, viewDirW, normalMat, sunLocal, doSelfShadow, emisBoost, instTintLin, cLin, wN, em);
         accLin = cLin * float(spp);
@@ -1066,6 +1074,7 @@ void main() {
         }
         if (hits < 0.5) discard;
 
+        vec3 viewDirW = computeViewDirW(baseNdc);
         vec3 dxBest = (nX.xyz + rdX * minT) - bestVoxHit;
         vec3 dyBest = (nY.xyz + rdY * minT) - bestVoxHit;
         float pxBest = max(length(dxBest), length(dyBest));
@@ -1097,8 +1106,6 @@ void main() {
     vec3 cWorldN = vec3(0.0, 1.0, 0.0);
     float cAo = 1.0;
     float cEmis = 0.0;
-    float cNdotL = 0.0;
-    float cLastSh = -1.0;
     vec3 cShadedLin = vec3(0.0);
     float nBlend = (normSmooth >= 0.0) ? clamp(normSmooth, 0.0, 1.0) : ((uStyle == 0 || uStyle == 3 || uStyle == 4 || isLegacy) ? 0.24 : 0.45);
 
@@ -1122,32 +1129,23 @@ void main() {
           cWorldN = normalize(normalMat * nLoc);
           cBaseLin = srgbToLin(albedoRgb) * instTintLin;
           cAo = na.a;
-          cNdotL = dot(cWorldN, uSunDir);
+          float cNdotL = dot(cWorldN, uSunDir);
+          float selfSh = (doSelfShadow && !isLegacy && cEmis < 0.5 && uShadeStyle != 2 && cNdotL > -0.28)
+            ? (traceLocalShadow(unbendPos(hitPos) + faceN * 0.08, sunLocal) ? 1.0 : 0.0)
+            : 0.0;
+          cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, selfSh, isLegacy, emisBoost);
           cCell = hitCell;
           cFace = faceN;
-          cLastSh = -1.0;
-        }
-        float selfSh = (doSelfShadow && !isLegacy && cEmis < 0.5 && uShadeStyle != 2 && cNdotL > -0.28)
-          ? (traceLocalShadow(unbendPos(hitPos) + faceN * 0.08, sunLocal) ? 1.0 : 0.0)
-          : 0.0;
-        if (!sameCell || selfSh != cLastSh) {
-          cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, selfSh, isLegacy, emisBoost);
-          if (uPointLightCount > 0 && !isLegacy) {
-            float clipZ = dot(vVoxToClipZ, vec4(hitPos, 1.0));
-            float clipW = dot(vVoxToClipW, vec4(hitPos, 1.0));
-            vec4 wp4 = uInvViewProj * vec4(baseNdc, clipZ / clipW, 1.0);
-            vec3 worldPos = wp4.xyz / wp4.w;
-            cShadedLin += evalPointLights(worldPos, cWorldN, viewDirW, cBaseLin, 0.78, 0.0, 0.0) * mix(0.65, 1.0, cAo);
-          }
-          cLastSh = selfSh;
         }
         accLin += cShadedLin;
         accNorm += cWorldN;
         accEmis += cEmis;
+        accBaseLin += cBaseLin;
+        accAo += cAo;
         hits += 1.0;
         if (tHit < minT) {
           minT = tHit;
-          bestVoxHit = roV + rdV * tHit;
+          bestVoxHit = hitPos;
         }
       }
     }
@@ -1160,6 +1158,16 @@ void main() {
   vec3 avgN = normalize(accNorm / hits);
   float avgEm = accEmis / hits;
   float worldDist = minT * voxWorldScale;
+
+  vec4 bvh = vec4(bestVoxHit, 1.0);
+  float bestNdcZ = dot(vVoxToClipZ, bvh) / dot(vVoxToClipW, bvh);
+
+  if (!useSmoothSdf && uPointLightCount > 0 && !isLegacy) {
+    vec4 wp4 = uInvViewProj * vec4(baseNdc, bestNdcZ, 1.0);
+    vec3 worldPos = wp4.xyz / wp4.w;
+    vec3 viewDirW = computeViewDirW(baseNdc);
+    avgLin += evalPointLights(worldPos, avgN, viewDirW, accBaseLin / hits, 0.78, 0.0, 0.0) * mix(0.65, 1.0, accAo / hits);
+  }
 
   bool arcade = (uStyle == 0 || uStyle == 3);
   bool miniDay = (uStyle == 4);
@@ -1180,8 +1188,7 @@ void main() {
   else if (uDebugOverlay == 2) finalSrgb = vec3(clamp(1.0 - worldDist / 220.0, 0.0, 1.0));
   else if (uDebugOverlay == 3) finalSrgb = vec3(fract(objIdNorm * 7.3), fract(objIdNorm * 13.7), fract(objIdNorm * 23.1));
 
-  vec4 bvh = vec4(bestVoxHit, 1.0);
-  gl_FragDepth = clamp((dot(vVoxToClipZ, bvh) / dot(vVoxToClipW, bvh)) * 0.5 + 0.5, 0.0, 0.99997);
+  gl_FragDepth = clamp(bestNdcZ * 0.5 + 0.5, 0.0, 0.99997);
 
   if (uDebugOverlay == 4) {
     outColor = vec4(uOverdrawUnit, 0.0, 0.0, 1.0);

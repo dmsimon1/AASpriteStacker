@@ -13,21 +13,27 @@
     "paths": {
       "@aastack/core": ["./packages/core/src/sim.ts"],
       "@aastack/core/sim": ["./packages/core/src/sim.ts"],
+      "@aastack/core/spatial": ["./packages/core/src/spatial.ts"],
+      "@aastack/blueprint": ["./packages/blueprint/src/index.ts"],
+      "@aastack/blueprint/canvas": ["./packages/blueprint/src/canvas.ts"],
       "@aastack/kernel/sim": ["./packages/kernel/src/sim.ts"],
       "@aastack/kernel/scene": ["./packages/kernel/src/scene.ts"],
       "@aastack/kernel/physics": ["./packages/kernel/src/physics.ts"],
       "@aastack/kernel/anim": ["./packages/kernel/src/anim.ts"],
-      "@aastack/kernel/nav": ["./packages/kernel/src/nav.ts"]
+      "@aastack/kernel/nav": ["./packages/kernel/src/nav.ts"],
+      "@aastack/kernel/pilot": ["./packages/kernel/src/pilot.ts"]
     }
   },
   "include": [
     "packages/core/src/sim.ts",
+    "packages/core/src/spatial.ts",
     "packages/blueprint/src/**/*.ts",
     "packages/geofield/src/**/*.ts",
     "packages/kernel/src/sim.ts",
     "packages/kernel/src/scene.ts",
     "packages/kernel/src/physics.ts",
     "packages/kernel/src/anim.ts",
-    "packages/kernel/src/nav.ts"
+    "packages/kernel/src/nav.ts",
+    "packages/kernel/src/pilot.ts"
   ]
 }

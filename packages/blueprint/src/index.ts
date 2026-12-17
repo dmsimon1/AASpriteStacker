@@ -1,16 +1,50 @@
 /**
- * @aastack/blueprint — Frontier-AI-friendly Declarative Voxel + 3D SDF Blueprint DSL.
+ * @aastack/blueprint - Frontier-AI-friendly Declarative Voxel + 3D SDF Blueprint DSL,
+ * Micro-Voxel VoxelCanvas Sculpting Kit, Multi-Genre Palettes, and EPX/Scale2x Upscaler.
  *
- * Accepts pure JSON specs (for MCP / LLM codegen / Git diffs) or fluent TS builders,
- * compiling deterministically into @aastack/core VolumeAssets with exact 3D SDF,
+ * Accepts pure JSON specs (for MCP / LLM codegen / Git diffs) or procedural VoxelCanvas builders,
+ * compiling deterministically into @aastack/core VolumeAssets with optional 3D SDF,
  * smooth normals, RGB edge dilation, emissive masks, and named semantic sockets.
  */
 
 import { clamp, createVolumeAsset } from "@aastack/core";
 import type { RGB, SocketDef, Vec3, VolumeAsset } from "@aastack/core";
+import {
+  attachVolumeMetadata,
+  scaleVolumeAssetScale2x,
+  shadeRgb,
+  valueNoise3D,
+} from "./canvas.js";
+import type { VoxelMetaBlink } from "./canvas.js";
+
+export interface BlueprintNoiseSpec {
+  /** Maximum +/- RGB variation amplitude (e.g. 8..24). */
+  amp: number;
+  /** Deterministic 3D value-noise seed (default 17). */
+  seed?: number;
+  /** Organic tonal clump radius in voxels (default 1 = per-voxel stipple). */
+  clump?: number;
+}
+
+export interface BlueprintOpSurfaceOpts {
+  /** Optional deterministic 3D value-noise RGB variation applied to voxels painted by this op. */
+  noise?: BlueprintNoiseSpec;
+  /** Optional perimeter rim color applied along each XY slice silhouette of this op. */
+  edgeColor?: RGB;
+  /** Perimeter rim thickness in voxels when `edgeColor` is set (default 1). */
+  edgeThickness?: number;
+  /** Named paint key resolved against `spec.paints?.[activePaint]?.[paintKey]`. */
+  paintKey?: string;
+}
+
+export interface BlueprintMeta {
+  sway?: number;
+  solid?: number | [number, number];
+  blink?: VoxelMetaBlink[];
+}
 
 export type BlueprintOp =
-  | {
+  | ({
       op: "box";
       min: Vec3;
       max: Vec3;
@@ -18,8 +52,8 @@ export type BlueprintOp =
       emissive?: boolean;
       subtract?: boolean;
       mirrorX?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "sphere";
       center: Vec3;
       radius: number;
@@ -27,8 +61,8 @@ export type BlueprintOp =
       emissive?: boolean;
       subtract?: boolean;
       mirrorX?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "ellipsoid";
       center: Vec3;
       radii: Vec3;
@@ -36,8 +70,8 @@ export type BlueprintOp =
       emissive?: boolean;
       subtract?: boolean;
       mirrorX?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "capsule";
       a: Vec3;
       b: Vec3;
@@ -47,8 +81,8 @@ export type BlueprintOp =
       emissive?: boolean;
       subtract?: boolean;
       mirrorX?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "wedge";
       min: Vec3;
       max: Vec3;
@@ -60,8 +94,8 @@ export type BlueprintOp =
       color?: RGB;
       emissive?: boolean;
       mirrorX?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "torus";
       center: Vec3;
       majorRadius: number;
@@ -70,16 +104,16 @@ export type BlueprintOp =
       axis: "x" | "y" | "z";
       color?: RGB;
       emissive?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "paint";
       min: Vec3;
       max: Vec3;
-      color: RGB;
+      color?: RGB;
       emissive?: boolean;
       mirrorX?: boolean;
-    }
-  | {
+    } & BlueprintOpSurfaceOpts)
+  | ({
       op: "sliceGrid";
       /** Map of single-character keys (e.g. "W", "R", "#") to [r, g, b] colors. "." and " " are transparent air. */
       palette: Record<string, RGB>;
@@ -102,7 +136,7 @@ export type BlueprintOp =
         /** Rows of single-character palette keys (characters along X, rows along Y). */
         rows: string[];
       }>;
-    };
+    } & BlueprintOpSurfaceOpts);
 
 export interface BlueprintSpec {
   id: string;
@@ -112,8 +146,25 @@ export interface BlueprintSpec {
   voxelScale?: number;
   pivot?: Vec3;
   smoothSdf?: number;
+  /** Named multi-variant paint tables (e.g. `{ crimson: { leaf: [176, 44, 40] }, amber: { leaf: [218, 128, 46] } }`). */
+  paints?: Record<string, Record<string, RGB>>;
+  /** Optional Scale2x size multipliers supported by this blueprint (e.g. [0.85, 1.0, 1.35]). */
+  sizes?: number[];
+  /** Optional semantic asset metadata (sway, collision solidity, blink cycles). */
+  meta?: BlueprintMeta;
   ops: BlueprintOp[];
   sockets?: Record<string, SocketDef>;
+}
+
+export interface CompileBlueprintOptions {
+  /** Optional override for the compiled VolumeAsset ID (defaults to `spec.id`). */
+  id?: string;
+  /** Active named paint variant resolved from `spec.paints`. */
+  paint?: string;
+  /** Optional Scale2x scale multiplier (applies `scaleVolumeAssetScale2x` when !== 1). */
+  size?: number;
+  /** Compute full 3D EDT Signed Distance Field (default true; pass false for fast crisp voxel-dda assets). */
+  computeSdf?: boolean;
 }
 
 function distPointSegment(px: number, py: number, pz: number, a: Vec3, b: Vec3): [number, number] {
@@ -127,7 +178,28 @@ function distPointSegment(px: number, py: number, pz: number, a: Vec3, b: Vec3):
   return [Math.hypot(dx, dy, dz), t];
 }
 
-export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
+function applyOpNoise(base: RGB, x: number, y: number, z: number, noise: BlueprintNoiseSpec | undefined): RGB {
+  if (!noise || noise.amp === 0) return base;
+  const n = valueNoise3D(x, y, z, noise.seed ?? 17, noise.clump ?? 1);
+  return shadeRgb(base, n * noise.amp);
+}
+
+function buildEdgeOffsets(thickness: number): Array<[number, number]> {
+  if (thickness <= 0) return [];
+  const r = Math.ceil(thickness);
+  const r2 = thickness * thickness + 1e-6;
+  const offs: Array<[number, number]> = [];
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const d2 = dx * dx + dy * dy;
+      if (d2 > 0 && d2 <= r2) offs.push([dx, dy]);
+    }
+  }
+  offs.sort((a, b) => (a[0] * a[0] + a[1] * a[1]) - (b[0] * b[0] + b[1] * b[1]));
+  return offs;
+}
+
+export function compileBlueprint(spec: BlueprintSpec, opts?: CompileBlueprintOptions): VolumeAsset {
   const [w, l, h] = spec.size;
   if (w < 1 || l < 1 || h < 1 || w * l * h > 256 * 256 * 128) {
     throw new Error(`Invalid blueprint grid size [${w}, ${l}, ${h}]`);
@@ -138,6 +210,20 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
   const rgba = new Uint8Array(total * 4);
   const emis = new Uint8Array(total);
   const cxMirror = w - 1;
+
+  const activePaintTable = opts?.paint !== undefined ? spec.paints?.[opts.paint] : undefined;
+  const defaultPaintTable = spec.paints
+    ? (spec.paints["default"] ?? Object.values(spec.paints)[0])
+    : undefined;
+
+  const resolveOpColor = (color: RGB | undefined, paintKey: string | undefined): RGB => {
+    if (paintKey !== undefined) {
+      if (activePaintTable && activePaintTable[paintKey]) return activePaintTable[paintKey];
+      if (opts?.paint === undefined && color) return color;
+      if (defaultPaintTable && defaultPaintTable[paintKey]) return defaultPaintTable[paintKey];
+    }
+    return color ?? [200, 200, 200];
+  };
 
   const setVox = (x: number, y: number, z: number, col: RGB, isEmis: boolean, erase: boolean) => {
     if (x < 0 || x >= w || y < 0 || y >= l || z < 0 || z >= h) return;
@@ -175,10 +261,46 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
   };
 
   for (const op of spec.ops) {
-    const col: RGB = ("color" in op && op.color) ? op.color : [200, 200, 200];
+    const rawColor = "color" in op ? op.color : undefined;
+    const col: RGB = resolveOpColor(rawColor, op.paintKey);
     const isEmis = "emissive" in op ? Boolean(op.emissive) : false;
     const erase = "subtract" in op ? Boolean(op.subtract) : false;
     const mirrorX = "mirrorX" in op ? Boolean(op.mirrorX) : false;
+    const noise = op.noise;
+    const edgeColor = !erase ? op.edgeColor : undefined;
+    const edgeThickness = op.edgeThickness ?? 1;
+
+    let opMask: Uint8Array | null = null;
+    let mMinX = w, mMaxX = -1;
+    let mMinY = l, mMaxY = -1;
+    let mMinZ = h, mMaxZ = -1;
+
+    if (edgeColor) {
+      opMask = new Uint8Array(total);
+    }
+
+    const markMask = (x: number, y: number, z: number) => {
+      if (x < 0 || x >= w || y < 0 || y >= l || z < 0 || z >= h) return;
+      const idx = z * area + y * w + x;
+      if (op.op === "paint" && rgba[idx * 4 + 3] < 128) return;
+      opMask![idx] = 1;
+      if (x < mMinX) mMinX = x;
+      if (x > mMaxX) mMaxX = x;
+      if (y < mMinY) mMinY = y;
+      if (y > mMaxY) mMaxY = y;
+      if (z < mMinZ) mMinZ = z;
+      if (z > mMaxZ) mMaxZ = z;
+    };
+
+    const writeGeometric = (x: number, y: number, z: number) => {
+      if (opMask) {
+        markMask(x, y, z);
+        return;
+      }
+      const c = erase ? col : applyOpNoise(col, x, y, z, noise);
+      if (op.op === "paint") paintOnly(x, y, z, c, isEmis);
+      else setVox(x, y, z, c, isEmis, erase);
+    };
 
     if (op.op === "box" || op.op === "paint") {
       const x0 = Math.max(0, Math.floor(Math.min(op.min[0], op.max[0])));
@@ -190,10 +312,7 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
       for (let z = z0; z <= z1; z++) {
         for (let y = y0; y <= y1; y++) {
           for (let x = x0; x <= x1; x++) {
-            applyWithMirror(x, y, z, mirrorX, (xx) => {
-              if (op.op === "paint") paintOnly(xx, y, z, col, isEmis);
-              else setVox(xx, y, z, col, isEmis, erase);
-            });
+            applyWithMirror(x, y, z, mirrorX, (xx) => writeGeometric(xx, y, z));
           }
         }
       }
@@ -211,7 +330,7 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
           for (let x = x0; x <= x1; x++) {
             const dx = x + 0.5 - cx;
             if (dx * dx + dy * dy + dz * dz <= r2) {
-              applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, col, isEmis, erase));
+              applyWithMirror(x, y, z, mirrorX, (xx) => writeGeometric(xx, y, z));
             }
           }
         }
@@ -229,7 +348,7 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
           for (let x = x0; x <= x1; x++) {
             const nx = (x + 0.5 - cx) / Math.max(rx, 0.25);
             if (nx * nx + ny * ny + nz * nz <= 1.0) {
-              applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, col, isEmis, erase));
+              applyWithMirror(x, y, z, mirrorX, (xx) => writeGeometric(xx, y, z));
             }
           }
         }
@@ -249,7 +368,7 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
             const [d, t] = distPointSegment(x + 0.5, y + 0.5, z + 0.5, op.a, op.b);
             const r = op.rA + (rB - op.rA) * t;
             if (d <= r) {
-              applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, col, isEmis, erase));
+              applyWithMirror(x, y, z, mirrorX, (xx) => writeGeometric(xx, y, z));
             }
           }
         }
@@ -282,7 +401,7 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
             else if (op.shrinkAxis === "y") inside = Math.abs(y - midY) <= halfY * scale + 0.1;
             else inside = Math.abs(z - midZ) <= halfZ * scale + 0.1;
             if (inside) {
-              applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, col, isEmis, false));
+              applyWithMirror(x, y, z, mirrorX, (xx) => writeGeometric(xx, y, z));
             }
           }
         }
@@ -306,7 +425,7 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
             else if (op.axis === "x") { qx = Math.hypot(dy, dz) - R; qy = dx; }
             else { qx = Math.hypot(dx, dy) - R; qy = dz; }
             if (qx * qx + qy * qy <= r * r) {
-              setVox(x, y, z, col, isEmis, false);
+              writeGeometric(x, y, z);
             }
           }
         }
@@ -338,20 +457,69 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
                 applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, [0, 0, 0], false, true));
                 continue;
               }
-              const rgb = op.palette[ch];
+              const rgb = (activePaintTable && activePaintTable[ch]) ?? op.palette[ch];
               if (!rgb) continue;
               const chEmis = emisSet.has(ch);
-              applyWithMirror(x, y, z, mirrorX, (xx) => setVox(xx, y, z, rgb, chEmis, false));
+              applyWithMirror(x, y, z, mirrorX, (xx) => {
+                if (opMask) {
+                  setVox(xx, y, z, rgb, chEmis, false);
+                  markMask(xx, y, z);
+                } else {
+                  setVox(xx, y, z, applyOpNoise(rgb, xx, y, z, noise), chEmis, false);
+                }
+              });
             }
           }
         }
         cursorZ = zStart + rep;
       }
     }
+
+    if (opMask && edgeColor && mMaxZ >= mMinZ) {
+      const offsets = buildEdgeOffsets(edgeThickness);
+      const hasEdgeCheck = offsets.length > 0;
+      for (let z = mMinZ; z <= mMaxZ; z++) {
+        const zBase = z * area;
+        for (let y = mMinY; y <= mMaxY; y++) {
+          const rowBase = zBase + y * w;
+          for (let x = mMinX; x <= mMaxX; x++) {
+            const idx = rowBase + x;
+            if (!opMask[idx]) continue;
+            let isEdge = false;
+            if (hasEdgeCheck) {
+              for (let k = 0; k < offsets.length; k++) {
+                const nx = x + offsets[k][0];
+                const ny = y + offsets[k][1];
+                if (nx < 0 || nx >= w || ny < 0 || ny >= l || !opMask[zBase + ny * w + nx]) {
+                  isEdge = true;
+                  break;
+                }
+              }
+            }
+            if (op.op === "sliceGrid") {
+              const p = idx * 4;
+              const baseCol: RGB = isEdge ? edgeColor : [rgba[p], rgba[p + 1], rgba[p + 2]];
+              const finalCol = applyOpNoise(baseCol, x, y, z, noise);
+              rgba[p] = finalCol[0];
+              rgba[p + 1] = finalCol[1];
+              rgba[p + 2] = finalCol[2];
+            } else {
+              const finalCol = applyOpNoise(isEdge ? edgeColor : col, x, y, z, noise);
+              if (op.op === "paint") paintOnly(x, y, z, finalCol, isEmis);
+              else setVox(x, y, z, finalCol, isEmis, false);
+            }
+          }
+        }
+      }
+    }
   }
 
-  return createVolumeAsset({
-    id: spec.id,
+  const targetSize = opts?.size;
+  const needsScale = targetSize !== undefined && targetSize !== 1;
+  const wantSdf = opts?.computeSdf ?? true;
+
+  const baseAsset = createVolumeAsset({
+    id: opts?.id ?? spec.id,
     name: spec.name ?? spec.id,
     w,
     l,
@@ -360,10 +528,23 @@ export function compileBlueprint(spec: BlueprintSpec): VolumeAsset {
     voxelScale: spec.voxelScale ?? 1.0,
     pivot: spec.pivot ?? [w * 0.5, l * 0.5, h * 0.5],
     smoothSdf: spec.smoothSdf ?? 0.14,
+    computeSdf: needsScale ? false : wantSdf,
     explicitEmissive: emis,
     sockets: spec.sockets ?? {},
     provenance: { kind: "blueprint", source: spec.id },
   });
+
+  attachVolumeMetadata(baseAsset, spec.meta);
+
+  if (needsScale) {
+    return scaleVolumeAssetScale2x(baseAsset, targetSize, {
+      id: opts?.id ?? spec.id,
+      computeSdf: wantSdf,
+    });
+  }
+
+  return baseAsset;
 }
 
+export * from "./canvas.js";
 export * from "./presets.js";

@@ -82,6 +82,8 @@ export function loadAnimatedStripGridPixels(
         voxelScale: opts.voxelScale,
         pivot: opts.pivot,
         computeSdf: opts.computeSdf,
+        skipEdgeDilation: opts.skipEdgeDilation,
+        autoEmissive: opts.autoEmissive,
         sockets: opts.sockets,
       }),
     );

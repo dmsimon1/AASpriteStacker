@@ -47,7 +47,8 @@ function edt1dSquared(
 export function compute3DSdf(rgba: Uint8Array, w: number, l: number, h: number, smoothStrength = 0.14): Float32Array {
   const area = w * l;
   const total = h * area;
-  const INF = 1e9;
+  const INF = 1e7;
+  const INF_CHECK = 9e6;
   const dOut = new Float32Array(total);
   const dIn = new Float32Array(total);
 
@@ -68,7 +69,13 @@ export function compute3DSdf(rgba: Uint8Array, w: number, l: number, h: number, 
       const zb = z * area;
       for (let y = 0; y < l; y++) {
         const rb = zb + y * w;
-        for (let x = 0; x < w; x++) fBuf[x] = arr[rb + x];
+        let hasFinite = false;
+        for (let x = 0; x < w; x++) {
+          const val = arr[rb + x];
+          fBuf[x] = val;
+          if (val < INF_CHECK) hasFinite = true;
+        }
+        if (!hasFinite) continue;
         edt1dSquared(fBuf, w, oBuf, vBuf, zBuf);
         for (let x = 0; x < w; x++) arr[rb + x] = oBuf[x];
       }
@@ -76,7 +83,13 @@ export function compute3DSdf(rgba: Uint8Array, w: number, l: number, h: number, 
     for (let z = 0; z < h; z++) {
       const zb = z * area;
       for (let x = 0; x < w; x++) {
-        for (let y = 0; y < l; y++) fBuf[y] = arr[zb + y * w + x];
+        let hasFinite = false;
+        for (let y = 0; y < l; y++) {
+          const val = arr[zb + y * w + x];
+          fBuf[y] = val;
+          if (val < INF_CHECK) hasFinite = true;
+        }
+        if (!hasFinite) continue;
         edt1dSquared(fBuf, l, oBuf, vBuf, zBuf);
         for (let y = 0; y < l; y++) arr[zb + y * w + x] = oBuf[y];
       }
@@ -84,7 +97,13 @@ export function compute3DSdf(rgba: Uint8Array, w: number, l: number, h: number, 
     for (let y = 0; y < l; y++) {
       for (let x = 0; x < w; x++) {
         const xy = y * w + x;
-        for (let z = 0; z < h; z++) fBuf[z] = arr[z * area + xy];
+        let hasFinite = false;
+        for (let z = 0; z < h; z++) {
+          const val = arr[z * area + xy];
+          fBuf[z] = val;
+          if (val < INF_CHECK) hasFinite = true;
+        }
+        if (!hasFinite) continue;
         edt1dSquared(fBuf, h, oBuf, vBuf, zBuf);
         for (let z = 0; z < h; z++) arr[z * area + xy] = oBuf[z];
       }
@@ -296,8 +315,10 @@ export interface CreateVolumeAssetOptions {
   smoothSdf?: number;
   /** Compute full 3D EDT Signed Distance Field (default true). Set false for 5x faster loads on large crisp voxel-dda assets. */
   computeSdf?: boolean;
-  /** Skip 3-pass RGB edge dilation (set true when caller already populated exact exterior narrow-band RGB). */
+  /** Skip 3-pass RGB edge dilation (defaults to true when computeSdf is false, or set true when caller populated exterior RGB). */
   skipEdgeDilation?: boolean;
+  /** Run automatic bright-voxel emissive heuristic when explicitEmissive is omitted (default true). */
+  autoEmissive?: boolean;
   explicitSdf?: Float32Array;
   explicitEmissive?: Uint8Array;
   explicitMaterial?: Uint8Array;
@@ -313,25 +334,19 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
   const sdfRange = opts.sdfRange ?? 6.0;
   const invSdfRange = 1.0 / sdfRange;
   const useSdf = opts.computeSdf !== false || Boolean(opts.explicitSdf);
+  const skipDilate = opts.skipEdgeDilation ?? !useSdf;
 
-  const rgba = opts.skipEdgeDilation
+  const rgba = skipDilate
     ? new Uint8Array(opts.rgba)
     : dilateRgbEdges3D(opts.rgba, w, l, h, 3);
   const sdfF32 = useSdf
     ? (opts.explicitSdf ?? compute3DSdf(rgba, w, l, h, opts.smoothSdf ?? 0.14))
-    : new Float32Array(total);
-  const sdfU8 = new Uint8Array(total);
+    : new Float32Array(0);
+  const sdfU8 = useSdf ? new Uint8Array(total) : new Uint8Array(0);
   const normAo = new Uint8Array(total * 4);
   const emisU8 = opts.explicitEmissive ? new Uint8Array(opts.explicitEmissive) : new Uint8Array(total);
 
-  if (!useSdf) {
-    // Fast O(N) binary occupancy proxy when full 3D EDT is skipped
-    for (let i = 0; i < total; i++) {
-      sdfF32[i] = rgba[i * 4 + 3] >= 128 ? -0.5 : 0.5;
-    }
-  }
-
-  const autoEmis = !opts.explicitEmissive;
+  const autoEmis = !opts.explicitEmissive && opts.autoEmissive !== false;
   const colorCounts = autoEmis ? new Map<number, number>() : null;
   let surfCount = 0;
   const isSurf = autoEmis ? new Uint8Array(total) : null;
@@ -363,27 +378,35 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
       for (let x = 0; x < w; x++) {
         const idx = rowBase + x;
         const p = idx * 4;
-        const dVal = sdfF32[idx];
-        let dNorm = dVal * invSdfRange;
-        if (dNorm < -1) dNorm = -1;
-        else if (dNorm > 1) dNorm = 1;
-        sdfU8[idx] = (dNorm * 127 + 128.5) | 0;
-
         const solid = rgba[p + 3] >= 128;
 
-        // Fast skip for voxels well outside the surface band (never read by voxel-dda or smooth-sdf shaders)
-        if (!solid && (!useSdf || (hasExplicitSdf && dVal > 2.5))) {
+        if (useSdf) {
+          const dVal = sdfF32[idx];
+          let dNorm = dVal * invSdfRange;
+          if (dNorm < -1) dNorm = -1;
+          else if (dNorm > 1) dNorm = 1;
+          sdfU8[idx] = (dNorm * 127 + 128.5) | 0;
+
+          // Fast skip for voxels well outside the surface band (never read by voxel-dda or smooth-sdf shaders)
+          if (!solid && hasExplicitSdf && dVal > 2.5) {
+            normAo[p] = 128;
+            normAo[p + 1] = 128;
+            normAo[p + 2] = 255;
+            normAo[p + 3] = 255;
+            continue;
+          }
+          if (solid && hasExplicitSdf && dVal < -2.5) {
+            normAo[p] = 128;
+            normAo[p + 1] = 128;
+            normAo[p + 2] = 255;
+            normAo[p + 3] = 140;
+            continue;
+          }
+        } else if (!solid) {
           normAo[p] = 128;
           normAo[p + 1] = 128;
           normAo[p + 2] = 255;
           normAo[p + 3] = 255;
-          continue;
-        }
-        if (solid && hasExplicitSdf && dVal < -2.5) {
-          normAo[p] = 128;
-          normAo[p + 1] = 128;
-          normAo[p + 2] = 255;
-          normAo[p + 3] = 140;
           continue;
         }
 
@@ -403,14 +426,24 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
           continue;
         }
 
-        const xSdfM = x > 0 ? x - 1 : 0;
-        const xSdfP = x < wM1 ? x + 1 : wM1;
-        const xOobM = x > 0 ? 0.0 : 1.0;
-        const xOobP = x < wM1 ? 0.0 : 1.0;
+        let gx: number;
+        let gy: number;
+        let gz: number;
+        if (useSdf) {
+          const xSdfM = x > 0 ? x - 1 : 0;
+          const xSdfP = x < wM1 ? x + 1 : wM1;
+          const xOobM = x > 0 ? 0.0 : 1.0;
+          const xOobP = x < wM1 ? 0.0 : 1.0;
 
-        let gx = (sdfF32[rowBase + xSdfP] + xOobP) - (sdfF32[rowBase + xSdfM] + xOobM);
-        let gy = (sdfF32[zBase + ySdfP + x] + yOobP) - (sdfF32[zBase + ySdfM + x] + yOobM);
-        let gz = (sdfF32[zSdfP + yOff + x] + zOobP) - (sdfF32[zSdfM + yOff + x] + zOobM);
+          gx = (sdfF32[rowBase + xSdfP] + xOobP) - (sdfF32[rowBase + xSdfM] + xOobM);
+          gy = (sdfF32[zBase + ySdfP + x] + yOobP) - (sdfF32[zBase + ySdfM + x] + yOobM);
+          gz = (sdfF32[zSdfP + yOff + x] + zOobP) - (sdfF32[zSdfM + yOff + x] + zOobM);
+        } else {
+          // Crisp 6-neighbor outward normal directly from RGBA occupancy (zero SDF allocation)
+          gx = nXm - nXp;
+          gy = nYm - nYp;
+          gz = nZm - nZp;
+        }
         const mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
         if (mag > 1e-4) {
           const invM = 1.0 / mag;
@@ -529,4 +562,36 @@ export function createVolumeAsset(opts: CreateVolumeAssetOptions): VolumeAsset {
     sockets: opts.sockets ?? {},
     provenance: opts.provenance ?? { kind: "slices" },
   };
+}
+
+/**
+ * Pack 1-bit voxel occupancy into `asset.occupancyBits` and release large CPU-side volume arrays
+ * (`rgba`, `sdfF32`, `sdfU8`, `normAo`, `emisU8`, `materialU8`, `uvPhaseU8`) to empty typed arrays.
+ * Call after uploading textures to the GPU (e.g. via `renderer.prewarmAssets()`) to cut CPU RAM by ~112x
+ * while keeping `SceneWorld.raycastEntities()` 100% functional.
+ */
+export function releaseCpuVolume(asset: VolumeAsset): VolumeAsset {
+  const total = asset.w * asset.l * asset.h;
+  const wordCount = Math.ceil(total / 32);
+  if (!asset.occupancyBits || asset.occupancyBits.length < wordCount) {
+    const bits = new Uint32Array(wordCount);
+    const rgba = asset.rgba;
+    if (rgba.length >= total * 4) {
+      for (let i = 0; i < total; i++) {
+        if (rgba[i * 4 + 3] >= 128) {
+          bits[i >>> 5] |= 1 << (i & 31);
+        }
+      }
+    }
+    asset.occupancyBits = bits;
+  }
+
+  asset.rgba = new Uint8Array(0);
+  asset.sdfF32 = new Float32Array(0);
+  asset.sdfU8 = new Uint8Array(0);
+  asset.normAo = new Uint8Array(0);
+  asset.emisU8 = new Uint8Array(0);
+  if (asset.materialU8 !== undefined) asset.materialU8 = new Uint8Array(0);
+  if (asset.uvPhaseU8 !== undefined) asset.uvPhaseU8 = new Uint8Array(0);
+  return asset;
 }

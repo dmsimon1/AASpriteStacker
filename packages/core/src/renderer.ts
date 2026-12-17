@@ -13,6 +13,7 @@ import { computeCameraViewProj } from "./camera.js";
 import {
   clamp,
   extractFrustumPlanes,
+  mat4Identity,
   mat4Invert,
   mat4Mul,
   sphereInFrustum,
@@ -83,6 +84,13 @@ export interface PostPassContext {
   dt: number;
   quadVao: WebGLVertexArrayObject;
   drawFullscreenQuad: () => void;
+  viewProj: Float32Array;
+  invViewProj: Float32Array;
+  view: Float32Array;
+  proj: Float32Array;
+  world: SceneWorld;
+  sunDir: Vec3;
+  sceneColorTex: WebGLTexture | null;
 }
 
 export interface PostPass {
@@ -211,6 +219,11 @@ const UNIT_CUBE_INDICES = new Uint16Array([
 const INSTANCE_FLOATS = 57;
 const INSTANCE_STRIDE = INSTANCE_FLOATS * 4;
 const DRS_STEPS = [1.0, 0.88, 0.78, 0.68] as const;
+const FRUSTUM_EDGES = [
+  0, 1, 2, 3, 4, 5, 6, 7,
+  0, 2, 1, 3, 4, 6, 5, 7,
+  0, 4, 1, 5, 2, 6, 3, 7,
+] as const;
 
 export class AASpriteRenderer {
   public readonly canvas: HTMLCanvasElement;
@@ -265,18 +278,29 @@ export class AASpriteRenderer {
   private ribbonBuf = new Float32Array(2048 * 5);
 
   // Reusable per-frame scratch buffers (zero heap allocations inside render loop!)
-  private viewMat = new Float32Array(16);
-  private projMat = new Float32Array(16);
+  private viewMat = mat4Identity(new Float32Array(16));
+  private projMat = mat4Identity(new Float32Array(16));
   private viewProjMat = new Float32Array(16);
   private invViewProjMat = new Float32Array(16);
   private v2wMat = new Float32Array(16);
   private w2vMat = new Float32Array(16);
   private voxToClipMat = new Float32Array(16);
   private clipToVoxMat = new Float32Array(16);
+  private tmpParentMat = new Float32Array(16);
   private frustumPlanes = new Float32Array(24);
+  private frustumCorners = new Float32Array(24);
+  private queryIndices = new Uint32Array(1024);
   private sunDirBuf = new Float32Array(3);
+  private postSunDirTuple: Vec3 = [0, 1, 0];
   private visiblePool: VisibleSlot[] = [];
   private visibleActive: VisibleSlot[] = [];
+  private activePostPassesBuf: PostPass[] = [];
+  private postPassCtx: PostPassContext | null = null;
+  private drawFullscreenQuadBound: () => void;
+
+  private cachedCssW = 0;
+  private cachedCssH = 0;
+  private resizeObserver: ResizeObserver | null = null;
 
   private preserveDrawingBufferOpt = true;
   private powerPreferenceOpt: "default" | "low-power" | "high-performance" = "default";
@@ -349,6 +373,24 @@ export class AASpriteRenderer {
     this.maxDpr = opts.maxDpr ?? defaultDpr;
     this.preserveDrawingBufferOpt = opts.preserveDrawingBuffer ?? true;
     this.powerPreferenceOpt = opts.powerPreference ?? "default";
+    this.drawFullscreenQuadBound = () => {
+      if (!this.gl) return;
+      this.gl.bindVertexArray(this.emptyVao);
+      this.gl.drawArrays(this.gl.TRIANGLES, 0, 3);
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const w = entry.contentRect.width;
+        const h = entry.contentRect.height;
+        if (w > 0 && h > 0) {
+          this.cachedCssW = w;
+          this.cachedCssH = h;
+        }
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
     this.onContextLostBound = (e: Event) => {
       e.preventDefault();
       this.ready = false;
@@ -396,6 +438,10 @@ export class AASpriteRenderer {
 
   /** Release all GPU textures, FBOs, buffers, VAOs, programs, and event listeners cleanly. */
   dispose(): void {
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
     if (this.onContextLostBound) {
       this.canvas.removeEventListener("webglcontextlost", this.onContextLostBound);
       this.onContextLostBound = null;
@@ -482,6 +528,21 @@ export class AASpriteRenderer {
   }
 
   /**
+   * Eagerly upload GPU 3D textures for a batch of VolumeAssets during loading screens
+   * to prevent first-frame upload hitches (pairs cleanly with `releaseCpuVolume()`).
+   */
+  prewarmAssets(assets: Iterable<VolumeAsset>): void {
+    if (!this.ready || !this.gl) return;
+    for (const asset of assets) {
+      const voxels = asset.w * asset.l * asset.h;
+      const needSdf = Boolean(asset.hasExactSdf && asset.sdfF32.length >= voxels) ||
+        asset.sdfU8.length >= voxels;
+      const needNorm = asset.normAo.length >= voxels * 4;
+      this.ensureAssetGPU(asset, needSdf, needNorm);
+    }
+  }
+
+  /**
    * Upload a dirty sub-box [min..max] (inclusive voxel coordinates) of an already-resident VolumeAsset
    * via WebGL2 `texSubImage3D` without reallocating or re-uploading the entire 3D texture.
    */
@@ -511,16 +572,18 @@ export class AASpriteRenderer {
     gl.bindTexture(gl.TEXTURE_3D, entry.albedo);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RGBA, gl.UNSIGNED_BYTE, asset.rgba);
 
-    if (entry.norm) {
+    if (entry.norm && asset.normAo.length >= asset.w * asset.l * asset.h * 4) {
       gl.bindTexture(gl.TEXTURE_3D, entry.norm);
       gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RGBA, gl.UNSIGNED_BYTE, asset.normAo);
     }
     if (entry.sdf) {
-      gl.bindTexture(gl.TEXTURE_3D, entry.sdf);
-      if (entry.sdfIsFloat) {
+      const voxels = asset.w * asset.l * asset.h;
+      if (entry.sdfIsFloat && asset.sdfF32.length >= voxels) {
+        gl.bindTexture(gl.TEXTURE_3D, entry.sdf);
         const f16 = float32ToFloat16Array(asset.sdfF32);
         gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RED, gl.HALF_FLOAT, f16);
-      } else {
+      } else if (!entry.sdfIsFloat && asset.sdfU8.length >= voxels) {
+        gl.bindTexture(gl.TEXTURE_3D, entry.sdf);
         gl.texSubImage3D(gl.TEXTURE_3D, 0, x0, y0, z0, subW, subL, subH, gl.RED, gl.UNSIGNED_BYTE, asset.sdfU8);
       }
     }
@@ -1025,56 +1088,210 @@ export class AASpriteRenderer {
     return { fbo, tex, unit, exact };
   }
 
+  private tryAddVisibleEntity(
+    world: SceneWorld,
+    ent: SceneWorld["doc"]["entities"][number],
+    entityIndex: number,
+    frustum: Float32Array,
+    camX: number,
+    camY: number,
+    camZ: number,
+    isParallel: boolean,
+    fwdX: number,
+    fwdY: number,
+    fwdZ: number,
+    slotIdx: number,
+  ): number {
+    if (ent.visible === false) return slotIdx;
+    const asset = world.getAsset(ent.assetId);
+    if (!asset) return slotIdx;
+
+    let ex = ent.pos[0];
+    let ey = ent.pos[1];
+    let ez = ent.pos[2];
+    let maxSc = entityMaxScale(ent.scale);
+    if (ent.parentId) {
+      const wm = world.getEntityWorldMatrix(ent.id, 0, this.tmpParentMat);
+      ex = wm[12];
+      ey = wm[13];
+      ez = wm[14];
+      maxSc = Math.max(
+        Math.hypot(wm[0], wm[1], wm[2]),
+        Math.hypot(wm[4], wm[5], wm[6]),
+        Math.hypot(wm[8], wm[9], wm[10]),
+      );
+    }
+
+    // Exact rotation-invariant bounding sphere around resolved world position (honors parent hierarchy, non-uniform scale & bend)
+    const bendPad = ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0;
+    const rx = Math.max(Math.abs(asset.pivot[0]), Math.abs(asset.w - asset.pivot[0])) + bendPad;
+    const ry = Math.max(Math.abs(asset.pivot[1]), Math.abs(asset.l - asset.pivot[1])) + bendPad;
+    const rz = Math.max(Math.abs(asset.pivot[2]), Math.abs(asset.h - asset.pivot[2]));
+    const boundR = Math.hypot(rx, ry, rz) * asset.voxelScale * maxSc * 1.12;
+    if (!sphereInFrustum(frustum, ex, ey, ez, boundR)) return slotIdx;
+
+    const dx = ex - camX;
+    const dy = ey - camY;
+    const dz = ez - camZ;
+    const dist = Math.hypot(dx, dy, dz);
+    const sortKey = isParallel ? (dx * fwdX + dy * fwdY + dz * fwdZ) : dist;
+
+    let slot = this.visiblePool[slotIdx];
+    if (!slot) {
+      slot = { ent, asset, dist, sortKey, idx: entityIndex + 1 };
+      this.visiblePool[slotIdx] = slot;
+    } else {
+      slot.ent = ent;
+      slot.asset = asset;
+      slot.dist = dist;
+      slot.sortKey = sortKey;
+      slot.idx = entityIndex + 1;
+    }
+    this.visibleActive.push(slot);
+    return slotIdx + 1;
+  }
+
   private collectVisibleEntities(
     world: SceneWorld,
     frustum: Float32Array,
+    invViewProj: Float32Array,
     isParallel: boolean,
     fwdX: number,
     fwdY: number,
     fwdZ: number,
   ): VisibleSlot[] {
     const doc = world.doc;
-    const cam = doc.camera;
+    const ents = doc.entities;
+    const camX = doc.camera.pos[0];
+    const camY = doc.camera.pos[1];
+    const camZ = doc.camera.pos[2];
     const visibleList = this.visibleActive;
     visibleList.length = 0;
     let slotIdx = 0;
-    for (let i = 0; i < doc.entities.length; i++) {
-      const ent = doc.entities[i];
-      if (ent.visible === false) continue;
-      const asset = world.getAsset(ent.assetId);
-      if (!asset) continue;
 
-      const ex = ent.pos[0], ey = ent.pos[1], ez = ent.pos[2];
-      // Exact rotation-invariant bounding sphere around ent.pos (honors non-uniform scale & bend padding)
-      if (!ent.parentId) {
-        const bendPad = ent.bend ? Math.hypot(ent.bend[0], ent.bend[1]) : 0;
-        const rx = Math.max(asset.pivot[0], asset.w - asset.pivot[0]) + bendPad;
-        const ry = Math.max(asset.pivot[1], asset.l - asset.pivot[1]) + bendPad;
-        const rz = Math.max(asset.pivot[2], asset.h - asset.pivot[2]);
-        const boundR = Math.hypot(rx, ry, rz) * asset.voxelScale * entityMaxScale(ent.scale) * 1.12;
-        if (!sphereInFrustum(frustum, ex, ey, ez, boundR)) continue;
+    const grid = world.getStaticGrid();
+    if (grid.items.length > 0) {
+      const pad = grid.maxBoundR;
+      const yLo = grid.minY - pad;
+      const yHi = grid.maxY + pad;
+      const corners = this.frustumCorners;
+      let validFrustum = true;
+      let anyPoint = false;
+      let fMinX = Infinity;
+      let fMaxX = -Infinity;
+      let fMinZ = Infinity;
+      let fMaxZ = -Infinity;
+
+      for (let ci = 0; ci < 8; ci++) {
+        const nx = (ci & 1) ? 1 : -1;
+        const ny = (ci & 2) ? 1 : -1;
+        const nz = (ci & 4) ? 1 : -1;
+        const w = invViewProj[3] * nx + invViewProj[7] * ny + invViewProj[11] * nz + invViewProj[15];
+        if (Math.abs(w) < 1e-6) {
+          validFrustum = false;
+          break;
+        }
+        const invW = 1 / w;
+        const wx = (invViewProj[0] * nx + invViewProj[4] * ny + invViewProj[8] * nz + invViewProj[12]) * invW;
+        const wy = (invViewProj[1] * nx + invViewProj[5] * ny + invViewProj[9] * nz + invViewProj[13]) * invW;
+        const wz = (invViewProj[2] * nx + invViewProj[6] * ny + invViewProj[10] * nz + invViewProj[14]) * invW;
+        if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) {
+          validFrustum = false;
+          break;
+        }
+        corners[ci * 3 + 0] = wx;
+        corners[ci * 3 + 1] = wy;
+        corners[ci * 3 + 2] = wz;
+        if (wy >= yLo && wy <= yHi) {
+          if (wx < fMinX) fMinX = wx;
+          if (wx > fMaxX) fMaxX = wx;
+          if (wz < fMinZ) fMinZ = wz;
+          if (wz > fMaxZ) fMaxZ = wz;
+          anyPoint = true;
+        }
       }
 
-      const dx = ex - cam.pos[0];
-      const dy = ey - cam.pos[1];
-      const dz = ez - cam.pos[2];
-      const dist = Math.hypot(dx, dy, dz);
-      const sortKey = isParallel ? (dx * fwdX + dy * fwdY + dz * fwdZ) : dist;
+      if (validFrustum) {
+        for (let ei = 0; ei < FRUSTUM_EDGES.length; ei += 2) {
+          const a = FRUSTUM_EDGES[ei] * 3;
+          const b = FRUSTUM_EDGES[ei + 1] * 3;
+          const ax = corners[a];
+          const ay = corners[a + 1];
+          const az = corners[a + 2];
+          const bx = corners[b];
+          const by = corners[b + 1];
+          const bz = corners[b + 2];
+          const dy = by - ay;
+          if (Math.abs(dy) > 1e-8) {
+            if ((ay - yLo) * (by - yLo) <= 0) {
+              const t = clamp((yLo - ay) / dy, 0, 1);
+              const ix = ax + (bx - ax) * t;
+              const iz = az + (bz - az) * t;
+              if (ix < fMinX) fMinX = ix;
+              if (ix > fMaxX) fMaxX = ix;
+              if (iz < fMinZ) fMinZ = iz;
+              if (iz > fMaxZ) fMaxZ = iz;
+              anyPoint = true;
+            }
+            if ((ay - yHi) * (by - yHi) <= 0) {
+              const t = clamp((yHi - ay) / dy, 0, 1);
+              const ix = ax + (bx - ax) * t;
+              const iz = az + (bz - az) * t;
+              if (ix < fMinX) fMinX = ix;
+              if (ix > fMaxX) fMaxX = ix;
+              if (iz < fMinZ) fMinZ = iz;
+              if (iz > fMaxZ) fMaxZ = iz;
+              anyPoint = true;
+            }
+          }
+        }
 
-      let slot = this.visiblePool[slotIdx];
-      if (!slot) {
-        slot = { ent, asset, dist, sortKey, idx: i + 1 };
-        this.visiblePool[slotIdx] = slot;
+        if (anyPoint) {
+          if (this.queryIndices.length < ents.length) {
+            let cap = this.queryIndices.length;
+            while (cap < ents.length) cap *= 2;
+            this.queryIndices = new Uint32Array(cap);
+          }
+          const candCount = grid.queryAabb(
+            fMinX - pad,
+            fMinZ - pad,
+            fMaxX + pad,
+            fMaxZ + pad,
+            this.queryIndices,
+          );
+          const q = this.queryIndices;
+          for (let qi = 0; qi < candCount; qi++) {
+            const idx = q[qi];
+            slotIdx = this.tryAddVisibleEntity(
+              world, ents[idx], idx, frustum, camX, camY, camZ, isParallel, fwdX, fwdY, fwdZ, slotIdx,
+            );
+          }
+        } else {
+          // Camera frustum is strictly above/below all static entities; only check movers
+          const movers = grid.movers;
+          const mc = grid.moverCount;
+          for (let mi = 0; mi < mc; mi++) {
+            const idx = movers[mi];
+            slotIdx = this.tryAddVisibleEntity(
+              world, ents[idx], idx, frustum, camX, camY, camZ, isParallel, fwdX, fwdY, fwdZ, slotIdx,
+            );
+          }
+        }
       } else {
-        slot.ent = ent;
-        slot.asset = asset;
-        slot.dist = dist;
-        slot.sortKey = sortKey;
-        slot.idx = i + 1;
+        for (let i = 0; i < ents.length; i++) {
+          slotIdx = this.tryAddVisibleEntity(
+            world, ents[i], i, frustum, camX, camY, camZ, isParallel, fwdX, fwdY, fwdZ, slotIdx,
+          );
+        }
       }
-      visibleList.push(slot);
-      slotIdx++;
+    } else {
+      for (let i = 0; i < ents.length; i++) {
+        slotIdx = this.tryAddVisibleEntity(
+          world, ents[i], i, frustum, camX, camY, camZ, isParallel, fwdX, fwdY, fwdZ, slotIdx,
+        );
+      }
     }
+
     if (this.instanceBatching === "aggressive") {
       visibleList.sort((a, b) => {
         if (a.asset.id !== b.asset.id) return a.asset.id < b.asset.id ? -1 : 1;
@@ -1201,7 +1418,7 @@ export class AASpriteRenderer {
         const entSamples = debugModeInt >= 4 ? 1 : isHero ? maxSamples : dist < 96 ? Math.min(maxSamples, 2) : 1;
         const sc = ent.sliceClip;
         const bend = ent.bend;
-        const selfShBit = doc.lighting.selfShadow && isHero ? 1 : 0;
+        const selfShBit = doc.lighting.selfShadow && ent.receiveSelfShadow !== false && isHero ? 1 : 0;
         const outlineBit = ent.outline === false ? 0 : 2;
         const packedFlags = selfShBit | outlineBit | ((mA & 3) << 2) | ((mB & 3) << 4);
         const packedTint = packTint21(ent.tint);
@@ -1358,27 +1575,33 @@ export class AASpriteRenderer {
     return t;
   }
 
-  private uploadSdfTex(gl: WebGL2RenderingContext, asset: VolumeAsset): { tex: WebGLTexture; isFloat: boolean } {
-    if (asset.hasExactSdf) {
+  private uploadSdfTex(gl: WebGL2RenderingContext, asset: VolumeAsset): { tex: WebGLTexture; isFloat: boolean } | null {
+    const voxels = asset.w * asset.l * asset.h;
+    if (asset.hasExactSdf && asset.sdfF32.length >= voxels) {
       return { tex: this.make3DTexF16(gl, asset.w, asset.l, asset.h, asset.sdfF32), isFloat: true };
     }
-    return {
-      tex: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.sdfU8, gl.LINEAR),
-      isFloat: false,
-    };
+    if (asset.sdfU8.length >= voxels) {
+      return {
+        tex: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.sdfU8, gl.LINEAR),
+        isFloat: false,
+      };
+    }
+    return null;
   }
 
   private uploadEmisMatTex(gl: WebGL2RenderingContext, asset: VolumeAsset): WebGLTexture {
-    if (asset.materialU8 && asset.materialU8.length === asset.emisU8.length) {
-      const n = asset.emisU8.length;
+    const voxels = asset.w * asset.l * asset.h;
+    const emisData = asset.emisU8.length >= voxels ? asset.emisU8 : new Uint8Array(voxels);
+    if (asset.materialU8 && asset.materialU8.length === emisData.length) {
+      const n = emisData.length;
       const rg = new Uint8Array(n * 2);
       for (let i = 0; i < n; i++) {
-        rg[i * 2] = asset.emisU8[i];
+        rg[i * 2] = emisData[i];
         rg[i * 2 + 1] = asset.materialU8[i];
       }
       return this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RG8, gl.RG, rg, gl.NEAREST);
     }
-    return this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, asset.emisU8, gl.NEAREST);
+    return this.make3DTex(gl, asset.w, asset.l, asset.h, gl.R8, gl.RED, emisData, gl.NEAREST);
   }
 
   private packPointLights(world: SceneWorld): number {
@@ -1433,13 +1656,15 @@ export class AASpriteRenderer {
       if (needSdf && !existing.sdf) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         const up = this.uploadSdfTex(gl, asset);
-        existing.sdf = up.tex;
-        existing.sdfIsFloat = up.isFloat;
-        const addBytes = voxels * (up.isFloat ? 2 : 1);
-        existing.bytes += addBytes;
-        this.assetBytes += addBytes;
+        if (up) {
+          existing.sdf = up.tex;
+          existing.sdfIsFloat = up.isFloat;
+          const addBytes = voxels * (up.isFloat ? 2 : 1);
+          existing.bytes += addBytes;
+          this.assetBytes += addBytes;
+        }
       }
-      if (needNorm && !existing.norm) {
+      if (needNorm && !existing.norm && asset.normAo.length >= voxels * 4) {
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         existing.norm = this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR);
         const addBytes = voxels * 4;
@@ -1459,13 +1684,14 @@ export class AASpriteRenderer {
 
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const upSdf = needSdf ? this.uploadSdfTex(gl, asset) : null;
-    const normTex = needNorm
+    const normTex = needNorm && asset.normAo.length >= voxels * 4
       ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.normAo, gl.LINEAR)
       : null;
     const uvTex = asset.uvPhaseU8 && asset.uvPhaseU8.length === voxels * 4
       ? this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.uvPhaseU8, gl.LINEAR)
       : null;
-    const emisHasMat = Boolean(asset.materialU8 && asset.materialU8.length === asset.emisU8.length);
+    const rgbaData = asset.rgba.length >= voxels * 4 ? asset.rgba : new Uint8Array(voxels * 4);
+    const emisHasMat = Boolean(asset.materialU8 && asset.materialU8.length === voxels && asset.emisU8.length === voxels);
     let bytes = voxels * 4; // albedo RGBA8
     bytes += voxels * (emisHasMat ? 2 : 1); // emis RG8 or R8
     if (upSdf) bytes += voxels * (upSdf.isFloat ? 2 : 1);
@@ -1477,7 +1703,7 @@ export class AASpriteRenderer {
       w: asset.w,
       l: asset.l,
       h: asset.h,
-      albedo: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, asset.rgba, gl.LINEAR),
+      albedo: this.make3DTex(gl, asset.w, asset.l, asset.h, gl.RGBA8, gl.RGBA, rgbaData, gl.LINEAR),
       sdf: upSdf ? upSdf.tex : null,
       sdfIsFloat: upSdf ? upSdf.isFloat : false,
       norm: normTex,
@@ -1504,11 +1730,26 @@ export class AASpriteRenderer {
     }
   }
 
-  /** Resize canvas cleanly respecting container CSS size, DPR cap, and adaptive mobile DRS. */
+  /** Resize canvas cleanly respecting container CSS size (cached via ResizeObserver), DPR cap, and adaptive mobile DRS. */
   resizeToDisplay(cssWidth?: number, cssHeight?: number): void {
-    const rect = this.canvas.getBoundingClientRect();
-    const cwCss = Math.max(1, cssWidth ?? rect.width);
-    const chCss = Math.max(1, cssHeight ?? rect.height);
+    let cwCss: number;
+    let chCss: number;
+    if (cssWidth !== undefined && cssHeight !== undefined) {
+      cwCss = Math.max(1, cssWidth);
+      chCss = Math.max(1, cssHeight);
+      this.cachedCssW = cwCss;
+      this.cachedCssH = chCss;
+    } else {
+      if (this.cachedCssW <= 0 || this.cachedCssH <= 0 || !this.resizeObserver) {
+        const rect = this.canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          this.cachedCssW = rect.width;
+          this.cachedCssH = rect.height;
+        }
+      }
+      cwCss = Math.max(1, cssWidth ?? (this.cachedCssW || this.canvas.clientWidth || this.canvas.width));
+      chCss = Math.max(1, cssHeight ?? (this.cachedCssH || this.canvas.clientHeight || this.canvas.height));
+    }
     const rawDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
     const effDpr = Math.min(rawDpr, this.maxDpr) * this.drsScale;
     this.lastDpr = effDpr;
@@ -1587,7 +1828,8 @@ export class AASpriteRenderer {
     // Collect shadow casters (clouds + hero actors) using resolved world positions & max scale
     let shCount = 0;
     for (const ent of doc.entities) {
-      if (ent.visible === false || !ent.castShadow || shCount >= 28) continue;
+      if (shCount >= 28) break;
+      if (ent.visible === false || !ent.castShadow) continue;
       const asset = world.getAsset(ent.assetId);
       if (!asset) continue;
       let wx = ent.pos[0];
@@ -1626,7 +1868,7 @@ export class AASpriteRenderer {
     let drawCalls = 0;
 
     if (doc.debugOverlay === "overdraw") {
-      const visibleList = this.collectVisibleEntities(world, frustum, isParallel, fwdX, fwdY, fwdZ);
+      const visibleList = this.collectVisibleEntities(world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ);
       const od = this.runOverdrawPass(
         world, cw, ch, viewProj, invViewProj, sunDir, isParallel, isTransparent, isSolid,
         styleInt, effectiveMode, splitX, leftMode, rightMode,
@@ -1788,7 +2030,7 @@ export class AASpriteRenderer {
     // 6-plane Gribb-Hartmann frustum culled + back-to-front sorted + contiguous
     // same-asset batching via WebGL2 drawElementsInstanced, with exact gl_FragDepth!
     // ------------------------------------------------------------
-    const visibleList = this.collectVisibleEntities(world, frustum, isParallel, fwdX, fwdY, fwdZ);
+    const visibleList = this.collectVisibleEntities(world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ);
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -1911,7 +2153,14 @@ export class AASpriteRenderer {
       gl.viewport(0, 0, cw, ch);
     }
 
-    const activePostPasses = this.postPasses.filter((p) => p.enabled !== false);
+    const activePostPasses = this.activePostPassesBuf;
+    activePostPasses.length = 0;
+    if (this.postPasses.length > 0) {
+      for (let i = 0; i < this.postPasses.length; i++) {
+        const p = this.postPasses[i];
+        if (p.enabled !== false) activePostPasses.push(p);
+      }
+    }
     const hasPostPasses = activePostPasses.length > 0;
     if (hasPostPasses) {
       this.ensurePostFbos(cw, ch, activePostPasses.length > 1);
@@ -1942,13 +2191,52 @@ export class AASpriteRenderer {
 
     // Optional user-registered Post-Processing Ping-Pong Chain (0 overhead when empty!)
     if (hasPostPasses) {
-      const drawFullscreenQuad = () => {
-        gl.bindVertexArray(this.emptyVao);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-      };
+      this.postSunDirTuple[0] = sunDir[0];
+      this.postSunDirTuple[1] = sunDir[1];
+      this.postSunDirTuple[2] = sunDir[2];
       let readTex = this.fbo.postTexA!;
       let writeFbo = this.fbo.postFboB;
       let writeTex = this.fbo.postTexB;
+      let ctx = this.postPassCtx;
+      if (!ctx) {
+        ctx = {
+          gl,
+          width: cw,
+          height: ch,
+          colorTex: readTex,
+          auxTex: this.fbo.aux!,
+          depthTex: this.fbo.depth!,
+          time: doc.time,
+          dt: passDt,
+          quadVao: this.emptyVao!,
+          drawFullscreenQuad: this.drawFullscreenQuadBound,
+          viewProj,
+          invViewProj,
+          view: this.viewMat,
+          proj: this.projMat,
+          world,
+          sunDir: this.postSunDirTuple,
+          sceneColorTex: this.fbo.color,
+        };
+        this.postPassCtx = ctx;
+      } else {
+        ctx.gl = gl;
+        ctx.width = cw;
+        ctx.height = ch;
+        ctx.auxTex = this.fbo.aux!;
+        ctx.depthTex = this.fbo.depth!;
+        ctx.time = doc.time;
+        ctx.dt = passDt;
+        ctx.quadVao = this.emptyVao!;
+        ctx.viewProj = viewProj;
+        ctx.invViewProj = invViewProj;
+        ctx.view = this.viewMat;
+        ctx.proj = this.projMat;
+        ctx.world = world;
+        ctx.sunDir = this.postSunDirTuple;
+        ctx.sceneColorTex = this.fbo.color;
+      }
+
       for (let i = 0; i < activePostPasses.length; i++) {
         const isLast = i === activePostPasses.length - 1;
         gl.bindFramebuffer(gl.FRAMEBUFFER, isLast ? null : writeFbo);
@@ -1956,20 +2244,10 @@ export class AASpriteRenderer {
         gl.disable(gl.DEPTH_TEST);
         gl.disable(gl.BLEND);
         gl.disable(gl.CULL_FACE);
+        ctx.colorTex = readTex;
         const pass = activePostPasses[i];
         try {
-          pass.render({
-            gl,
-            width: cw,
-            height: ch,
-            colorTex: readTex,
-            auxTex: this.fbo.aux!,
-            depthTex: this.fbo.depth!,
-            time: doc.time,
-            dt: passDt,
-            quadVao: this.emptyVao!,
-            drawFullscreenQuad,
-          });
+          pass.render(ctx);
           drawCalls++;
         } catch (cause) {
           this.emitError({
@@ -2098,7 +2376,7 @@ export class AASpriteRenderer {
     const leftMode = doc.splitCompare.enabled ? doc.splitCompare.leftMode : effectiveMode;
     const rightMode = doc.splitCompare.enabled ? doc.splitCompare.rightMode : effectiveMode;
 
-    const visibleList = this.collectVisibleEntities(world, frustum, isParallel, fwdX, fwdY, fwdZ);
+    const visibleList = this.collectVisibleEntities(world, frustum, invViewProj, isParallel, fwdX, fwdY, fwdZ);
     const od = this.runOverdrawPass(
       world, cw, ch, viewProj, invViewProj, sunDir, isParallel,
       this.background === "transparent", this.background === "solid",

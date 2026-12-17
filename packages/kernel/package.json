@@ -53,6 +53,10 @@
     "./nav": {
       "types": "./dist/nav.d.ts",
       "import": "./dist/nav.js"
+    },
+    "./pilot": {
+      "types": "./dist/pilot.d.ts",
+      "import": "./dist/pilot.js"
     }
   },
   "dependencies": {
