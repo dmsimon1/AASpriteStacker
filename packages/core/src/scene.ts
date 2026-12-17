@@ -21,11 +21,15 @@ import type {
   RaycastFilter,
   SceneDocument,
   ScenePatchOp,
+  ShadowMapOptions,
   SpatialHit,
   TerrainState,
   Vec3,
   VolumeAsset,
+  WeatherState,
+  WindState,
 } from "./types.js";
+import { createDefaultWeather, createDefaultWind } from "./wind.js";
 
 const IDENTITY_QUAT: Quat = [0, 0, 0, 1];
 const ONE_SCALE: Vec3 = [1, 1, 1];
@@ -253,16 +257,29 @@ export class SceneWorld {
     splitCompare?: Partial<SceneDocument["splitCompare"]>;
     entities?: SceneDocument["entities"];
     ribbons?: SceneDocument["ribbons"];
+    wind?: Partial<WindState>;
+    weather?: Partial<WeatherState>;
+    pushers?: SceneDocument["pushers"];
+    focusCutouts?: SceneDocument["focusCutouts"];
+    foliageFields?: SceneDocument["foliageFields"];
+    billboards?: SceneDocument["billboards"];
+    blinkTable?: SceneDocument["blinkTable"];
+    shadows?: ShadowMapOptions;
   }) {
     const base = createDefaultScene(initial?.seed ?? 7);
-    this.doc = {
+    const merged: SceneDocument = {
       ...base,
       ...initial,
       camera: { ...base.camera, ...initial?.camera },
       lighting: { ...base.lighting, ...initial?.lighting },
       terrain: { ...base.terrain, ...initial?.terrain },
       splitCompare: { ...base.splitCompare, ...initial?.splitCompare },
+      wind: initial?.wind ? { ...createDefaultWind(), ...initial.wind } : undefined,
+      weather: initial?.weather ? { ...createDefaultWeather(), ...initial.weather } : undefined,
     };
+    if (!initial?.wind) delete merged.wind;
+    if (!initial?.weather) delete merged.weather;
+    this.doc = merged;
     for (let i = 0; i <= MAX_HIERARCHY_DEPTH; i++) {
       this.scratchLocalMats.push(new Float32Array(16));
       this.scratchParentMats.push(new Float32Array(16));

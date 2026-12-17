@@ -27,6 +27,8 @@
   "include": [
     "packages/core/src/sim.ts",
     "packages/core/src/spatial.ts",
+    "packages/core/src/wind.ts",
+    "packages/core/src/atlas.ts",
     "packages/blueprint/src/**/*.ts",
     "packages/geofield/src/**/*.ts",
     "packages/kernel/src/sim.ts",

@@ -3,6 +3,44 @@
  * Designed to be flat, JSON-serializable, strict, and concise for both humans and frontier AI agents.
  */
 
+import type {
+  OccupancyMips3D,
+  PackVolumeAtlasOptions,
+  VolumeAtlas,
+  VolumeAtlasSlot,
+} from "./atlas.js";
+import type {
+  BillboardInstance,
+  BillboardShape,
+  BlinkRule,
+  DitherLightingState,
+  FocusCutoutState,
+  FoliageFieldDef,
+  FoliageTuft,
+  ShadowMapOptions,
+  WeatherState,
+  WindPusher,
+  WindState,
+} from "./wind.js";
+
+export type {
+  BillboardInstance,
+  BillboardShape,
+  BlinkRule,
+  DitherLightingState,
+  FocusCutoutState,
+  FoliageFieldDef,
+  FoliageTuft,
+  OccupancyMips3D,
+  PackVolumeAtlasOptions,
+  ShadowMapOptions,
+  VolumeAtlas,
+  VolumeAtlasSlot,
+  WeatherState,
+  WindPusher,
+  WindState,
+};
+
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 export type Quat = [number, number, number, number]; // [x, y, z, w]
@@ -108,6 +146,14 @@ export interface VolumeAsset {
   occupancyBits?: Uint32Array;
   /** True when sdfF32 holds an exact analytic/procedural continuous SDF (not a binary voxel EDT). */
   hasExactSdf?: boolean;
+  /** Optional backing atlas asset ID when packed via `packVolumeAtlas()`. */
+  atlasId?: string;
+  /** Optional voxel origin [ox, oy, oz] inside the backing atlas texture. */
+  atlasOrigin?: Vec3;
+  /** Optional total voxel dimensions [atlasW, atlasL, atlasH] of the backing atlas texture. */
+  atlasSize?: Vec3;
+  /** True when 7-bit baked AO is packed into `rgba[a]` (128..255 solid + AO, 0 empty) via `packAoIntoAlpha()`. */
+  aoInAlpha?: boolean;
   /** Named semantic attachment sockets (e.g. thrusterL, wingtipR, cockpitCam). */
   sockets: Record<string, SocketDef>;
   provenance: AssetProvenance;
@@ -153,6 +199,8 @@ export interface EntityState {
   tread?: boolean;
   /** Optional per-entity toggle for local 3D self-shadowing (defaults to true when lighting.selfShadow is enabled). */
   receiveSelfShadow?: boolean;
+  /** Optional flag exempting this entity from camera-to-focus cutout translucency. */
+  cutoutExempt?: boolean;
   /** Custom user metadata tag (e.g. "player", "npc", "prop"). */
   tag?: string;
   visible?: boolean;
@@ -197,6 +245,8 @@ export interface LightingState {
   microRelief?: number;
   /** Optional continuous stylization dial (0 = crisp continuous SDF, 1 = stacked sprite). */
   styleDial?: number;
+  /** Optional ordered-dither light-pool quantization (retro pixel-art light pools). */
+  dither?: DitherLightingState;
 }
 
 export interface TerrainState {
@@ -254,6 +304,22 @@ export interface SceneDocument {
   debugOverlay: DebugOverlay;
   entities: EntityState[];
   ribbons: RibbonState[];
+  /** Optional global traveling wind & gust field. */
+  wind?: WindState;
+  /** Optional atmospheric rain, drifting ground mist, and wet puddle reflections. */
+  weather?: WeatherState;
+  /** Optional dynamic wind/foliage pushers (characters, vehicles, rotor downwash, up to 16). */
+  pushers?: WindPusher[];
+  /** Optional camera-to-focus occlusion cutout capsules keeping hero characters visible behind walls/trees. */
+  focusCutouts?: FocusCutoutState[];
+  /** Optional GPU-instanced stacked foliage tuft fields (grass, reeds, shrubs, banners). */
+  foliageFields?: FoliageFieldDef[];
+  /** Optional GPU-instanced solid & FX billboards (sparks, slashes, leaves, smoke, orbs, atlas sprites). */
+  billboards?: BillboardInstance[];
+  /** Optional shared emissive blink timing rules. */
+  blinkTable?: BlinkRule[];
+  /** Optional real-time directional shadow map configuration. */
+  shadows?: ShadowMapOptions;
 }
 
 export type ScenePatchOp =
