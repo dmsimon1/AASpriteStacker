@@ -112,7 +112,7 @@ try {
   });
 
   const checks = [
-    { path: "/", canvas: "#heroCanvas", minColors: 6, label: "Homepage Hero (Fighter Jet + Studio BG)" },
+    { path: "/", canvas: "#heroCanvas", minColors: 6, label: "Homepage Hero (Airwolf + Studio BG)" },
     {
       path: "/geofield/?quality=eco&hold=1",
       canvas: "#c",

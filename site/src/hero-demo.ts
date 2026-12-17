@@ -20,8 +20,13 @@ import {
   createFighterJetBlueprint,
   createSkyGateBlueprint,
 } from "@aastack/blueprint";
+import {
+  createAirwolfFuselageAsset,
+  createMainRotorAsset,
+  createTailRotorAsset,
+} from "../../examples/airwolf-city/src/assets.js";
 
-type SubjectKey = "cottage" | "jet" | "gate";
+type SubjectKey = "airwolf" | "jet" | "cottage" | "gate";
 
 interface SubjectConfig {
   id: SubjectKey;
@@ -40,6 +45,20 @@ interface SubjectConfig {
 }
 
 const SUBJECTS: Record<SubjectKey, SubjectConfig> = {
+  airwolf: {
+    id: "airwolf",
+    assetId: "airwolf_hull",
+    label: "Airwolf",
+    cameraMode: "perspective",
+    orthoSize: 10.5,
+    fovDeg: 34,
+    dist: 17.5,
+    elevDeg: 24,
+    targetY: 3.7,
+    entityY: 3.1,
+    scale: 0.72,
+    loupeY: 0.36,
+  },
   cottage: {
     id: "cottage",
     assetId: "aa-cottage",
@@ -118,17 +137,22 @@ function initHeroStage() {
   }
 
   const world = new SceneWorld({ seed: 7 });
+  world.registerAsset(createAirwolfFuselageAsset("hd"));
+  world.registerAsset(createMainRotorAsset("hd"));
+  world.registerAsset(createTailRotorAsset("hd"));
   world.registerAsset(compileBlueprint(createCottageBlueprint("aa-cottage")));
   world.registerAsset(compileBlueprint(createFighterJetBlueprint("fighter-jet")));
   world.registerAsset(compileBlueprint(createSkyGateBlueprint("sky-gate")));
 
-  let currentSubject: SubjectKey = "jet";
+  let currentSubject: SubjectKey = "airwolf";
   let loupeEnabled = true;
   let userPaused = false;
 
-  // Start at a flattering diagonal rotation (~36 deg) so aliasing vs AA is instant on frame 1!
-  let spinYaw = (36 * Math.PI) / 180;
-  let orbitPitchDeg = SUBJECTS.jet.elevDeg;
+  // Start at a flattering 3/4 diagonal angle so Airwolf spans cleanly across the 50/50 AA split!
+  let spinYaw = (48 * Math.PI) / 180;
+  let rotorAng = 0.56;
+  let tailAng = 0.35;
+  let orbitPitchDeg = SUBJECTS.airwolf.elevDeg;
 
   const applySubject = (key: SubjectKey) => {
     currentSubject = key;
@@ -139,19 +163,53 @@ function initHeroStage() {
     world.doc.camera.fovDeg = cfg.fovDeg;
     world.doc.camera.near = 0.5;
     world.doc.camera.far = 160;
-    world.doc.entities = [
+    const entities: typeof world.doc.entities = [
       {
         id: "hero-prop",
         assetId: cfg.assetId,
         pos: [0, cfg.entityY, 0],
         rot: quatFromYawPitchRoll(spinYaw, 0, 0),
         scale: cfg.scale,
+        aaPriority: "hero",
         outline: true,
         castShadow: true,
-        emissiveBoost: 1.0,
+        emissiveBoost: key === "airwolf" ? 1.35 : 1.0,
         tag: "player",
       },
     ];
+    if (key === "airwolf") {
+      entities.push(
+        {
+          id: "hero-main-rotor",
+          assetId: "airwolf_main_rotor",
+          pos: [0, 0, 0],
+          rot: quatFromYawPitchRoll(rotorAng, 0, 0),
+          scale: 1.0,
+          parentId: "hero-prop",
+          parentSocket: "mainRotor",
+          aaPriority: "hero",
+          outline: true,
+          castShadow: false,
+          emissiveBoost: 1.3,
+          tag: "player",
+        },
+        {
+          id: "hero-tail-rotor",
+          assetId: "airwolf_tail_rotor",
+          pos: [0, 0, 0],
+          rot: quatFromYawPitchRoll(0, tailAng, 0),
+          scale: 1.0,
+          parentId: "hero-prop",
+          parentSocket: "tailRotor",
+          aaPriority: "hero",
+          outline: true,
+          castShadow: false,
+          emissiveBoost: 1.3,
+          tag: "player",
+        },
+      );
+    }
+    world.doc.entities = entities;
     syncUI();
   };
 
@@ -196,7 +254,7 @@ function initHeroStage() {
     if (loupeCap) loupeCap.textContent = `4× · No AA | AA ${spp}×`;
   };
 
-  applySubject("jet");
+  applySubject("airwolf");
 
   for (const btn of subjectBtns) {
     btn.addEventListener("click", () => {
@@ -332,16 +390,26 @@ function initHeroStage() {
 
   const updatePoseAndCamera = (dt: number) => {
     const cfg = SUBJECTS[currentSubject];
+    const rate = reducedMotion ? 0.15 : 1.0;
     if (!orbiting && dt > 0) {
-      const rate = reducedMotion ? 0.15 : 1.0;
-      // Gentle constant turntable rotation (~18 deg/sec) — the classic AA stress test!
+      // Gentle constant turntable rotation (~18 deg/sec) -- the classic AA stress test!
       spinYaw += 0.31 * dt * rate;
+    }
+    if (dt > 0 && currentSubject === "airwolf") {
+      rotorAng += 3.6 * dt * rate;
+      tailAng += 10.5 * dt * rate;
     }
 
     const ent = world.getEntity("hero-prop");
     if (ent) {
       ent.pos = [0, cfg.entityY, 0];
       ent.rot = quatFromYawPitchRoll(spinYaw, 0, 0);
+    }
+    if (currentSubject === "airwolf") {
+      const mainRotor = world.getEntity("hero-main-rotor");
+      if (mainRotor) mainRotor.rot = quatFromYawPitchRoll(rotorAng, 0, 0);
+      const tailRotor = world.getEntity("hero-tail-rotor");
+      if (tailRotor) tailRotor.rot = quatFromYawPitchRoll(0, tailAng, 0);
     }
 
     const elevRad = (orbitPitchDeg * Math.PI) / 180;
