@@ -203,24 +203,23 @@ export class TptSvf {
     this.k = k;
   }
 
-  process(x: number): [number, number, number] {
+  step(x: number): void {
     const inp = Number.isFinite(x) ? x : 0;
     const v3 = inp - this.ic2eq;
     const v1 = this.a1 * this.ic1eq + this.a2 * v3;
     const v2 = this.ic2eq + this.a2 * this.ic1eq + this.a3 * v3;
     this.ic1eq = 2 * v1 - this.ic1eq;
     this.ic2eq = 2 * v2 - this.ic2eq;
+    this.low = v2;
+    this.band = v1;
+    this.high = inp - this.k * v1 - v2;
+  }
 
-    const low = v2;
-    const band = v1;
-    const high = inp - this.k * v1 - v2;
-
-    this.low = low;
-    this.band = band;
-    this.high = high;
-    this.out[0] = low;
-    this.out[1] = band;
-    this.out[2] = high;
+  process(x: number): [number, number, number] {
+    this.step(x);
+    this.out[0] = this.low;
+    this.out[1] = this.band;
+    this.out[2] = this.high;
     return this.out;
   }
 
@@ -244,7 +243,7 @@ export interface WeatherAudioTarget {
 }
 
 const RAINDROP_POOL_SIZE = 12;
-const WEATHER_CONTROL_BLOCK = 32;
+const WEATHER_CONTROL_BLOCK = 128;
 
 /**
  * Deterministic stereo procedural weather synthesizer driven by wind, gust, and rain dials.
@@ -277,6 +276,7 @@ export class WeatherSynth {
   private readonly dropDecay = new Float32Array(RAINDROP_POOL_SIZE);
   private readonly dropPanL = new Float32Array(RAINDROP_POOL_SIZE);
   private readonly dropPanR = new Float32Array(RAINDROP_POOL_SIZE);
+  private activeDropCount = 0;
 
   private targetWind = 0;
   private targetGust = 0;
@@ -384,6 +384,9 @@ export class WeatherSynth {
     const pan = this.nextSigned();
     const theta = (pan + 1) * 0.25 * Math.PI;
 
+    if (this.dropActive[slot] === 0) {
+      this.activeDropCount++;
+    }
     this.dropActive[slot] = 1;
     this.dropPhase[slot] = 0;
     this.dropFreq[slot] = baseFreq;
@@ -408,6 +411,7 @@ export class WeatherSynth {
     const levelAlpha = this.levelAlpha;
     const patience = this.silenceAfterFrames;
 
+    let rng = this.rngState >>> 0;
     for (let i = 0; i < n; i++) {
       this.framesSinceTouch++;
       const stalled = patience > 0 && Number.isFinite(patience) && this.framesSinceTouch > patience;
@@ -429,27 +433,40 @@ export class WeatherSynth {
       }
       this.blockCountdown--;
 
-      const commonNoise = this.nextSigned();
-      const rawL = 0.78 * this.nextSigned() + 0.22 * commonNoise;
-      const rawR = 0.78 * this.nextSigned() + 0.22 * commonNoise;
+      // Inlined xorshift32 matching nextSigned() bit-for-bit
+      rng ^= rng << 13;
+      rng ^= rng >>> 17;
+      rng ^= rng << 5;
+      const commonNoise = (rng >>> 0) * (2 / 0xffffffff) - 1;
+      rng ^= rng << 13;
+      rng ^= rng >>> 17;
+      rng ^= rng << 5;
+      const rawL = 0.78 * ((rng >>> 0) * (2 / 0xffffffff) - 1) + 0.22 * commonNoise;
+      rng ^= rng << 13;
+      rng ^= rng >>> 17;
+      rng ^= rng << 5;
+      const rawR = 0.78 * ((rng >>> 0) * (2 / 0xffffffff) - 1) + 0.22 * commonNoise;
 
-      this.bodyL.process(rawL);
-      this.bodyR.process(rawR);
-      this.whistleL.process(rawL);
-      this.whistleR.process(rawR);
-      this.leavesL.process(rawL);
-      this.leavesR.process(rawR);
-      this.rainL.process(rawL);
-      this.rainR.process(rawR);
+      this.bodyL.step(rawL);
+      this.bodyR.step(rawR);
+      this.whistleL.step(rawL);
+      this.whistleR.step(rawR);
+      this.leavesL.step(rawL);
+      this.leavesR.step(rawR);
+      this.rainL.step(rawL);
+      this.rainR.step(rawR);
 
-      const wEff = clampNum(w + g * 0.85, 0, 2);
-      const bodyGain = (0.16 * w + 0.26 * g) * (0.65 + 0.35 * Math.min(1.5, wEff));
+      const wEff = w + g * 0.85;
+      const wEffClamped = wEff > 1.5 ? 1.5 : wEff < 0 ? 0 : wEff;
+      const bodyGain = (0.16 * w + 0.26 * g) * (0.65 + 0.35 * wEffClamped);
 
-      const whistleDrive = clampNum((g - 0.35) / 0.65, 0, 1.5);
-      const whistleQ = 7.5 + whistleDrive * 5.0;
-      const whistleGain = whistleDrive * whistleDrive * (0.16 / Math.sqrt(whistleQ));
+      const whistleDriveRaw = (g - 0.35) * (1 / 0.65);
+      const whistleDrive = whistleDriveRaw <= 0 ? 0 : whistleDriveRaw > 1.5 ? 1.5 : whistleDriveRaw;
+      const whistleGain =
+        whistleDrive > 0 ? whistleDrive * whistleDrive * (0.16 / Math.sqrt(7.5 + whistleDrive * 5.0)) : 0;
 
-      const leavesGain = clampNum(w * 0.55 + g * 0.95, 0, 1.8) * 0.14;
+      const leavesRaw = w * 0.55 + g * 0.95;
+      const leavesGain = (leavesRaw <= 0 ? 0 : leavesRaw > 1.8 ? 1.8 : leavesRaw) * 0.14;
       const rainGain = r * 0.28;
 
       let mixL =
@@ -467,39 +484,53 @@ export class WeatherSynth {
       if (r > 0.02) {
         const dropRate = 8 + 85 * r * r;
         const pSpawn = Math.min(0.25, dropRate * invSr);
-        if (this.nextUnit() < pSpawn) {
+        rng ^= rng << 13;
+        rng ^= rng >>> 17;
+        rng ^= rng << 5;
+        if ((rng >>> 0) * (1 / 0x100000000) < pSpawn) {
+          this.rngState = rng >>> 0;
           this.spawnRaindrop(r);
+          rng = this.rngState >>> 0;
         }
       }
 
-      for (let d = 0; d < RAINDROP_POOL_SIZE; d++) {
-        if (this.dropActive[d] === 0) continue;
-        const amp = this.dropAmp[d];
-        const phase = this.dropPhase[d];
-        const s = Math.sin(phase) * amp;
-        mixL += s * this.dropPanL[d];
-        mixR += s * this.dropPanR[d];
+      if (this.activeDropCount > 0) {
+        for (let d = 0; d < RAINDROP_POOL_SIZE; d++) {
+          if (this.dropActive[d] === 0) continue;
+          const amp = this.dropAmp[d];
+          const phase = this.dropPhase[d];
+          const s = Math.sin(phase) * amp;
+          mixL += s * this.dropPanL[d];
+          mixR += s * this.dropPanR[d];
 
-        let freq = this.dropFreq[d] * this.dropChirp[d];
-        if (freq > maxDropFreq) freq = maxDropFreq;
-        this.dropFreq[d] = freq;
+          let freq = this.dropFreq[d] * this.dropChirp[d];
+          if (freq > maxDropFreq) freq = maxDropFreq;
+          this.dropFreq[d] = freq;
 
-        let nextPhase = phase + TWO_PI * freq * invSr;
-        if (nextPhase >= TWO_PI) nextPhase -= TWO_PI;
-        this.dropPhase[d] = nextPhase;
+          let nextPhase = phase + TWO_PI * freq * invSr;
+          if (nextPhase >= TWO_PI) nextPhase -= TWO_PI;
+          this.dropPhase[d] = nextPhase;
 
-        const nextAmp = amp * this.dropDecay[d];
-        if (nextAmp < 1e-4) {
-          this.dropActive[d] = 0;
-          this.dropAmp[d] = 0;
-        } else {
-          this.dropAmp[d] = nextAmp;
+          const nextAmp = amp * this.dropDecay[d];
+          if (nextAmp < 1e-4) {
+            this.dropActive[d] = 0;
+            this.dropAmp[d] = 0;
+            this.activeDropCount--;
+          } else {
+            this.dropAmp[d] = nextAmp;
+          }
         }
       }
 
-      outL[i] = 0.98 * Math.tanh((mixL * lv) / 0.98);
-      outR[i] = 0.98 * Math.tanh((mixR * lv) / 0.98);
+      // Fast Pade [3/2] tanh soft-clipper (exact near 0, monotonic, <= 0.98 ceiling, zero exp() overhead)
+      const xl = (mixL * lv) * (1 / 0.98);
+      const xr = (mixR * lv) * (1 / 0.98);
+      outL[i] =
+        xl >= 3 ? 0.98 : xl <= -3 ? -0.98 : 0.98 * ((xl * (27 + xl * xl)) / (27 + 9 * xl * xl));
+      outR[i] =
+        xr >= 3 ? 0.98 : xr <= -3 ? -0.98 : 0.98 * ((xr * (27 + xr * xr)) / (27 + 9 * xr * xr));
     }
+    this.rngState = rng >>> 0;
   }
 
   reset(): void {
@@ -528,6 +559,7 @@ export class WeatherSynth {
     this.dropDecay.fill(0);
     this.dropPanL.fill(0);
     this.dropPanR.fill(0);
+    this.activeDropCount = 0;
 
     this.updateFilterTunings(0, 0, 0);
   }

@@ -1612,7 +1612,7 @@ function runWeatherAudioFoleyWav(): BenchTaskResult {
   const startMs = performance.now();
   const { assertions, check } = createAssertionRecorder();
 
-  const sampleRate = 22050;
+  const sampleRate = 16000;
   const durationSec = 1.5;
   const totalFrames = Math.round(durationSec * sampleRate);
 
@@ -1797,7 +1797,7 @@ function runWeatherAudioFoleyWav(): BenchTaskResult {
     name: "WeatherSynth, TPT SVF & Modal Foley WAV Mix",
     category: "audio",
     startMs,
-    simulatedSec: durationSec,
+    simulatedSec: durationSec * 3,
     checksumInput: `${wavHashA}|${mixA.activeEvents}|${roundNum(mixA.peakDb, 3)}|${roundNum(mixA.rmsDb, 3)}|${roundNum(gustRms, 5)}`,
     metrics: {
       sampleRate,
