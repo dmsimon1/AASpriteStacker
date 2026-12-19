@@ -16,6 +16,14 @@ export * from "./loaders.js";
 export * from "./animation.js";
 export * from "./spatial.js";
 export * from "./scene.js";
+export {
+  COMPOSITE_FS,
+  ENTITY_OBB_FS,
+  SHADOW_OBB_FS,
+  buildEntityObbFs,
+  buildShadowObbFs,
+  type EntityShaderVariant,
+} from "./shaders.js";
 export * from "./renderer.js";
 export * from "./mobile.js";
 export * from "./viewport.js";
