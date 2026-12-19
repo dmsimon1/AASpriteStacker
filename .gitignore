@@ -20,5 +20,7 @@ examples/geofield-showcase/bundle.js
 examples/geofield-showcase/bundle.js.map
 examples/unstack-city/bundle.js
 examples/unstack-city/bundle.js.map
+examples/the-field/bundle.js
+examples/the-field/bundle.js.map
 site/dist/
 .cloudflare/
