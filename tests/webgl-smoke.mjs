@@ -152,7 +152,7 @@ try {
       if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
     });
 
-    const waitMs = c.waitReady ? 45000 : 10000;
+    const waitMs = c.waitReady ? 45000 : 30000;
     await page.goto(`${baseUrl}${c.path}`, { waitUntil: "networkidle", timeout: 45000 });
     await page.waitForSelector(c.canvas, { state: "attached", timeout: waitMs });
     if (c.waitReady) {

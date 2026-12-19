@@ -383,69 +383,9 @@ void main() {
   vCutoutMask = cutoutMask;
 }`;
 
-export const ENTITY_OBB_FS = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler3D;
+export type EntityShaderVariant = "voxel" | "voxelBent" | "sdf";
 
-uniform sampler3D uAlbedoTex;
-uniform sampler3D uSdfTex;
-uniform sampler3D uNormalTex;
-uniform sampler3D uEmisTex;
-uniform sampler3D uUvTex;
-
-${SHADOW_MAP_SAMPLE_GLSL}
-${TILED_LIGHTS_GLSL}
-
-uniform vec2 uResolution;
-uniform vec3 uVolSize;
-uniform ivec3 uAtlasOrigin;
-uniform vec3 uAtlasSize;
-uniform int uHasOccMips;
-uniform int uAoInAlpha;
-uniform float uHasNormTex;
-uniform float uSdfRange;
-uniform float uSdfIsFloat;
-uniform float uHasUvTex;
-uniform mat4 uInvViewProj;
-uniform vec3 uCamPos;
-
-uniform int uStyle;           // 0=arcade-8bit, 1=hd-2d, 2=smooth-toy, 3=retro-raw, 4=miniature-daylight
-uniform float uSplitX;
-uniform int uShadeStyle;
-uniform vec3 uSunDir;
-uniform float uTimeOfDay;
-uniform float uFogDensity;
-uniform float uMicroRelief;
-uniform float uStyleDial;
-uniform int uDebugOverlay;
-uniform float uOverdrawUnit;
-
-uniform int uFocusCount;
-uniform vec4 uFocusScreen[8];
-uniform vec4 uFocusParams[8];
-uniform int uBlinkCount;
-uniform vec4 uBlinkTable[16];
-uniform float uTime;
-
-flat in vec4 vVoxToClipZ;
-flat in vec4 vVoxToClipW;
-flat in vec4 vClipCol0;
-flat in vec4 vClipCol1;
-flat in vec4 vClipCol2;
-flat in vec4 vClipCol3;
-flat in vec4 vNorm0;
-flat in vec3 vNorm1;
-flat in vec3 vNorm2;
-flat in vec4 vSunAndScale;
-flat in vec4 vMeta;
-flat in vec4 vFlags;
-flat in vec4 vSliceBend;
-flat in int vCutoutMask;
-
-layout(location = 0) out vec4 outColor;
-layout(location = 1) out vec4 outAux;
-
+const ENTITY_COMMON_HELPERS_GLSL = `
 const float TREAD_SHADE = 0.55;
 
 vec3 srgbToLin(vec3 c) {
@@ -454,11 +394,6 @@ vec3 srgbToLin(vec3 c) {
 vec3 linToSrgb(vec3 c) {
   c = clamp(c, 0.0, 1.0);
   return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
-}
-
-vec3 volToAtlasUv(vec3 q) {
-  vec3 clamped = clamp(q, vec3(0.5), uVolSize - vec3(0.5));
-  return (vec3(uAtlasOrigin) + clamped) / max(uAtlasSize, vec3(1.0));
 }
 
 float evalBlinkEmissive(float ef, int matId, inout vec3 baseLin) {
@@ -481,17 +416,20 @@ vec2 getRgssOffset(int idx, int count) {
     return idx == 0 ? vec2(-0.25, -0.25) : vec2(0.25, 0.25);
   }
   if (count == 4) {
-    const vec2 r4[4] = vec2[4](
-      vec2(-0.375, -0.125), vec2(0.125, -0.375),
-      vec2( 0.375,  0.125), vec2(-0.125, 0.375)
-    );
-    return r4[idx];
+    return idx == 0 ? vec2(-0.375, -0.125)
+      : idx == 1 ? vec2( 0.125, -0.375)
+      : idx == 2 ? vec2( 0.375,  0.125)
+      : vec2(-0.125,  0.375);
   }
-  const vec2 r8[8] = vec2[8](
-    vec2( 1.0, -3.0), vec2(-1.0,  3.0), vec2( 5.0,  1.0), vec2(-3.0, -5.0),
-    vec2(-5.0,  5.0), vec2(-7.0, -1.0), vec2( 3.0,  7.0), vec2( 7.0, -7.0)
-  );
-  return r8[idx] / 16.0;
+  vec2 p = idx == 0 ? vec2( 1.0, -3.0)
+    : idx == 1 ? vec2(-1.0,  3.0)
+    : idx == 2 ? vec2( 5.0,  1.0)
+    : idx == 3 ? vec2(-3.0, -5.0)
+    : idx == 4 ? vec2(-5.0,  5.0)
+    : idx == 5 ? vec2(-7.0, -1.0)
+    : idx == 6 ? vec2( 3.0,  7.0)
+    : vec2( 7.0, -7.0);
+  return p * 0.0625;
 }
 
 vec3 shadeVoxel(
@@ -557,6 +495,23 @@ vec3 shadeVoxel(
   return shadedLin;
 }
 
+vec3 computeViewDirW(vec2 baseNdc) {
+  vec4 nearW = uInvViewProj * vec4(baseNdc, -1.0, 1.0); nearW /= nearW.w;
+  vec4 farW  = uInvViewProj * vec4(baseNdc,  1.0, 1.0); farW  /= farW.w;
+  return normalize(nearW.xyz - farW.xyz);
+}
+`;
+
+const ENTITY_UNBEND_GLSL = `
+vec3 unbendPos(vec3 p) {
+  vec2 b = vSliceBend.zw;
+  if (dot(b, b) <= 1e-5) return p;
+  float zn = clamp(p.z / max(uVolSize.z, 1.0), 0.0, 1.0);
+  return vec3(p.xy - b * (zn * zn), p.z);
+}
+`;
+
+const ENTITY_LOCAL_SHADOW_GLSL = `
 bool traceLocalShadow(vec3 ro, vec3 rd) {
   vec3 invD = vec3(
     abs(rd.x) > 1e-6 ? 1.0 / rd.x : 1e20,
@@ -649,6 +604,13 @@ bool traceLocalShadow(vec3 ro, vec3 rd) {
   }
   return false;
 }
+`;
+
+const ENTITY_SDF_HELPERS_GLSL = `
+vec3 volToAtlasUv(vec3 q) {
+  vec3 clamped = clamp(q, vec3(0.5), uVolSize - vec3(0.5));
+  return (vec3(uAtlasOrigin) + clamped) / max(uAtlasSize, vec3(1.0));
+}
 
 float hash31(vec3 p) {
   p = fract(p * 0.1031);
@@ -675,13 +637,6 @@ float vnoise3(vec3 p) {
   );
 }
 
-vec3 unbendPos(vec3 p) {
-  vec2 b = vSliceBend.zw;
-  if (dot(b, b) <= 1e-5) return p;
-  float zn = clamp(p.z / max(uVolSize.z, 1.0), 0.0, 1.0);
-  return vec3(p.xy - b * (zn * zn), p.z);
-}
-
 float sampleSdf(vec3 p) {
   vec3 q = unbendPos(p);
   vec3 bMin = vec3(0.0, 0.0, vSliceBend.x);
@@ -689,11 +644,21 @@ float sampleSdf(vec3 p) {
   vec3 dBoxV = max(bMin - q, q - bMax);
   float dBox = max(max(dBoxV.x, dBoxV.y), dBoxV.z);
   vec3 uv = volToAtlasUv(q);
-  float raw = texture(uSdfTex, uv).r;
+  float raw = textureLod(uSdfTex, uv, 0.0).r;
   float d = (uSdfIsFloat > 0.5)
     ? raw
     : (raw - 128.0 / 255.0) * (255.0 / 127.0) * uSdfRange;
   return max(d, dBox);
+}
+
+vec3 computeSdfNormal(vec3 hp) {
+  const float e = 0.085;
+  return normalize(
+    vec3( 1, -1, -1) * sampleSdf(hp + vec3( e, -e, -e)) +
+    vec3(-1, -1,  1) * sampleSdf(hp + vec3(-e, -e,  e)) +
+    vec3(-1,  1, -1) * sampleSdf(hp + vec3(-e,  e, -e)) +
+    vec3( 1,  1,  1) * sampleSdf(hp + vec3( e,  e,  e))
+  );
 }
 
 float computeSdfAo(vec3 hp, vec3 nLoc) {
@@ -744,7 +709,7 @@ void applyMaterialRelief(
   float uTile = 0.0;
   float vTile = 0.0;
   if (uHasUvTex > 0.5) {
-    vec4 uvSc = texture(uUvTex, uvVol) * 2.0 - 1.0;
+    vec4 uvSc = textureLod(uUvTex, uvVol, 0.0) * 2.0 - 1.0;
     if (length(uvSc.xy) <= 0.28 || length(uvSc.zw) <= 0.28) {
       uvSc = texelFetch(uUvTex, ic + uAtlasOrigin, 0) * 2.0 - 1.0;
     }
@@ -756,8 +721,8 @@ void applyMaterialRelief(
       if (effStr > 0.01) {
         vec3 baseU = tangU;
         vec3 baseV = tangV;
-        vec4 uvDx = texture(uUvTex, volToAtlasUv(hp + baseU * 0.45)) * 2.0 - 1.0;
-        vec4 uvDy = texture(uUvTex, volToAtlasUv(hp + baseV * 0.45)) * 2.0 - 1.0;
+        vec4 uvDx = textureLod(uUvTex, volToAtlasUv(hp + baseU * 0.45), 0.0) * 2.0 - 1.0;
+        vec4 uvDy = textureLod(uUvTex, volToAtlasUv(hp + baseV * 0.45), 0.0) * 2.0 - 1.0;
         if (length(uvDx.xy) > 0.35 && length(uvDy.xy) > 0.35) {
           float duDx = uvDx.y * uvSc.x - uvDx.x * uvSc.y;
           float duDy = uvDy.y * uvSc.x - uvDy.x * uvSc.y;
@@ -882,57 +847,266 @@ void applyMaterialRelief(
   }
 }
 
-bool traceVoxelDdaHit(
-  vec3 roVox, vec3 rdVox,
-  out ivec3 outCell, out vec3 outFaceN, out vec3 outHitPos, out float outT, out vec3 outRgb, out float outAlpha
+void shadeSmoothSdfHit(
+  vec3 hp, vec3 nLocIn, float pxVox, vec2 baseNdc, vec3 viewDirW, mat3 normalMat, vec3 sunLocal,
+  bool doSelfShadow, float emisBoost, vec3 instTintLin, float treadShade,
+  out vec3 outLin, out vec3 outWorldN, out float outEmis
 ) {
-  outCell = ivec3(-1);
-  outFaceN = vec3(0.0, 0.0, 1.0);
-  outHitPos = vec3(0.0);
-  outT = 1e20;
-  outRgb = vec3(0.0);
-  outAlpha = 0.0;
+  vec3 nLoc = nLocIn;
 
+  float curv = (uSdfIsFloat > 0.5)
+    ? clamp((sampleSdf(hp + nLoc * 0.38) + sampleSdf(hp - nLoc * 0.38)) * 2.8, -1.0, 1.0)
+    : 0.0;
+
+  vec3 hpSample = clamp(unbendPos(hp - nLoc * 0.25), vec3(0.5), uVolSize - 0.5);
+  vec3 uv = volToAtlasUv(hpSample);
+  ivec3 ic = clamp(ivec3(floor(hpSample)), ivec3(0), ivec3(uVolSize) - 1);
+  vec2 emMat = texelFetch(uEmisTex, ic + uAtlasOrigin, 0).rg;
+  float ef = emMat.r;
+  int matId = int(floor(emMat.g * 255.0 + 0.5));
+  vec3 albedoLin = textureLod(uAlbedoTex, uv, 0.0).rgb;
+  vec3 albedoNear = texelFetch(uAlbedoTex, ic + uAtlasOrigin, 0).rgb;
+  float linMix = (matId == 0 || matId >= 232) ? 0.62 : 0.14;
+  vec3 albedo = mix(albedoNear, albedoLin, linMix);
+
+  float reliefWeight = uMicroRelief * clamp(1.0 - uStyleDial * 1.15, 0.0, 1.0);
+  float rough, metal, sss, fresnelAmt;
+  applyMaterialRelief(hpSample, uv, ic, pxVox, nLoc, albedo, matId, reliefWeight, rough, metal, sss, fresnelAmt);
+
+  if (ef < 0.25) {
+    albedo *= (1.0 + max(0.0, curv) * 0.10);
+  }
+
+  if (uStyleDial > 0.25) {
+    vec3 an = abs(nLoc);
+    vec3 snapN = (an.x >= an.y && an.x >= an.z) ? vec3(sign(nLoc.x), 0.0, 0.0)
+      : (an.y >= an.z) ? vec3(0.0, sign(nLoc.y), 0.0)
+      : vec3(0.0, 0.0, sign(nLoc.z));
+    float snapT = smoothstep(0.25, 0.85, uStyleDial) * 0.72;
+    nLoc = normalize(mix(nLoc, snapN, snapT));
+  }
+
+  vec3 worldN = normalize(normalMat * nLoc);
+  float ao = (uSdfIsFloat > 0.5)
+    ? computeSdfAo(hp, nLoc)
+    : (uAoInAlpha > 0 ? clamp((textureLod(uAlbedoTex, uv, 0.0).a - 0.5) * 2.0, 0.0, 1.0) : textureLod(uNormalTex, uv, 0.0).a);
+  ao = clamp(ao * (1.0 - max(0.0, -curv) * 0.24), 0.28, 1.0);
+
+  vec3 worldPos = vec3(0.0);
+  bool needWorldPos = (uShadowParams.x > 0.5 || uTiledLightCount > 0);
+  if (needWorldPos) {
+    float clipZ = dot(vVoxToClipZ, vec4(hp, 1.0));
+    float clipW = dot(vVoxToClipW, vec4(hp, 1.0));
+    vec4 wp4 = uInvViewProj * vec4(baseNdc, clipZ / clipW, 1.0);
+    worldPos = wp4.xyz / wp4.w;
+  }
+
+  float mapVis = (uShadowParams.x > 0.5 && ef < 0.5 && uShadeStyle != 2)
+    ? sampleShadowPcf(worldPos, worldN)
+    : 1.0;
+
+  float selfSh = 0.0;
+  if (doSelfShadow && ef < 0.5 && uShadeStyle != 2 && dot(worldN, uSunDir) > -0.25) {
+    float litSoft = traceSoftSdfShadow(hp + nLoc * 0.35, sunLocal);
+    selfSh = 1.0 - litSoft;
+  }
+
+  vec3 baseLin = srgbToLin(clamp(albedo, 0.0, 1.0)) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
+  ef = evalBlinkEmissive(ef, matId, baseLin);
+  float nightW = max(0.0, (uTimeOfDay - 0.48) / 0.52);
+  vec3 shaded = shadeVoxel(baseLin, worldN, ao, ef, selfSh, mapVis, false, emisBoost);
+
+  float specMask = max(metal, smoothstep(0.36, 0.08, rough));
+  if (specMask > 0.01) {
+    float ndotl = max(0.0, dot(worldN, uSunDir));
+    vec3 Hsun = normalize(uSunDir + viewDirW);
+    float shin = mix(28.0, 110.0, 1.0 - rough);
+    float sunVis = min(1.0 - selfSh * 0.85, mapVis);
+    float sunSpec = pow(max(0.0, dot(worldN, Hsun)), shin) * sunVis * ndotl;
+    vec3 specCol = mix(vec3(1.0, 0.98, 0.92), baseLin * 1.45, metal);
+    shaded += specCol * sunSpec * specMask * 0.85 * (1.0 - nightW * 0.55);
+
+    float fres = pow(1.0 - max(0.0, dot(worldN, viewDirW)), 3.6) * fresnelAmt * specMask;
+    vec3 skyRim = mix(vec3(0.55, 0.78, 1.0), vec3(0.16, 0.36, 0.62), nightW);
+    shaded += skyRim * fres * ao * 0.50;
+  }
+
+  if (uTiledLightCount > 0) {
+    shaded += evalTiledLights(worldPos, worldN, viewDirW, rough, metal, baseLin) * mix(0.65, 1.0, ao);
+  }
+
+  outLin = shaded;
+  outWorldN = worldN;
+  outEmis = ef;
+}
+`;
+
+const ENTITY_FOCUS_CUTOUT_GLSL = `
+  bool inCutoutRim = false;
+  if (vCutoutMask != 0 && uDebugOverlay == 0) {
+    float cutoutKeep = 1.0;
+    bool useSmoothCut = false;
+    for (int fi = 0; fi < 8; fi++) {
+      if ((vCutoutMask & (1 << fi)) == 0) continue;
+      vec4 fScr = uFocusScreen[fi];
+      if (fragDepth >= fScr.z - 0.0005) continue;
+      vec4 fPar = uFocusParams[fi];
+      vec2 rel = (gl_FragCoord.xy - fScr.xy) / max(vec2(fScr.w, fPar.x), vec2(1.0));
+      float d = length(rel);
+      if (d < 1.15) {
+        inCutoutRim = true;
+        float t = smoothstep(0.45, 1.08, d);
+        float k = mix(fPar.y, 1.0, t);
+        if (k < cutoutKeep) {
+          cutoutKeep = k;
+          useSmoothCut = fPar.z > 0.5;
+        }
+      }
+    }
+    if (cutoutKeep < 0.999) {
+      if (useSmoothCut) {
+        cov *= cutoutKeep;
+        if (cov <= 0.004) discard;
+      } else {
+        float artPx = max(1.0, floor(min(uResolution.x, uResolution.y) / 360.0));
+        ivec2 bp = ivec2(floor(gl_FragCoord.xy / artPx)) & 3;
+        int b0 = (((bp.x ^ bp.y) & 1) << 1) | (bp.y & 1);
+        int b1 = ((((bp.x >> 1) ^ (bp.y >> 1)) & 1) << 1) | ((bp.y >> 1) & 1);
+        if (cutoutKeep <= float((b0 << 2) | b1) * 0.0625) discard;
+      }
+    }
+  }
+`;
+
+function entityHeaderGlsl(variant: EntityShaderVariant): string {
+  const isSdf = variant === "sdf";
+  return `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+
+uniform sampler3D uAlbedoTex;
+${isSdf ? "uniform sampler3D uSdfTex;\n" : ""}uniform sampler3D uNormalTex;
+uniform sampler3D uEmisTex;
+${isSdf ? "uniform sampler3D uUvTex;\n" : ""}
+${SHADOW_MAP_SAMPLE_GLSL}
+${TILED_LIGHTS_GLSL}
+
+uniform vec2 uResolution;
+uniform vec3 uVolSize;
+uniform ivec3 uAtlasOrigin;
+uniform vec3 uAtlasSize;
+${isSdf ? "" : "uniform int uHasOccMips;\n"}uniform int uAoInAlpha;
+uniform float uHasNormTex;
+${isSdf ? "uniform float uSdfRange;\nuniform float uSdfIsFloat;\nuniform float uHasUvTex;\n" : ""}uniform mat4 uInvViewProj;
+uniform vec3 uCamPos;
+
+uniform int uStyle;           // 0=arcade-8bit, 1=hd-2d, 2=smooth-toy, 3=retro-raw, 4=miniature-daylight
+${isSdf ? "" : "uniform float uSplitX;\n"}uniform int uShadeStyle;
+uniform vec3 uSunDir;
+uniform float uTimeOfDay;
+uniform float uFogDensity;
+${isSdf ? "uniform float uMicroRelief;\nuniform float uStyleDial;\n" : ""}uniform int uDebugOverlay;
+uniform float uOverdrawUnit;
+
+uniform int uFocusCount;
+uniform vec4 uFocusScreen[8];
+uniform vec4 uFocusParams[8];
+uniform int uBlinkCount;
+uniform vec4 uBlinkTable[16];
+uniform float uTime;
+
+flat in vec4 vVoxToClipZ;
+flat in vec4 vVoxToClipW;
+flat in vec4 vClipCol0;
+flat in vec4 vClipCol1;
+flat in vec4 vClipCol2;
+flat in vec4 vClipCol3;
+flat in vec4 vNorm0;
+flat in vec3 vNorm1;
+flat in vec3 vNorm2;
+flat in vec4 vSunAndScale;
+flat in vec4 vMeta;
+flat in vec4 vFlags;
+flat in vec4 vSliceBend;
+flat in int vCutoutMask;
+
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec4 outAux;
+`;
+}
+
+function buildVoxelEntityFs(isBent: boolean): string {
+  const variant: EntityShaderVariant = isBent ? "voxelBent" : "voxel";
+  const traceHelper = isBent
+    ? `
+bool traceBentVoxelRay(
+  vec3 roV,
+  vec3 rdV,
+  vec2 bend,
+  bool hasBend,
+  int K,
+  float invK,
+  int maxChordSteps,
+  vec3 bMin,
+  vec3 bMax,
+  vec3 ubMin,
+  vec3 ubMax,
+  ivec3 volI,
+  ivec3 cMin,
+  ivec3 cMax,
+  ivec3 mip2Max,
+  out ivec3 outCell,
+  out vec3 outFaceN,
+  out vec3 outHitPos,
+  out float outT,
+  out vec3 outRgb,
+  out float outAlpha
+) {
   vec3 invD = vec3(
-    abs(rdVox.x) > 1e-6 ? 1.0 / rdVox.x : 1e20,
-    abs(rdVox.y) > 1e-6 ? 1.0 / rdVox.y : 1e20,
-    abs(rdVox.z) > 1e-6 ? 1.0 / rdVox.z : 1e20
+    abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
+    abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
+    abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
   );
-  vec2 bend = vSliceBend.zw;
-  bool hasBend = dot(bend, bend) > 1e-5;
-  vec3 bMin = vec3(min(vec2(0.0), bend), vSliceBend.x);
-  vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend), vSliceBend.y);
-  if (bMax.z <= bMin.z + 1e-4) return false;
-  vec3 t0 = (bMin - roVox) * invD;
-  vec3 t1 = (bMax - roVox) * invD;
-  vec3 tmin = min(t0, t1);
-  vec3 tmax = max(t0, t1);
-  float tEnter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
-  float tExit = min(min(tmax.x, tmax.y), tmax.z);
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
+  vec3 outerTmin = min(t0, t1);
+  vec3 outerTmax = max(t0, t1);
+  float tEnter = max(max(outerTmin.x, outerTmin.y), max(outerTmin.z, 0.0));
+  float tExit = min(min(outerTmax.x, outerTmax.y), outerTmax.z);
   if (tExit <= tEnter + 1e-4) return false;
 
-  ivec3 volI = ivec3(uVolSize);
-  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
-  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
-  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;
+  bool chordActive = false;
+  int seg = 0;
+  int chordSteps = 0;
+  float tA = 0.0;
+  float tB = 0.0;
+  vec3 dq = vec3(0.0, 0.0, 1.0);
+  vec3 invDq = vec3(1e20);
+  vec3 pos = vec3(0.0);
+  float ue = 0.0;
+  float uCur = 0.0;
+  float uSpan = 0.0;
+  ivec3 cell = ivec3(0);
+  ivec3 stepDir = ivec3(0);
+  vec3 uDelta = vec3(0.0);
+  vec3 uMax = vec3(1e20);
+  vec3 faceN = vec3(0.0, 0.0, 1.0);
+  ivec3 lastOccMacro = ivec3(-1);
 
-  if (hasBend) {
-    // Piecewise-Linear Chord DDA: K in [2..6] unbent chords -> exact voxel DDA with no 76.8-voxel cap!
-    int K = clamp(int(ceil(sqrt(2.0 * length(bend)))), 2, 6);
-    float invK = 1.0 / float(K);
-    vec3 ubMin = vec3(0.0, 0.0, bMin.z);
-    vec3 ubMax = vec3(uVolSize.x, uVolSize.y, bMax.z);
-
-    for (int seg = 0; seg < 6; seg++) {
-      if (seg >= K) break;
-      float tA = mix(tEnter, tExit, float(seg) * invK);
-      float tB = mix(tEnter, tExit, float(seg + 1) * invK);
-      vec3 q0 = unbendPos(roVox + rdVox * tA);
-      vec3 q1 = unbendPos(roVox + rdVox * tB);
-      vec3 dq = q1 - q0;
+  for (int iter = 0; iter < 518; iter++) {
+    if (!chordActive) {
+      if (seg >= K) return false;
+      int curSeg = seg;
+      seg++;
+      tA = mix(tEnter, tExit, float(curSeg) * invK);
+      tB = mix(tEnter, tExit, float(curSeg + 1) * invK);
+      vec3 q0 = unbendPos(roV + rdV * tA);
+      vec3 q1 = unbendPos(roV + rdV * tB);
+      dq = q1 - q0;
       if (dot(dq, dq) < 1e-10) continue;
 
-      vec3 invDq = vec3(
+      invDq = vec3(
         abs(dq.x) > 1e-6 ? 1.0 / dq.x : 1e20,
         abs(dq.y) > 1e-6 ? 1.0 / dq.y : 1e20,
         abs(dq.z) > 1e-6 ? 1.0 / dq.z : 1e20
@@ -945,25 +1119,28 @@ bool traceVoxelDdaHit(
       float uExit = min(min(umax.x, umax.y), min(umax.z, 1.0));
       if (uExit <= uEnter + 1e-5) continue;
 
-      float ue = uEnter + 1e-5;
-      vec3 pos = q0 + dq * ue;
-      ivec3 cell = clamp(ivec3(floor(pos)), cMin, cMax);
-      ivec3 stepDir = ivec3(
+      ue = uEnter + 1e-5;
+      pos = q0 + dq * ue;
+      cell = clamp(ivec3(floor(pos)), cMin, cMax);
+      stepDir = ivec3(
         abs(dq.x) > 1e-6 ? (dq.x > 0.0 ? 1 : -1) : 0,
         abs(dq.y) > 1e-6 ? (dq.y > 0.0 ? 1 : -1) : 0,
         abs(dq.z) > 1e-6 ? (dq.z > 0.0 ? 1 : -1) : 0
       );
-      vec3 uDelta = abs(invDq);
+      uDelta = abs(invDq);
       vec3 nextB = vec3(cell) + max(vec3(stepDir), vec3(0.0));
-      vec3 uMax = (nextB - pos) * invDq;
+      uMax = (nextB - pos) * invDq;
       if (stepDir.x == 0) uMax.x = 1e20;
       if (stepDir.y == 0) uMax.y = 1e20;
       if (stepDir.z == 0) uMax.z = 1e20;
 
-      vec3 faceN = vec3(0.0, 0.0, 1.0);
       if (uEnter > 1e-5) {
         if (umin.x >= umin.y && umin.x >= umin.z) faceN = vec3(-float(stepDir.x), 0.0, 0.0);
         else if (umin.y >= umin.x && umin.y >= umin.z) faceN = vec3(0.0, -float(stepDir.y), 0.0);
+        else faceN = vec3(0.0, 0.0, -float(stepDir.z));
+      } else if (curSeg == 0 && tEnter > 1e-4) {
+        if (outerTmin.x >= outerTmin.y && outerTmin.x >= outerTmin.z) faceN = vec3(-float(stepDir.x), 0.0, 0.0);
+        else if (outerTmin.y >= outerTmin.x && outerTmin.y >= outerTmin.z) faceN = vec3(0.0, -float(stepDir.y), 0.0);
         else faceN = vec3(0.0, 0.0, -float(stepDir.z));
       } else {
         vec3 adq = abs(dq);
@@ -972,111 +1149,155 @@ bool traceVoxelDdaHit(
         else faceN = vec3(0.0, 0.0, -float(stepDir.z));
       }
 
-      float uCur = 0.0;
-      float uSpan = uExit - ue;
-      ivec3 lastOccMacro = ivec3(-1);
+      uCur = 0.0;
+      uSpan = uExit - ue;
+      lastOccMacro = ivec3(-1);
+      chordSteps = 0;
+      chordActive = true;
+    }
 
-      for (int i = 0; i < 160; i++) {
-        if (uHasOccMips > 0) {
-          ivec3 macro = min(cell >> 2, mip2Max);
-          if (macro != lastOccMacro) {
-            if (texelFetch(uAlbedoTex, macro, 2).a < 0.5) {
-              ivec3 mb0 = macro << 2;
-              ivec3 mb1 = ivec3(
-                macro.x == mip2Max.x ? volI.x : (macro.x + 1) << 2,
-                macro.y == mip2Max.y ? volI.y : (macro.y + 1) << 2,
-                macro.z == mip2Max.z ? volI.z : (macro.z + 1) << 2
-              );
-              vec3 mExitB = vec3(
-                stepDir.x > 0 ? float(mb1.x) : float(mb0.x),
-                stepDir.y > 0 ? float(mb1.y) : float(mb0.y),
-                stepDir.z > 0 ? float(mb1.z) : float(mb0.z)
-              );
-              vec3 uMacro = (mExitB - pos) * invDq;
-              if (stepDir.x == 0) uMacro.x = 1e20;
-              if (stepDir.y == 0) uMacro.y = 1e20;
-              if (stepDir.z == 0) uMacro.z = 1e20;
-              float uSkip;
-              if (uMacro.x <= uMacro.y && uMacro.x <= uMacro.z) {
-                uSkip = uMacro.x;
-                faceN = vec3(-float(stepDir.x), 0.0, 0.0);
-                vec3 np = pos + dq * uSkip;
-                cell = ivec3(
-                  stepDir.x > 0 ? mb1.x : mb0.x - 1,
-                  clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
-                  clamp(int(floor(np.z)), max(mb0.z, cMin.z), min(mb1.z - 1, cMax.z))
-                );
-              } else if (uMacro.y <= uMacro.z) {
-                uSkip = uMacro.y;
-                faceN = vec3(0.0, -float(stepDir.y), 0.0);
-                vec3 np = pos + dq * uSkip;
-                cell = ivec3(
-                  clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
-                  stepDir.y > 0 ? mb1.y : mb0.y - 1,
-                  clamp(int(floor(np.z)), max(mb0.z, cMin.z), min(mb1.z - 1, cMax.z))
-                );
-              } else {
-                uSkip = uMacro.z;
-                faceN = vec3(0.0, 0.0, -float(stepDir.z));
-                vec3 np = pos + dq * uSkip;
-                cell = ivec3(
-                  clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
-                  clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
-                  stepDir.z > 0 ? mb1.z : mb0.z - 1
-                );
-              }
-              uCur = max(uCur, uSkip);
-              if (uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) break;
-              vec3 nb = vec3(cell) + max(vec3(stepDir), vec3(0.0));
-              uMax = (nb - pos) * invDq;
-              if (stepDir.x == 0) uMax.x = 1e20;
-              if (stepDir.y == 0) uMax.y = 1e20;
-              if (stepDir.z == 0) uMax.z = 1e20;
-              continue;
-            }
-            lastOccMacro = macro;
+    if (uHasOccMips > 0) {
+      ivec3 macro = min(cell >> 2, mip2Max);
+      if (macro != lastOccMacro) {
+        if (texelFetch(uAlbedoTex, macro, 2).a < 0.5) {
+          ivec3 mb0 = macro << 2;
+          ivec3 mb1 = ivec3(
+            macro.x == mip2Max.x ? volI.x : (macro.x + 1) << 2,
+            macro.y == mip2Max.y ? volI.y : (macro.y + 1) << 2,
+            macro.z == mip2Max.z ? volI.z : (macro.z + 1) << 2
+          );
+          vec3 mExitB = vec3(
+            stepDir.x > 0 ? float(mb1.x) : float(mb0.x),
+            stepDir.y > 0 ? float(mb1.y) : float(mb0.y),
+            stepDir.z > 0 ? float(mb1.z) : float(mb0.z)
+          );
+          vec3 uMacro = (mExitB - pos) * invDq;
+          if (stepDir.x == 0) uMacro.x = 1e20;
+          if (stepDir.y == 0) uMacro.y = 1e20;
+          if (stepDir.z == 0) uMacro.z = 1e20;
+          float uSkip;
+          if (uMacro.x <= uMacro.y && uMacro.x <= uMacro.z) {
+            uSkip = uMacro.x;
+            faceN = vec3(-float(stepDir.x), 0.0, 0.0);
+            vec3 np = pos + dq * uSkip;
+            cell = ivec3(
+              stepDir.x > 0 ? mb1.x : mb0.x - 1,
+              clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
+              clamp(int(floor(np.z)), max(mb0.z, cMin.z), min(mb1.z - 1, cMax.z))
+            );
+          } else if (uMacro.y <= uMacro.z) {
+            uSkip = uMacro.y;
+            faceN = vec3(0.0, -float(stepDir.y), 0.0);
+            vec3 np = pos + dq * uSkip;
+            cell = ivec3(
+              clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
+              stepDir.y > 0 ? mb1.y : mb0.y - 1,
+              clamp(int(floor(np.z)), max(mb0.z, cMin.z), min(mb1.z - 1, cMax.z))
+            );
+          } else {
+            uSkip = uMacro.z;
+            faceN = vec3(0.0, 0.0, -float(stepDir.z));
+            vec3 np = pos + dq * uSkip;
+            cell = ivec3(
+              clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
+              clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
+              stepDir.z > 0 ? mb1.z : mb0.z - 1
+            );
           }
+          chordSteps++;
+          uCur = max(uCur, uSkip);
+          if (chordSteps >= maxChordSteps || uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
+            chordActive = false;
+            if (seg >= K) return false;
+          } else {
+            vec3 nb = vec3(cell) + max(vec3(stepDir), vec3(0.0));
+            uMax = (nb - pos) * invDq;
+            if (stepDir.x == 0) uMax.x = 1e20;
+            if (stepDir.y == 0) uMax.y = 1e20;
+            if (stepDir.z == 0) uMax.z = 1e20;
+          }
+          continue;
         }
-
-        vec4 tex = texelFetch(uAlbedoTex, cell + uAtlasOrigin, 0);
-        if (tex.a >= 0.5) {
-          float uHit = clamp(ue + uCur, 0.0, 1.0);
-          float tHit = mix(tA, tB, uHit);
-          vec3 hp = roVox + rdVox * tHit;
-          float zn = clamp(hp.z / max(uVolSize.z, 1.0), 0.0, 1.0);
-          float dzSlope = 2.0 * zn / max(uVolSize.z, 1.0);
-          vec3 bentN = normalize(vec3(faceN.xy, faceN.z - dot(bend, faceN.xy) * dzSlope));
-          outCell = cell;
-          outFaceN = bentN;
-          outHitPos = hp;
-          outT = tHit;
-          outRgb = tex.rgb;
-          outAlpha = tex.a;
-          return true;
-        }
-        if (uMax.x <= uMax.y && uMax.x <= uMax.z) {
-          uCur = uMax.x; cell.x += stepDir.x; uMax.x += uDelta.x;
-          faceN = vec3(-float(stepDir.x), 0.0, 0.0);
-        } else if (uMax.y <= uMax.z) {
-          uCur = uMax.y; cell.y += stepDir.y; uMax.y += uDelta.y;
-          faceN = vec3(0.0, -float(stepDir.y), 0.0);
-        } else {
-          uCur = uMax.z; cell.z += stepDir.z; uMax.z += uDelta.z;
-          faceN = vec3(0.0, 0.0, -float(stepDir.z));
-        }
-        if (uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) break;
+        lastOccMacro = macro;
       }
     }
-    return false;
+
+    vec4 tex = texelFetch(uAlbedoTex, cell + uAtlasOrigin, 0);
+    if (tex.a >= 0.5) {
+      float uHit = clamp(ue + uCur, 0.0, 1.0);
+      float tHit = mix(tA, tB, uHit);
+      vec3 hitPos = roV + rdV * tHit;
+      vec3 hitFaceN = faceN;
+      if (hasBend) {
+        float zn = clamp(hitPos.z / max(uVolSize.z, 1.0), 0.0, 1.0);
+        float dzSlope = 2.0 * zn / max(uVolSize.z, 1.0);
+        hitFaceN = normalize(vec3(faceN.xy, faceN.z - dot(bend, faceN.xy) * dzSlope));
+      }
+      outCell = cell;
+      outFaceN = hitFaceN;
+      outHitPos = hitPos;
+      outT = tHit;
+      outRgb = tex.rgb;
+      outAlpha = tex.a;
+      return true;
+    }
+
+    if (uMax.x <= uMax.y && uMax.x <= uMax.z) {
+      uCur = uMax.x; cell.x += stepDir.x; uMax.x += uDelta.x;
+      faceN = vec3(-float(stepDir.x), 0.0, 0.0);
+    } else if (uMax.y <= uMax.z) {
+      uCur = uMax.y; cell.y += stepDir.y; uMax.y += uDelta.y;
+      faceN = vec3(0.0, -float(stepDir.y), 0.0);
+    } else {
+      uCur = uMax.z; cell.z += stepDir.z; uMax.z += uDelta.z;
+      faceN = vec3(0.0, 0.0, -float(stepDir.z));
+    }
+    chordSteps++;
+    if (chordSteps >= maxChordSteps || uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
+      chordActive = false;
+      if (seg >= K) return false;
+    }
   }
+  return false;
+}
+`
+    : `
+bool traceVoxelRay(
+  vec3 roV,
+  vec3 rdV,
+  vec3 bMin,
+  vec3 bMax,
+  ivec3 volI,
+  ivec3 cMin,
+  ivec3 cMax,
+  ivec3 mip2Max,
+  out ivec3 outCell,
+  out vec3 outFaceN,
+  out vec3 outHitPos,
+  out float outT,
+  out vec3 outRgb,
+  out float outAlpha
+) {
+  vec3 invD = vec3(
+    abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
+    abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
+    abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
+  );
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
+  vec3 tmin = min(t0, t1);
+  vec3 tmax = max(t0, t1);
+  float tEnter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+  float tExit = min(min(tmax.x, tmax.y), tmax.z);
+  if (tExit <= tEnter + 1e-4) return false;
 
   float te = tEnter + 1e-4;
-  vec3 pos = roVox + rdVox * te;
+  vec3 pos = roV + rdV * te;
   ivec3 cell = clamp(ivec3(floor(pos)), cMin, cMax);
   ivec3 stepDir = ivec3(
-    abs(rdVox.x) > 1e-6 ? (rdVox.x > 0.0 ? 1 : -1) : 0,
-    abs(rdVox.y) > 1e-6 ? (rdVox.y > 0.0 ? 1 : -1) : 0,
-    abs(rdVox.z) > 1e-6 ? (rdVox.z > 0.0 ? 1 : -1) : 0
+    abs(rdV.x) > 1e-6 ? (rdV.x > 0.0 ? 1 : -1) : 0,
+    abs(rdV.y) > 1e-6 ? (rdV.y > 0.0 ? 1 : -1) : 0,
+    abs(rdV.z) > 1e-6 ? (rdV.z > 0.0 ? 1 : -1) : 0
   );
   vec3 tDelta = abs(invD);
   vec3 nextB = vec3(cell) + max(vec3(stepDir), vec3(0.0));
@@ -1117,7 +1338,7 @@ bool traceVoxelDdaHit(
           if (tMacro.x <= tMacro.y && tMacro.x <= tMacro.z) {
             tSkip = tMacro.x;
             faceN = vec3(-float(stepDir.x), 0.0, 0.0);
-            vec3 np = pos + rdVox * tSkip;
+            vec3 np = pos + rdV * tSkip;
             cell = ivec3(
               stepDir.x > 0 ? mb1.x : mb0.x - 1,
               clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
@@ -1126,7 +1347,7 @@ bool traceVoxelDdaHit(
           } else if (tMacro.y <= tMacro.z) {
             tSkip = tMacro.y;
             faceN = vec3(0.0, -float(stepDir.y), 0.0);
-            vec3 np = pos + rdVox * tSkip;
+            vec3 np = pos + rdV * tSkip;
             cell = ivec3(
               clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
               stepDir.y > 0 ? mb1.y : mb0.y - 1,
@@ -1135,14 +1356,14 @@ bool traceVoxelDdaHit(
           } else {
             tSkip = tMacro.z;
             faceN = vec3(0.0, 0.0, -float(stepDir.z));
-            vec3 np = pos + rdVox * tSkip;
+            vec3 np = pos + rdV * tSkip;
             cell = ivec3(
               clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
               clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
               stepDir.z > 0 ? mb1.z : mb0.z - 1
             );
           }
-          if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) break;
+          if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) return false;
           tCur = max(tCur, tSkip);
           vec3 nb = vec3(cell) + max(vec3(stepDir), vec3(0.0));
           tMax = (nb - pos) * invD;
@@ -1159,12 +1380,13 @@ bool traceVoxelDdaHit(
     if (tex.a >= 0.5) {
       outCell = cell;
       outFaceN = faceN;
-      outHitPos = pos + rdVox * tCur;
+      outHitPos = pos + rdV * tCur;
       outT = te + tCur;
       outRgb = tex.rgb;
       outAlpha = tex.a;
       return true;
     }
+
     if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
       tCur = tMax.x; cell.x += stepDir.x; tMax.x += tDelta.x;
       faceN = vec3(-float(stepDir.x), 0.0, 0.0);
@@ -1175,173 +1397,108 @@ bool traceVoxelDdaHit(
       tCur = tMax.z; cell.z += stepDir.z; tMax.z += tDelta.z;
       faceN = vec3(0.0, 0.0, -float(stepDir.z));
     }
-    if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) break;
+    if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) return false;
   }
   return false;
 }
+`;
 
-vec3 computeSdfNormal(vec3 hp) {
-  const float e = 0.085;
-  return normalize(
-    vec3( 1, -1, -1) * sampleSdf(hp + vec3( e, -e, -e)) +
-    vec3(-1, -1,  1) * sampleSdf(hp + vec3(-e, -e,  e)) +
-    vec3(-1,  1, -1) * sampleSdf(hp + vec3(-e,  e, -e)) +
-    vec3( 1,  1,  1) * sampleSdf(hp + vec3( e,  e,  e))
-  );
-}
-
-bool intersectSmoothSdfRay(
-  vec3 roVox, vec3 rdN, float nearThresh,
-  out vec3 outHp, out float outT, out float outMinD, out bool outNearMiss
-) {
-  outHp = vec3(0.0);
-  outT = 1e20;
-  outMinD = 1e9;
-  outNearMiss = false;
-
-  vec3 invD = 1.0 / mix(rdN, vec3(1e-6), lessThan(abs(rdN), vec3(1e-6)));
+  const boundsSetup = isBent
+    ? `
   vec2 bend = vSliceBend.zw;
-  vec3 bMin = vec3(min(vec2(0.0), bend) - 0.35, vSliceBend.x - 0.25);
-  vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend) + 0.35, vSliceBend.y + 0.25);
-  if (bMax.z <= bMin.z + 1e-4) return false;
-  vec3 t0 = (bMin - roVox) * invD;
-  vec3 t1 = (bMax - roVox) * invD;
-  float tEnter = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
-  float tExit = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-  if (tExit <= tEnter + 1e-4) return false;
+  bool hasBend = dot(bend, bend) > 1e-5;
+  int K = hasBend ? clamp(int(ceil(sqrt(2.0 * length(bend)))), 2, 6) : 1;
+  float invK = 1.0 / float(K);
+  int maxChordSteps = hasBend ? 160 : 512;
+  vec3 bMin = vec3(min(vec2(0.0), bend), vSliceBend.x);
+  vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend), vSliceBend.y);
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  vec3 ubMin = vec3(0.0, 0.0, bMin.z);
+  vec3 ubMax = vec3(uVolSize.x, uVolSize.y, bMax.z);
+  ivec3 volI = ivec3(uVolSize);
+  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
+  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
+  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;`
+    : `
+  vec3 bMin = vec3(0.0, 0.0, vSliceBend.x);
+  vec3 bMax = vec3(uVolSize.xy, vSliceBend.y);
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  ivec3 volI = ivec3(uVolSize);
+  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
+  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
+  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;`;
 
-  float stepMul = 0.78 / (1.0 + length(bend) * 2.0 / max(uVolSize.z, 1.0));
-  float s = tEnter;
-  float sPrev = tEnter;
-  float dPrev = 1e9;
-  for (int i = 0; i < 96; i++) {
-    vec3 p = roVox + rdN * s;
-    float d = sampleSdf(p);
-    outMinD = min(outMinD, d);
-    if (d > dPrev + 0.025 && dPrev < nearThresh) {
-      outNearMiss = true;
-    }
-    if (d <= 0.015) {
-      float lo = sPrev;
-      float hi = s;
-      for (int b = 0; b < 4; b++) {
-        float mid = 0.5 * (lo + hi);
-        if (sampleSdf(roVox + rdN * mid) <= 0.0) hi = mid;
-        else lo = mid;
+  const traceCall = isBent
+    ? `traceBentVoxelRay(
+        roV, rdV, bend, hasBend, K, invK, maxChordSteps, bMin, bMax, ubMin, ubMax,
+        volI, cMin, cMax, mip2Max, hitCell, hitFaceN, hitPos, tHit, hitRgb, hitAlpha
+      )`
+    : `traceVoxelRay(
+        roV, rdV, bMin, bMax, volI, cMin, cMax, mip2Max,
+        hitCell, hitFaceN, hitPos, tHit, hitRgb, hitAlpha
+      )`;
+
+  const loopBody = `${boundsSetup}
+
+  // Dynamic upper bound (spp in 1..8) keeps RGSS lanes in SIMD lockstep while preventing
+  // D3D11 FXC from attempting static 8x unrolling of the inner DDA raymarch loop.
+  for (int s = 0; s < spp; s++) {
+    vec2 off = getRgssOffset(s, spp);
+    vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
+    vec4 nearV = nearBase + delta; nearV /= nearV.w;
+    vec4 farV  = farBase  + delta; farV  /= farV.w;
+    vec3 roV = nearV.xyz;
+    vec3 rdV = normalize(farV.xyz - roV);
+
+    ivec3 hitCell;
+    vec3 hitFaceN;
+    vec3 hitPos;
+    float tHit;
+    vec3 hitRgb;
+    float hitAlpha;
+    if (${traceCall}) {
+      bool sameCell = (hitCell == cCell && all(equal(hitFaceN, cFace)));
+      if (!sameCell) {
+        ivec3 atlasCell = hitCell + uAtlasOrigin;
+        vec2 emMat = texelFetch(uEmisTex, atlasCell, 0).rg;
+        cEmis = emMat.r;
+        int matId = int(floor(emMat.g * 255.0 + 0.5));
+        if (fastAlphaAo) {
+          cWorldN = normalize(normalMat * hitFaceN);
+          cAo = clamp((hitAlpha - 0.5) * 2.0, 0.0, 1.0);
+        } else {
+          vec4 na = texelFetch(uNormalTex, atlasCell, 0);
+          vec3 smoothN = normalize(na.xyz * 2.0 - 1.0);
+          vec3 nLoc = normalize(mix(hitFaceN, smoothN, uHasNormTex > 0.5 ? nBlend : 0.0));
+          cWorldN = normalize(normalMat * nLoc);
+          cAo = (uAoInAlpha > 0) ? clamp((hitAlpha - 0.5) * 2.0, 0.0, 1.0) : na.a;
+        }
+        cBaseLin = srgbToLin(hitRgb) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
+        cEmis = evalBlinkEmissive(cEmis, matId, cBaseLin);
+        cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, 0.0, 1.0, isLegacy, emisBoost);
+        cCell = hitCell;
+        cFace = hitFaceN;
       }
-      outT = hi;
-      outHp = roVox + rdN * hi;
-      return true;
+      accLin += cShadedLin;
+      accNorm += cWorldN;
+      accEmis += cEmis;
+      accBaseLin += cBaseLin;
+      accAo += cAo;
+      hits += 1.0;
+      if (tHit < minT) {
+        minT = tHit;
+        bestVoxHit = hitPos;
+        bestFaceN = hitFaceN;
+      }
     }
-    dPrev = d;
-    sPrev = s;
-    s += max(d * stepMul, 0.08);
-    if (s > tExit) break;
   }
-  return false;
-}
+`;
 
-void shadeSmoothSdfHit(
-  vec3 hp, vec3 nLocIn, float pxVox, vec2 baseNdc, vec3 viewDirW, mat3 normalMat, vec3 sunLocal,
-  bool doSelfShadow, float emisBoost, vec3 instTintLin, float treadShade,
-  out vec3 outLin, out vec3 outWorldN, out float outEmis
-) {
-  vec3 nLoc = nLocIn;
-
-  float curv = (uSdfIsFloat > 0.5)
-    ? clamp((sampleSdf(hp + nLoc * 0.38) + sampleSdf(hp - nLoc * 0.38)) * 2.8, -1.0, 1.0)
-    : 0.0;
-
-  vec3 hpSample = clamp(unbendPos(hp - nLoc * 0.25), vec3(0.5), uVolSize - 0.5);
-  vec3 uv = volToAtlasUv(hpSample);
-  ivec3 ic = clamp(ivec3(floor(hpSample)), ivec3(0), ivec3(uVolSize) - 1);
-  vec2 emMat = texelFetch(uEmisTex, ic + uAtlasOrigin, 0).rg;
-  float ef = emMat.r;
-  int matId = int(floor(emMat.g * 255.0 + 0.5));
-  // Always textureLod(..., 0.0) so trilinear never samples max-alpha occupancy mip 1/2!
-  vec3 albedoLin = textureLod(uAlbedoTex, uv, 0.0).rgb;
-  vec3 albedoNear = texelFetch(uAlbedoTex, ic + uAtlasOrigin, 0).rgb;
-  float linMix = (matId == 0 || matId >= 232) ? 0.62 : 0.14;
-  vec3 albedo = mix(albedoNear, albedoLin, linMix);
-
-  float reliefWeight = uMicroRelief * clamp(1.0 - uStyleDial * 1.15, 0.0, 1.0);
-  float rough, metal, sss, fresnelAmt;
-  applyMaterialRelief(hpSample, uv, ic, pxVox, nLoc, albedo, matId, reliefWeight, rough, metal, sss, fresnelAmt);
-
-  if (ef < 0.25) {
-    albedo *= (1.0 + max(0.0, curv) * 0.10);
-  }
-
-  if (uStyleDial > 0.25) {
-    vec3 an = abs(nLoc);
-    vec3 snapN = (an.x >= an.y && an.x >= an.z) ? vec3(sign(nLoc.x), 0.0, 0.0)
-      : (an.y >= an.z) ? vec3(0.0, sign(nLoc.y), 0.0)
-      : vec3(0.0, 0.0, sign(nLoc.z));
-    float snapT = smoothstep(0.25, 0.85, uStyleDial) * 0.72;
-    nLoc = normalize(mix(nLoc, snapN, snapT));
-  }
-
-  vec3 worldN = normalize(normalMat * nLoc);
-  float ao = (uSdfIsFloat > 0.5)
-    ? computeSdfAo(hp, nLoc)
-    : (uAoInAlpha > 0 ? clamp((textureLod(uAlbedoTex, uv, 0.0).a - 0.5) * 2.0, 0.0, 1.0) : texture(uNormalTex, uv).a);
-  ao = clamp(ao * (1.0 - max(0.0, -curv) * 0.24), 0.28, 1.0);
-
-  vec3 worldPos = vec3(0.0);
-  bool needWorldPos = (uShadowParams.x > 0.5 || uTiledLightCount > 0);
-  if (needWorldPos) {
-    float clipZ = dot(vVoxToClipZ, vec4(hp, 1.0));
-    float clipW = dot(vVoxToClipW, vec4(hp, 1.0));
-    vec4 wp4 = uInvViewProj * vec4(baseNdc, clipZ / clipW, 1.0);
-    worldPos = wp4.xyz / wp4.w;
-  }
-
-  float mapVis = (uShadowParams.x > 0.5 && ef < 0.5 && uShadeStyle != 2)
-    ? sampleShadowPcf(worldPos, worldN)
-    : 1.0;
-
-  float selfSh = 0.0;
-  if (doSelfShadow && ef < 0.5 && uShadeStyle != 2 && dot(worldN, uSunDir) > -0.25) {
-    float litSoft = (uSdfIsFloat > 0.5)
-      ? traceSoftSdfShadow(hp + nLoc * 0.35, sunLocal)
-      : (traceLocalShadow(hpSample + nLoc * 0.35, sunLocal) ? 0.0 : 1.0);
-    selfSh = 1.0 - litSoft;
-  }
-
-  vec3 baseLin = srgbToLin(clamp(albedo, 0.0, 1.0)) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
-  ef = evalBlinkEmissive(ef, matId, baseLin);
-  float nightW = max(0.0, (uTimeOfDay - 0.48) / 0.52);
-  vec3 shaded = shadeVoxel(baseLin, worldN, ao, ef, selfSh, mapVis, false, emisBoost);
-
-  float specMask = max(metal, smoothstep(0.36, 0.08, rough));
-  if (specMask > 0.01) {
-    float ndotl = max(0.0, dot(worldN, uSunDir));
-    vec3 Hsun = normalize(uSunDir + viewDirW);
-    float shin = mix(28.0, 110.0, 1.0 - rough);
-    float sunVis = min(1.0 - selfSh * 0.85, mapVis);
-    float sunSpec = pow(max(0.0, dot(worldN, Hsun)), shin) * sunVis * ndotl;
-    vec3 specCol = mix(vec3(1.0, 0.98, 0.92), baseLin * 1.45, metal);
-    shaded += specCol * sunSpec * specMask * 0.85 * (1.0 - nightW * 0.55);
-
-    float fres = pow(1.0 - max(0.0, dot(worldN, viewDirW)), 3.6) * fresnelAmt * specMask;
-    vec3 skyRim = mix(vec3(0.55, 0.78, 1.0), vec3(0.16, 0.36, 0.62), nightW);
-    shaded += skyRim * fres * ao * 0.50;
-  }
-
-  if (uTiledLightCount > 0) {
-    shaded += evalTiledLights(worldPos, worldN, viewDirW, rough, metal, baseLin) * mix(0.65, 1.0, ao);
-  }
-
-  outLin = shaded;
-  outWorldN = worldN;
-  outEmis = ef;
-}
-
-vec3 computeViewDirW(vec2 baseNdc) {
-  vec4 nearW = uInvViewProj * vec4(baseNdc, -1.0, 1.0); nearW /= nearW.w;
-  vec4 farW  = uInvViewProj * vec4(baseNdc,  1.0, 1.0); farW  /= farW.w;
-  return normalize(nearW.xyz - farW.xyz);
-}
+  return `${entityHeaderGlsl(variant)}
+${ENTITY_COMMON_HELPERS_GLSL}
+${isBent ? ENTITY_UNBEND_GLSL : ""}
+${ENTITY_LOCAL_SHADOW_GLSL}
+${traceHelper}
 
 void main() {
   if (uDebugOverlay == 5) {
@@ -1367,8 +1524,7 @@ void main() {
 
   int mode = (uSplitX >= 0.0 && (gl_FragCoord.x / uResolution.x) < uSplitX) ? iModeA : iModeB;
   bool isLegacy = (mode == 0);
-  bool smoothSdf = (mode == 2);
-  int spp = (isLegacy || uDebugOverlay >= 4) ? 1 : int(vMeta.w + 0.5);
+  int spp = (isLegacy || uDebugOverlay >= 4) ? 1 : clamp(int(vMeta.w + 0.5), 1, 8);
   float objIdNorm = vMeta.x;
   float emisBoost = vMeta.y;
   float normSmooth = vMeta.z;
@@ -1390,8 +1546,6 @@ void main() {
   vec4 dVoxDx   = vClipCol0 * (2.0 / uResolution.x);
   vec4 dVoxDy   = vClipCol1 * (2.0 / uResolution.y);
 
-  bool useSmoothSdf = smoothSdf && (uStyleDial < 0.88);
-
   vec3 accLin = vec3(0.0);
   vec3 accNorm = vec3(0.0);
   vec3 accBaseLin = vec3(0.0);
@@ -1400,194 +1554,18 @@ void main() {
   float hits = 0.0;
   float minT = 1e20;
   vec3 bestVoxHit = vec3(0.0);
+  vec3 bestFaceN = vec3(0.0, 0.0, 1.0);
 
-  if (useSmoothSdf) {
-    vec3 ro0 = nearBase.xyz / nearBase.w;
-    vec3 far0 = farBase.xyz / farBase.w;
-    vec3 rd0 = normalize(far0 - ro0);
-
-    vec4 nX = nearBase + dVoxDx; nX /= nX.w;
-    vec4 fX = farBase  + dVoxDx; fX /= fX.w;
-    vec3 rdX = normalize(fX.xyz - nX.xyz);
-    vec4 nY = nearBase + dVoxDy; nY /= nY.w;
-    vec4 fY = farBase  + dVoxDy; fY /= fY.w;
-    vec3 rdY = normalize(fY.xyz - nY.xyz);
-
-    float tEst = max(1.0, dot(uVolSize * 0.5 - ro0, rd0));
-    float pxVoxEst = max(
-      length((nX.xyz + rdX * tEst) - (ro0 + rd0 * tEst)),
-      length((nY.xyz + rdY * tEst) - (ro0 + rd0 * tEst))
-    );
-
-    vec3 hp0; float t0; float minD0; bool nearMiss0;
-    bool hit0 = intersectSmoothSdfRay(ro0, rd0, pxVoxEst * 2.1 + 0.55, hp0, t0, minD0, nearMiss0);
-
-    if (spp <= 1) {
-      if (!hit0) discard;
-      vec3 viewDirW = computeViewDirW(baseNdc);
-      vec3 dxAtT = (nX.xyz + rdX * t0) - hp0;
-      vec3 dyAtT = (nY.xyz + rdY * t0) - hp0;
-      float pxVox = max(length(dxAtT), length(dyAtT));
-      vec3 nLoc0 = computeSdfNormal(hp0);
-      vec3 cLin; vec3 wN; float em;
-      shadeSmoothSdfHit(hp0, nLoc0, pxVox, baseNdc, viewDirW, normalMat, sunLocal, doSelfShadow, emisBoost, instTintLin, treadShade, cLin, wN, em);
-      accLin = cLin;
-      accNorm = wN;
-      accEmis = em;
-      hits = 1.0;
-      minT = t0;
-      bestVoxHit = hp0;
-    } else {
-      if (!hit0 && minD0 >= pxVoxEst * 2.2 + 0.65) discard;
-
-      bool needSubpixel = !hit0 || nearMiss0;
-      vec3 nLoc0 = vec3(0.0, 0.0, 1.0);
-      float pxVox = pxVoxEst;
-      if (hit0) {
-        vec3 dxAtT = (nX.xyz + rdX * t0) - hp0;
-        vec3 dyAtT = (nY.xyz + rdY * t0) - hp0;
-        pxVox = max(length(dxAtT), length(dyAtT));
-        nLoc0 = computeSdfNormal(hp0);
-        float ndr = dot(rd0, nLoc0);
-        if (abs(ndr) < 0.36) {
-          needSubpixel = true;
-        } else if (!needSubpixel) {
-          vec3 tStepX = (dxAtT - rd0 * (dot(dxAtT, nLoc0) / ndr)) * 0.62;
-          vec3 tStepY = (dyAtT - rd0 * (dot(dyAtT, nLoc0) / ndr)) * 0.62;
-          float edgeLim = pxVox * 0.14 + 0.08;
-          if (
-            abs(sampleSdf(hp0 + tStepX)) > edgeLim ||
-            abs(sampleSdf(hp0 - tStepX)) > edgeLim ||
-            abs(sampleSdf(hp0 + tStepY)) > edgeLim ||
-            abs(sampleSdf(hp0 - tStepY)) > edgeLim
-          ) {
-            needSubpixel = true;
-          }
-        }
-      }
-
-      if (!needSubpixel) {
-        vec3 viewDirW = computeViewDirW(baseNdc);
-        vec3 cLin; vec3 wN; float em;
-        shadeSmoothSdfHit(hp0, nLoc0, pxVox, baseNdc, viewDirW, normalMat, sunLocal, doSelfShadow, emisBoost, instTintLin, treadShade, cLin, wN, em);
-        accLin = cLin * float(spp);
-        accNorm = wN * float(spp);
-        accEmis = em * float(spp);
-        hits = float(spp);
-        minT = t0;
-        bestVoxHit = hp0;
-      } else {
-        float maxT = -1.0;
-        vec3 farHp = vec3(0.0);
-        float subNearThresh = 0.0;
-        for (int i = 0; i < 8; i++) {
-          if (i >= spp) break;
-          vec2 off = getRgssOffset(i, spp);
-          vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
-          vec4 nearV = nearBase + delta; nearV /= nearV.w;
-          vec4 farV  = farBase  + delta; farV  /= farV.w;
-          vec3 roV = nearV.xyz;
-          vec3 rdV = normalize(farV.xyz - nearV.xyz);
-          vec3 hpS; float tS; float mdS; bool nmS;
-          if (intersectSmoothSdfRay(roV, rdV, subNearThresh, hpS, tS, mdS, nmS)) {
-            hits += 1.0;
-            if (tS < minT) {
-              minT = tS;
-              bestVoxHit = hpS;
-            }
-            if (tS > maxT) {
-              maxT = tS;
-              farHp = hpS;
-            }
-          }
-        }
-        if (hits < 0.5) discard;
-
-        vec3 viewDirW = computeViewDirW(baseNdc);
-        vec3 dxBest = (nX.xyz + rdX * minT) - bestVoxHit;
-        vec3 dyBest = (nY.xyz + rdY * minT) - bestVoxHit;
-        float pxBest = max(length(dxBest), length(dyBest));
-        vec3 nBest = (hit0 && length(bestVoxHit - hp0) < 0.05) ? nLoc0 : computeSdfNormal(bestVoxHit);
-        vec3 cNear; vec3 wNear; float eNear;
-        shadeSmoothSdfHit(bestVoxHit, nBest, pxBest, baseNdc, viewDirW, normalMat, sunLocal, doSelfShadow, emisBoost, instTintLin, treadShade, cNear, wNear, eNear);
-
-        if (hits > 1.5 && (maxT - minT) > pxBest * 2.5) {
-          vec3 nFar = computeSdfNormal(farHp);
-          vec3 cFar; vec3 wFar; float eFar;
-          shadeSmoothSdfHit(farHp, nFar, pxBest, baseNdc, viewDirW, normalMat, sunLocal, doSelfShadow, emisBoost, instTintLin, treadShade, cFar, wFar, eFar);
-          float fgW = (hit0 && abs(t0 - minT) < abs(t0 - maxT)) ? 0.62 : 0.38;
-          accLin = mix(cFar, cNear, fgW) * hits;
-          accNorm = normalize(mix(wFar, wNear, fgW)) * hits;
-          accEmis = mix(eFar, eNear, fgW) * hits;
-        } else {
-          accLin = cNear * hits;
-          accNorm = wNear * hits;
-          accEmis = eNear * hits;
-        }
-      }
-    }
-  } else {
-    ivec3 cCell = ivec3(-1);
-    vec3 cFace = vec3(0.0);
-    vec3 cBaseLin = vec3(0.0);
-    vec3 cWorldN = vec3(0.0, 1.0, 0.0);
-    float cAo = 1.0;
-    float cEmis = 0.0;
-    vec3 cShadedLin = vec3(0.0);
-    float nBlend = (normSmooth >= 0.0) ? clamp(normSmooth, 0.0, 1.0) : ((uStyle == 0 || uStyle == 3 || uStyle == 4 || isLegacy) ? 0.24 : 0.45);
-    bool fastAlphaAo = (uAoInAlpha > 0 && (nBlend <= 0.001 || uHasNormTex < 0.5));
-
-    for (int i = 0; i < 8; i++) {
-      if (i >= spp) break;
-      vec2 off = getRgssOffset(i, spp);
-      vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
-      vec4 nearV = nearBase + delta; nearV /= nearV.w;
-      vec4 farV  = farBase  + delta; farV  /= farV.w;
-      vec3 roV = nearV.xyz;
-      vec3 rdV = normalize(farV.xyz - nearV.xyz);
-
-      ivec3 hitCell; vec3 faceN; vec3 hitPos; float tHit; vec3 albedoRgb; float hitAlpha;
-      if (traceVoxelDdaHit(roV, rdV, hitCell, faceN, hitPos, tHit, albedoRgb, hitAlpha)) {
-        bool sameCell = (hitCell == cCell && all(equal(faceN, cFace)));
-        if (!sameCell) {
-          ivec3 atlasCell = hitCell + uAtlasOrigin;
-          vec2 emMat = texelFetch(uEmisTex, atlasCell, 0).rg;
-          cEmis = emMat.r;
-          int matId = int(floor(emMat.g * 255.0 + 0.5));
-          if (fastAlphaAo) {
-            cWorldN = normalize(normalMat * faceN);
-            cAo = clamp((hitAlpha - 0.5) * 2.0, 0.0, 1.0);
-          } else {
-            vec4 na = texelFetch(uNormalTex, atlasCell, 0);
-            vec3 smoothN = normalize(na.xyz * 2.0 - 1.0);
-            vec3 nLoc = normalize(mix(faceN, smoothN, uHasNormTex > 0.5 ? nBlend : 0.0));
-            cWorldN = normalize(normalMat * nLoc);
-            cAo = (uAoInAlpha > 0) ? clamp((hitAlpha - 0.5) * 2.0, 0.0, 1.0) : na.a;
-          }
-          cBaseLin = srgbToLin(albedoRgb) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
-          cEmis = evalBlinkEmissive(cEmis, matId, cBaseLin);
-          float cNdotL = dot(cWorldN, uSunDir);
-          float selfSh = (doSelfShadow && !isLegacy && cEmis < 0.5 && uShadeStyle != 2 && cNdotL > -0.28)
-            ? (traceLocalShadow(unbendPos(hitPos) + faceN * 0.08, sunLocal) ? 1.0 : 0.0)
-            : 0.0;
-          cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, selfSh, 1.0, isLegacy, emisBoost);
-          cCell = hitCell;
-          cFace = faceN;
-        }
-        accLin += cShadedLin;
-        accNorm += cWorldN;
-        accEmis += cEmis;
-        accBaseLin += cBaseLin;
-        accAo += cAo;
-        hits += 1.0;
-        if (tHit < minT) {
-          minT = tHit;
-          bestVoxHit = hitPos;
-        }
-      }
-    }
-  }
-
+  ivec3 cCell = ivec3(-1);
+  vec3 cFace = vec3(0.0);
+  vec3 cBaseLin = vec3(0.0);
+  vec3 cWorldN = vec3(0.0, 1.0, 0.0);
+  float cAo = 1.0;
+  float cEmis = 0.0;
+  vec3 cShadedLin = vec3(0.0);
+  float nBlend = (normSmooth >= 0.0) ? clamp(normSmooth, 0.0, 1.0) : ((uStyle == 0 || uStyle == 3 || uStyle == 4 || isLegacy) ? 0.24 : 0.45);
+  bool fastAlphaAo = (uAoInAlpha > 0 && (nBlend <= 0.001 || uHasNormTex < 0.5));
+${loopBody}
   if (hits < 0.5) discard;
 
   float cov = (hits / float(spp)) * instAlpha;
@@ -1601,62 +1579,43 @@ void main() {
   float fragDepth = clamp(bestNdcZ * 0.5 + 0.5, 0.0, 0.99997);
 
   // Focus cutout translucency / art-pixel Bayer 4x4 dissolve (0 cost when vCutoutMask == 0!)
-  bool inCutoutRim = false;
-  if (vCutoutMask != 0 && uDebugOverlay == 0) {
-    float cutoutKeep = 1.0;
-    bool useSmoothCut = false;
-    for (int fi = 0; fi < 8; fi++) {
-      if ((vCutoutMask & (1 << fi)) == 0) continue;
-      vec4 fScr = uFocusScreen[fi];
-      if (fragDepth >= fScr.z - 0.0005) continue;
-      vec4 fPar = uFocusParams[fi];
-      vec2 rel = (gl_FragCoord.xy - fScr.xy) / max(vec2(fScr.w, fPar.x), vec2(1.0));
-      float d = length(rel);
-      if (d < 1.15) {
-        inCutoutRim = true;
-        float t = smoothstep(0.45, 1.08, d);
-        float k = mix(fPar.y, 1.0, t);
-        if (k < cutoutKeep) {
-          cutoutKeep = k;
-          useSmoothCut = fPar.z > 0.5;
-        }
-      }
-    }
-    if (cutoutKeep < 0.999) {
-      if (useSmoothCut) {
-        cov *= cutoutKeep;
-        if (cov <= 0.004) discard;
-      } else {
-        float artPx = max(1.0, floor(min(uResolution.x, uResolution.y) / 360.0));
-        ivec2 bp = ivec2(floor(gl_FragCoord.xy / artPx)) & 3;
-        const float bayer4[16] = float[16](
-           0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
-          12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
-           3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
-          15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
-        );
-        if (cutoutKeep <= bayer4[bp.y * 4 + bp.x]) discard;
-      }
-    }
-  }
+${ENTITY_FOCUS_CUTOUT_GLSL}
+  bool arcade = (uStyle == 0 || uStyle == 3);
+  bool miniDay = (uStyle == 4);
 
-  if (!useSmoothSdf && !isLegacy && (uShadowParams.x > 0.5 || uTiledLightCount > 0)) {
-    vec4 wp4 = uInvViewProj * vec4(baseNdc, bestNdcZ, 1.0);
-    vec3 worldPos = wp4.xyz / wp4.w;
-    if (uShadowParams.x > 0.5 && avgEm < 0.5 && uShadeStyle != 2) {
-      float mapVis = sampleShadowPcf(worldPos, avgN);
-      float sunFacing = smoothstep(-0.15, 0.25, dot(avgN, uSunDir));
-      float shAmt = (1.0 - mapVis) * sunFacing * (1.0 - avgEm * 0.9);
-      avgLin = mix(avgLin, avgLin * srgbToLin(vec3(0.56, 0.63, 0.78)), shAmt);
+  if (!isLegacy) {
+    float selfSh = 0.0;
+    if (doSelfShadow && minT < 1e19 && avgEm < 0.5 && uShadeStyle != 2 && dot(avgN, uSunDir) > -0.28) {
+      vec3 shOrig = ${isBent ? "unbendPos(bestVoxHit)" : "bestVoxHit"} + bestFaceN * 0.08;
+      selfSh = traceLocalShadow(shOrig, sunLocal) ? 1.0 : 0.0;
     }
+
+    vec3 worldPos = vec3(0.0);
+    if (uShadowParams.x > 0.5 || uTiledLightCount > 0) {
+      vec4 wp4 = uInvViewProj * vec4(baseNdc, bestNdcZ, 1.0);
+      worldPos = wp4.xyz / wp4.w;
+    }
+
+    float mapVis = (uShadowParams.x > 0.5 && avgEm < 0.5 && uShadeStyle != 2)
+      ? sampleShadowPcf(worldPos, avgN)
+      : 1.0;
+
+    if (avgEm < 0.5 && uShadeStyle != 2) {
+      float sunShadow = max(selfSh * (miniDay ? 0.62 : 0.85), 1.0 - mapVis);
+      if (sunShadow > 0.001) {
+        float sunFacing = smoothstep(-0.24, 0.25, dot(avgN, uSunDir));
+        float shAmt = sunShadow * sunFacing * (1.0 - avgEm * 0.9);
+        vec3 shTintSrgb = miniDay ? vec3(0.68, 0.72, 0.82) : vec3(0.56, 0.63, 0.78);
+        avgLin = mix(avgLin, avgLin * srgbToLin(shTintSrgb), shAmt);
+      }
+    }
+
     if (uTiledLightCount > 0) {
       vec3 viewDirW = computeViewDirW(baseNdc);
       avgLin += evalTiledLights(worldPos, avgN, viewDirW, 0.78, 0.0, accBaseLin / hits) * mix(0.65, 1.0, accAo / hits);
     }
   }
 
-  bool arcade = (uStyle == 0 || uStyle == 3);
-  bool miniDay = (uStyle == 4);
   float sunsetW = max(0.0, 1.0 - abs(uTimeOfDay - 0.5) * 2.4);
   float nightW = max(0.0, (uTimeOfDay - 0.48) / 0.52);
   vec3 dayHor = miniDay ? vec3(0.89, 0.89, 0.88) : (arcade ? vec3(0.66, 0.86, 0.99) : vec3(0.76, 0.89, 0.98));
@@ -1686,6 +1645,313 @@ void main() {
   float bloomSignal = clamp((avgEm - 0.34) * 1.52, 0.0, 1.0);
   outAux = vec4((outlineOn && !inCutoutRim) ? objIdNorm : 0.0, bloomSignal, isLegacy ? 1.0 : 0.0, cov);
 }`;
+}
+
+function buildSdfEntityFs(): string {
+  return `${entityHeaderGlsl("sdf")}
+${ENTITY_COMMON_HELPERS_GLSL}
+${ENTITY_UNBEND_GLSL}
+${ENTITY_SDF_HELPERS_GLSL}
+
+bool traceSdfRay(
+  vec3 ro,
+  vec3 rd,
+  vec3 sdfBMin,
+  vec3 sdfBMax,
+  float sdfStepMul,
+  float nearThresh,
+  out float outT,
+  out vec3 outHp,
+  out float outMinD,
+  out bool outNearMiss
+) {
+  outMinD = 1e9;
+  outNearMiss = false;
+  vec3 invD = 1.0 / mix(rd, vec3(1e-6), lessThan(abs(rd), vec3(1e-6)));
+  vec3 t0v = (sdfBMin - ro) * invD;
+  vec3 t1v = (sdfBMax - ro) * invD;
+  float tEnter = max(max(min(t0v.x, t1v.x), min(t0v.y, t1v.y)), max(min(t0v.z, t1v.z), 0.0));
+  float tExit = min(min(max(t0v.x, t1v.x), max(t0v.y, t1v.y)), max(t0v.z, t1v.z));
+  if (tExit <= tEnter + 1e-4) return false;
+
+  float s = tEnter;
+  float sPrev = tEnter;
+  float dPrev = 1e9;
+  int bisectLeft = 0;
+  float bLo = tEnter;
+  float bHi = tEnter;
+
+  for (int iter = 0; iter < 104; iter++) {
+    if (bisectLeft > 0) {
+      float mid = 0.5 * (bLo + bHi);
+      if (sampleSdf(ro + rd * mid) <= 0.0) bHi = mid;
+      else bLo = mid;
+      bisectLeft--;
+      if (bisectLeft == 0) {
+        outT = bHi;
+        outHp = ro + rd * bHi;
+        return true;
+      }
+      continue;
+    }
+
+    float d = sampleSdf(ro + rd * s);
+    if (nearThresh > 0.0) {
+      outMinD = min(outMinD, d);
+      if (d > dPrev + 0.025 && dPrev < nearThresh) {
+        outNearMiss = true;
+      }
+    }
+    if (d <= 0.015) {
+      bLo = sPrev;
+      bHi = s;
+      bisectLeft = 4;
+      continue;
+    }
+    dPrev = d;
+    sPrev = s;
+    s += max(d * sdfStepMul, 0.08);
+    if (s > tExit) return false;
+  }
+  return false;
+}
+
+void main() {
+  if (uDebugOverlay == 5) {
+    outColor = vec4(0.0, uOverdrawUnit, 0.0, 1.0);
+    outAux = vec4(0.0);
+    return;
+  }
+  int flagsBits = int(vFlags.x + 0.5);
+  bool doSelfShadow = (flagsBits & 1) != 0;
+  bool outlineOn = (flagsBits & 2) != 0;
+  int tintPacked = int(vFlags.y + 0.5);
+  vec3 instTintSrgb = vec3(
+    float(tintPacked & 127),
+    float((tintPacked >> 7) & 127),
+    float((tintPacked >> 14) & 127)
+  ) / 127.0;
+  vec3 instTintLin = srgbToLin(instTintSrgb);
+  float hitFlash = clamp(vFlags.z, 0.0, 1.0);
+  float instAlpha = clamp(vFlags.w, 0.0, 1.0);
+  if (instAlpha <= 0.004) discard;
+
+  int spp = (uDebugOverlay >= 4) ? 1 : clamp(int(vMeta.w + 0.5), 1, 8);
+  float objIdNorm = vMeta.x;
+  float emisBoost = vMeta.y;
+  float treadShade = vNorm0.w;
+  vec3 sunLocal = vSunAndScale.xyz;
+  float voxWorldScale = vSunAndScale.w;
+  mat3 normalMat = mat3(vNorm0.xyz, vNorm1, vNorm2);
+
+  vec2 baseNdc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+  vec4 xyBase = vClipCol0 * baseNdc.x + vClipCol1 * baseNdc.y + vClipCol3;
+  vec4 nearBase = xyBase - vClipCol2;
+  vec4 farBase  = xyBase + vClipCol2;
+  vec4 dVoxDx   = vClipCol0 * (2.0 / uResolution.x);
+  vec4 dVoxDy   = vClipCol1 * (2.0 / uResolution.y);
+
+  vec2 bend = vSliceBend.zw;
+  vec3 sdfBMin = vec3(min(vec2(0.0), bend) - 0.35, vSliceBend.x - 0.25);
+  vec3 sdfBMax = vec3(uVolSize.xy + max(vec2(0.0), bend) + 0.35, vSliceBend.y + 0.25);
+  if (sdfBMax.z <= sdfBMin.z + 1e-4) discard;
+  float sdfStepMul = 0.78 / (1.0 + length(bend) * 2.0 / max(uVolSize.z, 1.0));
+
+  vec3 ro0 = nearBase.xyz / nearBase.w;
+  vec3 far0 = farBase.xyz / farBase.w;
+  vec3 rd0 = normalize(far0 - ro0);
+
+  vec4 nX = nearBase + dVoxDx; nX /= nX.w;
+  vec4 fX = farBase  + dVoxDx; fX /= fX.w;
+  vec3 rdX = normalize(fX.xyz - nX.xyz);
+  vec4 nY = nearBase + dVoxDy; nY /= nY.w;
+  vec4 fY = farBase  + dVoxDy; fY /= fY.w;
+  vec3 rdY = normalize(fY.xyz - nY.xyz);
+
+  float tEst = max(1.0, dot(uVolSize * 0.5 - ro0, rd0));
+  float pxVoxEst = max(
+    length((nX.xyz + rdX * tEst) - (ro0 + rd0 * tEst)),
+    length((nY.xyz + rdY * tEst) - (ro0 + rd0 * tEst))
+  );
+
+  float hits = 0.0;
+  float minT = 1e20;
+  float maxT = -1.0;
+  vec3 bestVoxHit = vec3(0.0);
+  vec3 farHp = vec3(0.0);
+
+  float t0 = 1e20;
+  vec3 hp0 = vec3(0.0);
+  float minD0 = 1e9;
+  bool nearMiss0 = false;
+  vec3 nLoc0 = vec3(0.0, 0.0, 1.0);
+  bool hasNLoc0 = false;
+  float pxBest = pxVoxEst;
+  bool usedFastCenter = false;
+  bool needSub = false;
+
+  bool hit0 = traceSdfRay(
+    ro0, rd0, sdfBMin, sdfBMax, sdfStepMul, pxVoxEst * 2.1 + 0.55,
+    t0, hp0, minD0, nearMiss0
+  );
+
+  if (hit0) {
+    if (spp <= 1) {
+      hits = 1.0;
+      minT = t0;
+      bestVoxHit = hp0;
+      usedFastCenter = true;
+    } else {
+      vec3 dxAtT = (nX.xyz + rdX * t0) - hp0;
+      vec3 dyAtT = (nY.xyz + rdY * t0) - hp0;
+      pxBest = max(length(dxAtT), length(dyAtT));
+      nLoc0 = computeSdfNormal(hp0);
+      hasNLoc0 = true;
+      needSub = nearMiss0;
+      float ndr = dot(rd0, nLoc0);
+      if (abs(ndr) < 0.36) {
+        needSub = true;
+      } else if (!needSub) {
+        vec3 tStepX = (dxAtT - rd0 * (dot(dxAtT, nLoc0) / ndr)) * 0.62;
+        vec3 tStepY = (dyAtT - rd0 * (dot(dyAtT, nLoc0) / ndr)) * 0.62;
+        float edgeLim = pxBest * 0.14 + 0.08;
+        if (
+          abs(sampleSdf(hp0 + tStepX)) > edgeLim ||
+          abs(sampleSdf(hp0 - tStepX)) > edgeLim ||
+          abs(sampleSdf(hp0 + tStepY)) > edgeLim ||
+          abs(sampleSdf(hp0 - tStepY)) > edgeLim
+        ) {
+          needSub = true;
+        }
+      }
+      if (!needSub) {
+        hits = float(spp);
+        minT = t0;
+        bestVoxHit = hp0;
+        usedFastCenter = true;
+      }
+    }
+  } else if (spp > 1 && minD0 < pxVoxEst * 2.2 + 0.65) {
+    needSub = true;
+  }
+
+  if (needSub) {
+    for (int s = 0; s < spp; s++) {
+      vec2 off = getRgssOffset(s, spp);
+      vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
+      vec4 nearV = nearBase + delta; nearV /= nearV.w;
+      vec4 farV  = farBase  + delta; farV  /= farV.w;
+      vec3 rRo = nearV.xyz;
+      vec3 rRd = normalize(farV.xyz - rRo);
+      float rt; vec3 rhp; float rMinD; bool rNear;
+      if (traceSdfRay(rRo, rRd, sdfBMin, sdfBMax, sdfStepMul, 0.0, rt, rhp, rMinD, rNear)) {
+        hits += 1.0;
+        if (rt < minT) {
+          minT = rt;
+          bestVoxHit = rhp;
+        }
+        if (rt > maxT) {
+          maxT = rt;
+          farHp = rhp;
+        }
+      }
+    }
+  }
+
+  if (hits < 0.5) discard;
+
+  vec3 viewDirW = computeViewDirW(baseNdc);
+  if (!usedFastCenter) {
+    vec3 dxBest = (nX.xyz + rdX * minT) - bestVoxHit;
+    vec3 dyBest = (nY.xyz + rdY * minT) - bestVoxHit;
+    pxBest = max(length(dxBest), length(dyBest));
+  }
+  bool doFar = (!usedFastCenter && spp > 1 && hits > 1.5 && (maxT - minT) > pxBest * 2.5);
+
+  vec3 cNear = vec3(0.0); vec3 wNear = vec3(0.0, 1.0, 0.0); float eNear = 0.0;
+  vec3 cFar = vec3(0.0);  vec3 wFar = vec3(0.0, 1.0, 0.0);  float eFar = 0.0;
+
+  for (int sp = 0; sp < 2; sp++) {
+    if (sp == 1 && !doFar) break;
+    vec3 shHp = (sp == 0) ? bestVoxHit : farHp;
+    vec3 shN = (sp == 0 && hasNLoc0 && length(bestVoxHit - hp0) < 0.05)
+      ? nLoc0
+      : computeSdfNormal(shHp);
+    vec3 shLin; vec3 shWN; float shEm;
+    shadeSmoothSdfHit(
+      shHp, shN, pxBest, baseNdc, viewDirW, normalMat, sunLocal,
+      doSelfShadow, emisBoost, instTintLin, treadShade,
+      shLin, shWN, shEm
+    );
+    if (sp == 0) {
+      cNear = shLin; wNear = shWN; eNear = shEm;
+    } else {
+      cFar = shLin; wFar = shWN; eFar = shEm;
+    }
+  }
+
+  vec3 avgLin;
+  vec3 avgN;
+  float avgEm;
+  if (doFar) {
+    float fgW = (hit0 && abs(t0 - minT) < abs(t0 - maxT)) ? 0.62 : 0.38;
+    avgLin = mix(cFar, cNear, fgW);
+    avgN = normalize(mix(wFar, wNear, fgW));
+    avgEm = mix(eFar, eNear, fgW);
+  } else {
+    avgLin = cNear;
+    avgN = wNear;
+    avgEm = eNear;
+  }
+
+  float cov = (hits / float(spp)) * instAlpha;
+  float worldDist = minT * voxWorldScale;
+
+  vec4 bvh = vec4(bestVoxHit, 1.0);
+  float bestNdcZ = dot(vVoxToClipZ, bvh) / dot(vVoxToClipW, bvh);
+  float fragDepth = clamp(bestNdcZ * 0.5 + 0.5, 0.0, 0.99997);
+
+  // Focus cutout translucency / art-pixel Bayer 4x4 dissolve (0 cost when vCutoutMask == 0!)
+${ENTITY_FOCUS_CUTOUT_GLSL}
+  bool arcade = (uStyle == 0 || uStyle == 3);
+  bool miniDay = (uStyle == 4);
+  float sunsetW = max(0.0, 1.0 - abs(uTimeOfDay - 0.5) * 2.4);
+  float nightW = max(0.0, (uTimeOfDay - 0.48) / 0.52);
+  vec3 dayHor = miniDay ? vec3(0.89, 0.89, 0.88) : (arcade ? vec3(0.66, 0.86, 0.99) : vec3(0.76, 0.89, 0.98));
+  vec3 horCol = mix(mix(dayHor, vec3(0.99, 0.56, 0.34), sunsetW), vec3(0.08, 0.13, 0.26), nightW);
+  float fogStart = arcade || miniDay ? 115.0 : 45.0;
+  float fogT = uFogDensity <= 0.001
+    ? 0.0
+    : clamp(1.0 - exp(-pow(max(0.0, worldDist - fogStart) * (arcade ? 0.0040 : 0.0046) * uFogDensity, 1.6)), 0.0, 0.92);
+  vec3 finalSrgb = mix(linToSrgb(avgLin), horCol, fogT * (1.0 - avgEm * 0.7));
+  if (hitFlash > 0.001) {
+    finalSrgb = mix(finalSrgb, vec3(1.0), hitFlash);
+  }
+
+  if (uDebugOverlay == 1) finalSrgb = avgN * 0.5 + 0.5;
+  else if (uDebugOverlay == 2) finalSrgb = vec3(clamp(1.0 - worldDist / 220.0, 0.0, 1.0));
+  else if (uDebugOverlay == 3) finalSrgb = vec3(fract(objIdNorm * 7.3), fract(objIdNorm * 13.7), fract(objIdNorm * 23.1));
+
+  gl_FragDepth = fragDepth;
+
+  if (uDebugOverlay == 4) {
+    outColor = vec4(uOverdrawUnit, 0.0, 0.0, 1.0);
+    outAux = vec4(0.0);
+    return;
+  }
+
+  outColor = vec4(finalSrgb, cov);
+  float bloomSignal = clamp((avgEm - 0.34) * 1.52, 0.0, 1.0);
+  outAux = vec4((outlineOn && !inCutoutRim) ? objIdNorm : 0.0, bloomSignal, 0.0, cov);
+}`;
+}
+
+export function buildEntityObbFs(variant: EntityShaderVariant): string {
+  if (variant === "sdf") return buildSdfEntityFs();
+  return buildVoxelEntityFs(variant === "voxelBent");
+}
+
+export const ENTITY_OBB_FS: string = buildEntityObbFs("voxel");
 
 export const SHADOW_OBB_VS = `#version 300 es
 precision highp float;
@@ -1817,21 +2083,20 @@ void main() {
   vShadowMode = (packedBits >> 4) & 3;
 }`;
 
-export const SHADOW_OBB_FS = `#version 300 es
+export function buildShadowObbFs(variant: EntityShaderVariant): string {
+  if (variant === "sdf") {
+    return `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler3D;
 
-uniform sampler3D uAlbedoTex;
 uniform sampler3D uSdfTex;
 uniform vec2 uResolution;
 uniform vec3 uVolSize;
 uniform ivec3 uAtlasOrigin;
 uniform vec3 uAtlasSize;
-uniform int uHasOccMips;
 uniform float uSdfRange;
 uniform float uSdfIsFloat;
-uniform float uStyleDial;
 
 flat in vec4 vVoxToClipZ;
 flat in vec4 vVoxToClipW;
@@ -1860,48 +2125,147 @@ float sampleShadowSdf(vec3 p) {
   vec3 bMax = vec3(uVolSize.x, uVolSize.y, vSliceBend.y);
   vec3 dBoxV = max(bMin - q, q - bMax);
   float dBox = max(max(dBoxV.x, dBoxV.y), dBoxV.z);
-  float raw = texture(uSdfTex, volToAtlasUv(q)).r;
+  float raw = textureLod(uSdfTex, volToAtlasUv(q), 0.0).r;
   float d = (uSdfIsFloat > 0.5) ? raw : (raw - 128.0 / 255.0) * (255.0 / 127.0) * uSdfRange;
   return max(d, dBox);
 }
 
-bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
-  outHitPos = vec3(0.0);
+void main() {
+  vec2 ndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+  vec4 xyBase = vClipCol0 * ndc.x + vClipCol1 * ndc.y + vClipCol3;
+  vec4 nearV = xyBase - vClipCol2; nearV /= nearV.w;
+  vec4 farV  = xyBase + vClipCol2; farV  /= farV.w;
+  vec3 roV = nearV.xyz;
+  vec3 rdV = normalize(farV.xyz - roV);
+
+  vec3 invD = 1.0 / mix(rdV, vec3(1e-6), lessThan(abs(rdV), vec3(1e-6)));
+  vec2 bend = vSliceBend.zw;
+  vec3 bMin = vec3(min(vec2(0.0), bend) - 0.35, vSliceBend.x - 0.25);
+  vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend) + 0.35, vSliceBend.y + 0.25);
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
+  float tEnter = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
+  float tExit = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+  if (tExit <= tEnter + 1e-4) discard;
+
+  float stepMul = 0.78 / (1.0 + length(bend) * 2.0 / max(uVolSize.z, 1.0));
+  float s = tEnter;
+  vec3 hitPos = vec3(0.0);
+  bool hit = false;
+  for (int i = 0; i < 64; i++) {
+    float d = sampleShadowSdf(roV + rdV * s);
+    if (d <= 0.025) {
+      hitPos = roV + rdV * s;
+      hit = true;
+      break;
+    }
+    s += max(d * stepMul, 0.14);
+    if (s > tExit) break;
+  }
+
+  if (!hit) discard;
+  vec4 bvh = vec4(hitPos, 1.0);
+  float ndcZ = dot(vVoxToClipZ, bvh) / dot(vVoxToClipW, bvh);
+  gl_FragDepth = clamp(ndcZ * 0.5 + 0.5, 0.0, 0.99997);
+}`;
+  }
+
+  if (variant === "voxelBent") {
+    return `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+
+uniform sampler3D uAlbedoTex;
+uniform vec2 uResolution;
+uniform vec3 uVolSize;
+uniform ivec3 uAtlasOrigin;
+uniform int uHasOccMips;
+
+flat in vec4 vVoxToClipZ;
+flat in vec4 vVoxToClipW;
+flat in vec4 vClipCol0;
+flat in vec4 vClipCol1;
+flat in vec4 vClipCol2;
+flat in vec4 vClipCol3;
+flat in vec4 vSliceBend;
+flat in int vShadowMode;
+
+vec3 unbendPos(vec3 p) {
+  vec2 b = vSliceBend.zw;
+  if (dot(b, b) <= 1e-5) return p;
+  float zn = clamp(p.z / max(uVolSize.z, 1.0), 0.0, 1.0);
+  return vec3(p.xy - b * (zn * zn), p.z);
+}
+
+void main() {
+  vec2 ndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+  vec4 xyBase = vClipCol0 * ndc.x + vClipCol1 * ndc.y + vClipCol3;
+  vec4 nearV = xyBase - vClipCol2; nearV /= nearV.w;
+  vec4 farV  = xyBase + vClipCol2; farV  /= farV.w;
+  vec3 roV = nearV.xyz;
+  vec3 rdV = normalize(farV.xyz - roV);
+
   vec3 invD = vec3(
-    abs(rdVox.x) > 1e-6 ? 1.0 / rdVox.x : 1e20,
-    abs(rdVox.y) > 1e-6 ? 1.0 / rdVox.y : 1e20,
-    abs(rdVox.z) > 1e-6 ? 1.0 / rdVox.z : 1e20
+    abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
+    abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
+    abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
   );
   vec2 bend = vSliceBend.zw;
   bool hasBend = dot(bend, bend) > 1e-5;
   vec3 bMin = vec3(min(vec2(0.0), bend), vSliceBend.x);
   vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend), vSliceBend.y);
-  if (bMax.z <= bMin.z + 1e-4) return false;
-  vec3 t0 = (bMin - roVox) * invD;
-  vec3 t1 = (bMax - roVox) * invD;
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
   float tEnter = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
   float tExit = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-  if (tExit <= tEnter + 1e-4) return false;
+  if (tExit <= tEnter + 1e-4) discard;
 
   ivec3 volI = ivec3(uVolSize);
   ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
   ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
   ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;
 
-  if (hasBend) {
-    int K = clamp(int(ceil(sqrt(2.0 * length(bend)))), 2, 6);
-    float invK = 1.0 / float(K);
-    vec3 ubMin = vec3(0.0, 0.0, bMin.z);
-    vec3 ubMax = vec3(uVolSize.x, uVolSize.y, bMax.z);
-    for (int seg = 0; seg < 6; seg++) {
+  int K = hasBend ? clamp(int(ceil(sqrt(2.0 * length(bend)))), 2, 6) : 1;
+  float invK = 1.0 / float(K);
+  int maxChordSteps = hasBend ? 128 : 384;
+  vec3 ubMin = vec3(0.0, 0.0, bMin.z);
+  vec3 ubMax = vec3(uVolSize.x, uVolSize.y, bMax.z);
+
+  int seg = 0;
+  bool chordActive = false;
+  int chordSteps = 0;
+  float tA = 0.0;
+  float tB = 0.0;
+  vec3 dq = vec3(0.0, 0.0, 1.0);
+  vec3 invDq = vec3(1e20);
+  vec3 pos = vec3(0.0);
+  float ue = 0.0;
+  float uCur = 0.0;
+  float uSpan = 0.0;
+  ivec3 cell = ivec3(0);
+  ivec3 stepDir = ivec3(0);
+  vec3 uDelta = vec3(0.0);
+  vec3 uMax = vec3(1e20);
+  ivec3 lastOccMacro = ivec3(-1);
+
+  vec3 hitPos = vec3(0.0);
+  bool hit = false;
+
+  for (int iter = 0; iter < 512; iter++) {
+    if (!chordActive) {
       if (seg >= K) break;
-      float tA = mix(tEnter, tExit, float(seg) * invK);
-      float tB = mix(tEnter, tExit, float(seg + 1) * invK);
-      vec3 q0 = unbendPos(roVox + rdVox * tA);
-      vec3 q1 = unbendPos(roVox + rdVox * tB);
-      vec3 dq = q1 - q0;
+      int curSeg = seg;
+      seg++;
+      tA = mix(tEnter, tExit, float(curSeg) * invK);
+      tB = mix(tEnter, tExit, float(curSeg + 1) * invK);
+      vec3 q0 = unbendPos(roV + rdV * tA);
+      vec3 q1 = unbendPos(roV + rdV * tB);
+      dq = q1 - q0;
       if (dot(dq, dq) < 1e-10) continue;
-      vec3 invDq = vec3(
+      invDq = vec3(
         abs(dq.x) > 1e-6 ? 1.0 / dq.x : 1e20,
         abs(dq.y) > 1e-6 ? 1.0 / dq.y : 1e20,
         abs(dq.z) > 1e-6 ? 1.0 / dq.z : 1e20
@@ -1911,42 +2275,164 @@ bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
       float uEnter = max(max(min(u0.x, u1.x), min(u0.y, u1.y)), max(min(u0.z, u1.z), 0.0));
       float uExit = min(min(max(u0.x, u1.x), max(u0.y, u1.y)), min(max(u0.z, u1.z), 1.0));
       if (uExit <= uEnter + 1e-5) continue;
-      float ue = uEnter + 1e-5;
-      vec3 pos = q0 + dq * ue;
-      ivec3 cell = clamp(ivec3(floor(pos)), cMin, cMax);
-      ivec3 stepDir = ivec3(
+      ue = uEnter + 1e-5;
+      pos = q0 + dq * ue;
+      cell = clamp(ivec3(floor(pos)), cMin, cMax);
+      stepDir = ivec3(
         abs(dq.x) > 1e-6 ? (dq.x > 0.0 ? 1 : -1) : 0,
         abs(dq.y) > 1e-6 ? (dq.y > 0.0 ? 1 : -1) : 0,
         abs(dq.z) > 1e-6 ? (dq.z > 0.0 ? 1 : -1) : 0
       );
-      vec3 uDelta = abs(invDq);
-      vec3 uMax = (vec3(cell) + max(vec3(stepDir), vec3(0.0)) - pos) * invDq;
+      uDelta = abs(invDq);
+      uMax = (vec3(cell) + max(vec3(stepDir), vec3(0.0)) - pos) * invDq;
       if (stepDir.x == 0) uMax.x = 1e20;
       if (stepDir.y == 0) uMax.y = 1e20;
       if (stepDir.z == 0) uMax.z = 1e20;
-      float uCur = 0.0;
-      float uSpan = uExit - ue;
-      for (int i = 0; i < 128; i++) {
-        if (texelFetch(uAlbedoTex, cell + uAtlasOrigin, 0).a >= 0.5) {
-          outHitPos = roVox + rdVox * mix(tA, tB, clamp(ue + uCur, 0.0, 1.0));
-          return true;
+      uCur = 0.0;
+      uSpan = uExit - ue;
+      lastOccMacro = ivec3(-1);
+      chordSteps = 0;
+      chordActive = true;
+    }
+
+    if (uHasOccMips > 0) {
+      ivec3 macro = min(cell >> 2, mip2Max);
+      if (macro != lastOccMacro) {
+        if (texelFetch(uAlbedoTex, macro, 2).a < 0.5) {
+          ivec3 mb0 = macro << 2;
+          ivec3 mb1 = ivec3(
+            macro.x == mip2Max.x ? volI.x : (macro.x + 1) << 2,
+            macro.y == mip2Max.y ? volI.y : (macro.y + 1) << 2,
+            macro.z == mip2Max.z ? volI.z : (macro.z + 1) << 2
+          );
+          vec3 mExitB = vec3(
+            stepDir.x > 0 ? float(mb1.x) : float(mb0.x),
+            stepDir.y > 0 ? float(mb1.y) : float(mb0.y),
+            stepDir.z > 0 ? float(mb1.z) : float(mb0.z)
+          );
+          vec3 uMacro = (mExitB - pos) * invDq;
+          if (stepDir.x == 0) uMacro.x = 1e20;
+          if (stepDir.y == 0) uMacro.y = 1e20;
+          if (stepDir.z == 0) uMacro.z = 1e20;
+          float uSkip;
+          if (uMacro.x <= uMacro.y && uMacro.x <= uMacro.z) {
+            uSkip = uMacro.x;
+            vec3 np = pos + dq * uSkip;
+            cell = ivec3(
+              stepDir.x > 0 ? mb1.x : mb0.x - 1,
+              clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
+              clamp(int(floor(np.z)), max(mb0.z, cMin.z), min(mb1.z - 1, cMax.z))
+            );
+          } else if (uMacro.y <= uMacro.z) {
+            uSkip = uMacro.y;
+            vec3 np = pos + dq * uSkip;
+            cell = ivec3(
+              clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
+              stepDir.y > 0 ? mb1.y : mb0.y - 1,
+              clamp(int(floor(np.z)), max(mb0.z, cMin.z), min(mb1.z - 1, cMax.z))
+            );
+          } else {
+            uSkip = uMacro.z;
+            vec3 np = pos + dq * uSkip;
+            cell = ivec3(
+              clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
+              clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
+              stepDir.z > 0 ? mb1.z : mb0.z - 1
+            );
+          }
+          chordSteps++;
+          uCur = max(uCur, uSkip);
+          if (chordSteps >= maxChordSteps || uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
+            chordActive = false;
+            if (seg >= K) break;
+          } else {
+            uMax = (vec3(cell) + max(vec3(stepDir), vec3(0.0)) - pos) * invDq;
+            if (stepDir.x == 0) uMax.x = 1e20;
+            if (stepDir.y == 0) uMax.y = 1e20;
+            if (stepDir.z == 0) uMax.z = 1e20;
+          }
+          continue;
         }
-        if (uMax.x <= uMax.y && uMax.x <= uMax.z) { uCur = uMax.x; cell.x += stepDir.x; uMax.x += uDelta.x; }
-        else if (uMax.y <= uMax.z) { uCur = uMax.y; cell.y += stepDir.y; uMax.y += uDelta.y; }
-        else { uCur = uMax.z; cell.z += stepDir.z; uMax.z += uDelta.z; }
-        if (uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) break;
+        lastOccMacro = macro;
       }
     }
-    return false;
+
+    if (texelFetch(uAlbedoTex, cell + uAtlasOrigin, 0).a >= 0.5) {
+      hitPos = roV + rdV * mix(tA, tB, clamp(ue + uCur, 0.0, 1.0));
+      hit = true;
+      break;
+    }
+    if (uMax.x <= uMax.y && uMax.x <= uMax.z) { uCur = uMax.x; cell.x += stepDir.x; uMax.x += uDelta.x; }
+    else if (uMax.y <= uMax.z) { uCur = uMax.y; cell.y += stepDir.y; uMax.y += uDelta.y; }
+    else { uCur = uMax.z; cell.z += stepDir.z; uMax.z += uDelta.z; }
+    chordSteps++;
+    if (chordSteps >= maxChordSteps || uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
+      chordActive = false;
+      if (seg >= K) break;
+    }
   }
 
+  if (!hit) discard;
+  vec4 bvh = vec4(hitPos, 1.0);
+  float ndcZ = dot(vVoxToClipZ, bvh) / dot(vVoxToClipW, bvh);
+  gl_FragDepth = clamp(ndcZ * 0.5 + 0.5, 0.0, 0.99997);
+}`;
+  }
+
+  return `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+
+uniform sampler3D uAlbedoTex;
+uniform vec2 uResolution;
+uniform vec3 uVolSize;
+uniform ivec3 uAtlasOrigin;
+uniform int uHasOccMips;
+
+flat in vec4 vVoxToClipZ;
+flat in vec4 vVoxToClipW;
+flat in vec4 vClipCol0;
+flat in vec4 vClipCol1;
+flat in vec4 vClipCol2;
+flat in vec4 vClipCol3;
+flat in vec4 vSliceBend;
+flat in int vShadowMode;
+
+void main() {
+  vec2 ndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
+  vec4 xyBase = vClipCol0 * ndc.x + vClipCol1 * ndc.y + vClipCol3;
+  vec4 nearV = xyBase - vClipCol2; nearV /= nearV.w;
+  vec4 farV  = xyBase + vClipCol2; farV  /= farV.w;
+  vec3 roV = nearV.xyz;
+  vec3 rdV = normalize(farV.xyz - roV);
+
+  vec3 invD = vec3(
+    abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
+    abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
+    abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
+  );
+  vec3 bMin = vec3(0.0, 0.0, vSliceBend.x);
+  vec3 bMax = vec3(uVolSize.xy, vSliceBend.y);
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
+  float tEnter = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
+  float tExit = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+  if (tExit <= tEnter + 1e-4) discard;
+
+  ivec3 volI = ivec3(uVolSize);
+  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
+  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
+  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;
+
   float te = tEnter + 1e-4;
-  vec3 pos = roVox + rdVox * te;
+  vec3 pos = roV + rdV * te;
   ivec3 cell = clamp(ivec3(floor(pos)), cMin, cMax);
   ivec3 stepDir = ivec3(
-    abs(rdVox.x) > 1e-6 ? (rdVox.x > 0.0 ? 1 : -1) : 0,
-    abs(rdVox.y) > 1e-6 ? (rdVox.y > 0.0 ? 1 : -1) : 0,
-    abs(rdVox.z) > 1e-6 ? (rdVox.z > 0.0 ? 1 : -1) : 0
+    abs(rdV.x) > 1e-6 ? (rdV.x > 0.0 ? 1 : -1) : 0,
+    abs(rdV.y) > 1e-6 ? (rdV.y > 0.0 ? 1 : -1) : 0,
+    abs(rdV.z) > 1e-6 ? (rdV.z > 0.0 ? 1 : -1) : 0
   );
   vec3 tDelta = abs(invD);
   vec3 tMax = (vec3(cell) + max(vec3(stepDir), vec3(0.0)) - pos) * invD;
@@ -1956,6 +2442,9 @@ bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
 
   float tCur = 0.0;
   ivec3 lastOccMacro = ivec3(-1);
+  vec3 hitPos = vec3(0.0);
+  bool hit = false;
+
   for (int i = 0; i < 384; i++) {
     if (uHasOccMips > 0) {
       ivec3 macro = min(cell >> 2, mip2Max);
@@ -1979,7 +2468,7 @@ bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
           float tSkip;
           if (tMacro.x <= tMacro.y && tMacro.x <= tMacro.z) {
             tSkip = tMacro.x;
-            vec3 np = pos + rdVox * tSkip;
+            vec3 np = pos + rdV * tSkip;
             cell = ivec3(
               stepDir.x > 0 ? mb1.x : mb0.x - 1,
               clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
@@ -1987,7 +2476,7 @@ bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
             );
           } else if (tMacro.y <= tMacro.z) {
             tSkip = tMacro.y;
-            vec3 np = pos + rdVox * tSkip;
+            vec3 np = pos + rdV * tSkip;
             cell = ivec3(
               clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
               stepDir.y > 0 ? mb1.y : mb0.y - 1,
@@ -1995,7 +2484,7 @@ bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
             );
           } else {
             tSkip = tMacro.z;
-            vec3 np = pos + rdVox * tSkip;
+            vec3 np = pos + rdV * tSkip;
             cell = ivec3(
               clamp(int(floor(np.x)), max(mb0.x, cMin.x), min(mb1.x - 1, cMax.x)),
               clamp(int(floor(np.y)), max(mb0.y, cMin.y), min(mb1.y - 1, cMax.y)),
@@ -2014,52 +2503,14 @@ bool traceShadowDda(vec3 roVox, vec3 rdVox, out vec3 outHitPos) {
       }
     }
     if (texelFetch(uAlbedoTex, cell + uAtlasOrigin, 0).a >= 0.5) {
-      outHitPos = pos + rdVox * tCur;
-      return true;
+      hitPos = pos + rdV * tCur;
+      hit = true;
+      break;
     }
     if (tMax.x <= tMax.y && tMax.x <= tMax.z) { tCur = tMax.x; cell.x += stepDir.x; tMax.x += tDelta.x; }
     else if (tMax.y <= tMax.z) { tCur = tMax.y; cell.y += stepDir.y; tMax.y += tDelta.y; }
     else { tCur = tMax.z; cell.z += stepDir.z; tMax.z += tDelta.z; }
     if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) break;
-  }
-  return false;
-}
-
-void main() {
-  vec2 ndc = (gl_FragCoord.xy / uResolution) * 2.0 - 1.0;
-  vec4 xyBase = vClipCol0 * ndc.x + vClipCol1 * ndc.y + vClipCol3;
-  vec4 nearV = xyBase - vClipCol2; nearV /= nearV.w;
-  vec4 farV  = xyBase + vClipCol2; farV  /= farV.w;
-  vec3 roV = nearV.xyz;
-  vec3 rdV = normalize(farV.xyz - roV);
-
-  vec3 hitPos = vec3(0.0);
-  bool hit = false;
-  if (vShadowMode == 2 && uStyleDial < 0.88) {
-    vec3 invD = 1.0 / mix(rdV, vec3(1e-6), lessThan(abs(rdV), vec3(1e-6)));
-    vec2 bend = vSliceBend.zw;
-    vec3 bMin = vec3(min(vec2(0.0), bend) - 0.35, vSliceBend.x - 0.25);
-    vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend) + 0.35, vSliceBend.y + 0.25);
-    vec3 t0 = (bMin - roV) * invD;
-    vec3 t1 = (bMax - roV) * invD;
-    float tEnter = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
-    float tExit = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
-    if (tExit > tEnter + 1e-4) {
-      float stepMul = 0.78 / (1.0 + length(bend) * 2.0 / max(uVolSize.z, 1.0));
-      float s = tEnter;
-      for (int i = 0; i < 64; i++) {
-        float d = sampleShadowSdf(roV + rdV * s);
-        if (d <= 0.025) {
-          hitPos = roV + rdV * s;
-          hit = true;
-          break;
-        }
-        s += max(d * stepMul, 0.14);
-        if (s > tExit) break;
-      }
-    }
-  } else {
-    hit = traceShadowDda(roV, rdV, hitPos);
   }
 
   if (!hit) discard;
@@ -2067,6 +2518,9 @@ void main() {
   float ndcZ = dot(vVoxToClipZ, bvh) / dot(vVoxToClipW, bvh);
   gl_FragDepth = clamp(ndcZ * 0.5 + 0.5, 0.0, 0.99997);
 }`;
+}
+
+export const SHADOW_OBB_FS: string = buildShadowObbFs("voxel");
 
 export const RIBBON_VS = `#version 300 es
 layout(location = 0) in vec3 aPos;
@@ -2436,18 +2890,18 @@ void main() {
         vec3 refDir = reflect(rayDir, reflN);
         vec3 reflCol = vec3(0.0);
         float reflHit = 0.0;
-        const float steps[6] = float[6](0.9, 2.0, 3.6, 5.8, 8.8, 12.8);
         for (int si = 0; si < 6; si++) {
-          vec3 probe = worldPos + refDir * steps[si];
+          float sDist = si == 0 ? 0.9 : si == 1 ? 2.0 : si == 2 ? 3.6 : si == 3 ? 5.8 : si == 4 ? 8.8 : 12.8;
+          vec3 probe = worldPos + refDir * sDist;
           vec4 pc = uViewProj * vec4(probe, 1.0);
           if (pc.w <= 1e-4) continue;
           vec3 pNdc = pc.xyz / pc.w;
           vec2 pUv = pNdc.xy * 0.5 + 0.5;
           float pD = pNdc.z * 0.5 + 0.5;
           if (pUv.x < 0.01 || pUv.x > 0.99 || pUv.y < 0.01 || pUv.y > 0.99 || pD <= 0.0 || pD >= 1.0) continue;
-          float sceneD = texture(uDepthTex, pUv).r;
+          float sceneD = textureLod(uDepthTex, pUv, 0.0).r;
           if (sceneD < 0.9999 && pD >= sceneD - 0.002 && pD < sceneD + 0.05) {
-            reflCol = srgbToLin(texture(uColorTex, pUv).rgb);
+            reflCol = srgbToLin(textureLod(uColorTex, pUv, 0.0).rgb);
             reflHit = 1.0 - float(si) * 0.12;
             break;
           }
@@ -2523,17 +2977,12 @@ void main() {
       float th = 0.5;
       if (ditherMode == 1) {
         ivec2 b2 = cell & 1;
-        const float m2[4] = float[4](0.0 / 4.0, 2.0 / 4.0, 3.0 / 4.0, 1.0 / 4.0);
-        th = m2[b2.y * 2 + b2.x];
+        th = float((((b2.x ^ b2.y) & 1) << 1) | (b2.y & 1)) * 0.25;
       } else if (ditherMode == 2) {
         ivec2 b4 = cell & 3;
-        const float m4[16] = float[16](
-           0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
-          12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
-           3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
-          15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
-        );
-        th = m4[b4.y * 4 + b4.x];
+        int b0 = (((b4.x ^ b4.y) & 1) << 1) | (b4.y & 1);
+        int b1 = ((((b4.x >> 1) ^ (b4.y >> 1)) & 1) << 1) | ((b4.y >> 1) & 1);
+        th = float((b0 << 2) | b1) * 0.0625;
       } else {
         th = hash21c(vec2(cell));
       }
