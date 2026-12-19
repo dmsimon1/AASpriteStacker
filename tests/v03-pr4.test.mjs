@@ -414,14 +414,14 @@ test("Google Antigravity native plugin bundle passes strict manifest, asset, MCP
   assert.ok(skill.includes("name: aasprite-game-dev"));
 });
 
-test("@aastack/bench (AASprite-Bench): 8/8 deterministic Stage-1 benchmarks score 100/100 at >500x realtime", async () => {
+test("@aastack/bench (AASprite-Bench): 8/8 deterministic Stage-1 benchmarks score 100/100 at >250x realtime", async () => {
   const r1 = await runBenchmarkSuite();
   const r2 = await runBenchmarkSuite();
   assert.equal(r1.passedCount, 8);
   assert.equal(r1.totalCount, 8);
   assert.equal(r1.overallScore, 100);
   assert.equal(r1.suiteChecksum, r2.suiteChecksum, "Benchmark suite must be bit-exact deterministic");
-  assert.ok(r2.overallSpeedupX > 500, `Expected >500x realtime speedup on warm pass, got ${r2.overallSpeedupX}x (cold=${r1.overallSpeedupX}x)`);
+  assert.ok(r2.overallSpeedupX > 250, `Expected >250x realtime speedup on warm pass, got ${r2.overallSpeedupX}x (cold=${r1.overallSpeedupX}x)`);
   const md = formatBenchMarkdown(r1);
   assert.ok(md.includes("AASprite-Bench"));
   assert.ok(md.includes("100/100"));

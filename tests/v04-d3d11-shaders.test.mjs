@@ -101,8 +101,9 @@ test("Issue #21: backward-compatible exports and balanced GLSL ES 3.00 headers a
     const shFs = buildShadowObbFs(v);
     assert.ok(entFs.startsWith("#version 300 es\n"), `entity ${v} must start with #version 300 es`);
     assert.ok(shFs.startsWith("#version 300 es\n"), `shadow ${v} must start with #version 300 es`);
-    assert.equal(measureMaxForNestingDepth(entFs), 1, `entity ${v} must have zero nested for loops`);
-    assert.equal(measureMaxForNestingDepth(shFs), 1, `shadow ${v} must have zero nested for loops`);
+    assert.equal(measureMaxForNestingDepth(entFs), 1, `entity ${v} must have zero lexically nested for loops (eliminating depth-3 nests)`);
+    assert.equal(measureMaxForNestingDepth(shFs), 1, `shadow ${v} must have zero lexically nested for loops`);
+    assert.match(entFs, /for\s*\(\s*int\s+s\s*=\s*0\s*;\s*s\s*<\s*spp\s*;/, `entity ${v} must use dynamic-bound RGSS loop (prevents FXC 8x static unrolling)`);
   }
 
   assert.equal(measureMaxForNestingDepth(COMPOSITE_FS), 1, "COMPOSITE_FS must have zero nested for loops");
@@ -150,11 +151,11 @@ test("Issue #21: zero dynamic-indexed const lookup arrays (dcl_indexableTemp FXC
 test("Issue #21: traceLocalShadow moved strictly outside voxel/voxelBent RGSS loops", () => {
   for (const v of ["voxel", "voxelBent"]) {
     const src = buildEntityObbFs(v);
-    const loopBody = extractForLoopBody(src, /for\s*\(\s*int\s+iter\s*=\s*0\s*;/);
+    const loopBody = extractForLoopBody(src, /for\s*\(\s*int\s+s\s*=\s*0\s*;\s*s\s*<\s*spp\s*;/);
     assert.equal(
       loopBody.includes("traceLocalShadow("),
       false,
-      `entity ${v} must never call traceLocalShadow inside the RGSS+DDA loop`,
+      `entity ${v} must never call traceLocalShadow inside the RGSS loop`,
     );
     const postLoopIdx = stripComments(src).indexOf(loopBody) + loopBody.length;
     const postLoop = stripComments(src).slice(postLoopIdx);

@@ -1038,33 +1038,47 @@ layout(location = 1) out vec4 outAux;
 
 function buildVoxelEntityFs(isBent: boolean): string {
   const variant: EntityShaderVariant = isBent ? "voxelBent" : "voxel";
-  const loopBody = isBent
+  const traceHelper = isBent
     ? `
-  vec2 bend = vSliceBend.zw;
-  bool hasBend = dot(bend, bend) > 1e-5;
-  int K = hasBend ? clamp(int(ceil(sqrt(2.0 * length(bend)))), 2, 6) : 1;
-  float invK = 1.0 / float(K);
-  int maxChordSteps = hasBend ? 160 : 512;
-  vec3 bMin = vec3(min(vec2(0.0), bend), vSliceBend.x);
-  vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend), vSliceBend.y);
-  if (bMax.z <= bMin.z + 1e-4) discard;
-  vec3 ubMin = vec3(0.0, 0.0, bMin.z);
-  vec3 ubMax = vec3(uVolSize.x, uVolSize.y, bMax.z);
-  ivec3 volI = ivec3(uVolSize);
-  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
-  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
-  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;
+bool traceBentVoxelRay(
+  vec3 roV,
+  vec3 rdV,
+  vec2 bend,
+  bool hasBend,
+  int K,
+  float invK,
+  int maxChordSteps,
+  vec3 bMin,
+  vec3 bMax,
+  vec3 ubMin,
+  vec3 ubMax,
+  ivec3 volI,
+  ivec3 cMin,
+  ivec3 cMax,
+  ivec3 mip2Max,
+  out ivec3 outCell,
+  out vec3 outFaceN,
+  out vec3 outHitPos,
+  out float outT,
+  out vec3 outRgb,
+  out float outAlpha
+) {
+  vec3 invD = vec3(
+    abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
+    abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
+    abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
+  );
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
+  vec3 outerTmin = min(t0, t1);
+  vec3 outerTmax = max(t0, t1);
+  float tEnter = max(max(outerTmin.x, outerTmin.y), max(outerTmin.z, 0.0));
+  float tExit = min(min(outerTmax.x, outerTmax.y), outerTmax.z);
+  if (tExit <= tEnter + 1e-4) return false;
 
-  int sampleIdx = 0;
-  bool rayActive = false;
   bool chordActive = false;
   int seg = 0;
   int chordSteps = 0;
-  vec3 roV = vec3(0.0);
-  vec3 rdV = vec3(0.0, 0.0, 1.0);
-  float tEnter = 0.0;
-  float tExit = 0.0;
-  vec3 outerTmin = vec3(0.0);
   float tA = 0.0;
   float tB = 0.0;
   vec3 dq = vec3(0.0, 0.0, 1.0);
@@ -1080,39 +1094,9 @@ function buildVoxelEntityFs(isBent: boolean): string {
   vec3 faceN = vec3(0.0, 0.0, 1.0);
   ivec3 lastOccMacro = ivec3(-1);
 
-  for (int iter = 0; iter < 4152; iter++) {
-    if (!rayActive) {
-      if (sampleIdx >= spp) break;
-      vec2 off = getRgssOffset(sampleIdx, spp);
-      sampleIdx++;
-      vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
-      vec4 nearV = nearBase + delta; nearV /= nearV.w;
-      vec4 farV  = farBase  + delta; farV  /= farV.w;
-      roV = nearV.xyz;
-      rdV = normalize(farV.xyz - roV);
-      vec3 invD = vec3(
-        abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
-        abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
-        abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
-      );
-      vec3 t0 = (bMin - roV) * invD;
-      vec3 t1 = (bMax - roV) * invD;
-      outerTmin = min(t0, t1);
-      vec3 outerTmax = max(t0, t1);
-      tEnter = max(max(outerTmin.x, outerTmin.y), max(outerTmin.z, 0.0));
-      tExit = min(min(outerTmax.x, outerTmax.y), outerTmax.z);
-      if (tExit <= tEnter + 1e-4) continue;
-      seg = 0;
-      rayActive = true;
-      chordActive = false;
-    }
-
+  for (int iter = 0; iter < 518; iter++) {
     if (!chordActive) {
-      if (seg >= K) {
-        rayActive = false;
-        if (sampleIdx >= spp) break;
-        continue;
-      }
+      if (seg >= K) return false;
       int curSeg = seg;
       seg++;
       tA = mix(tEnter, tExit, float(curSeg) * invK);
@@ -1224,10 +1208,7 @@ function buildVoxelEntityFs(isBent: boolean): string {
           uCur = max(uCur, uSkip);
           if (chordSteps >= maxChordSteps || uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
             chordActive = false;
-            if (seg >= K) {
-              rayActive = false;
-              if (sampleIdx >= spp) break;
-            }
+            if (seg >= K) return false;
           } else {
             vec3 nb = vec3(cell) + max(vec3(stepDir), vec3(0.0));
             uMax = (nb - pos) * invDq;
@@ -1252,43 +1233,13 @@ function buildVoxelEntityFs(isBent: boolean): string {
         float dzSlope = 2.0 * zn / max(uVolSize.z, 1.0);
         hitFaceN = normalize(vec3(faceN.xy, faceN.z - dot(bend, faceN.xy) * dzSlope));
       }
-      bool sameCell = (cell == cCell && all(equal(hitFaceN, cFace)));
-      if (!sameCell) {
-        ivec3 atlasCell = cell + uAtlasOrigin;
-        vec2 emMat = texelFetch(uEmisTex, atlasCell, 0).rg;
-        cEmis = emMat.r;
-        int matId = int(floor(emMat.g * 255.0 + 0.5));
-        if (fastAlphaAo) {
-          cWorldN = normalize(normalMat * hitFaceN);
-          cAo = clamp((tex.a - 0.5) * 2.0, 0.0, 1.0);
-        } else {
-          vec4 na = texelFetch(uNormalTex, atlasCell, 0);
-          vec3 smoothN = normalize(na.xyz * 2.0 - 1.0);
-          vec3 nLoc = normalize(mix(hitFaceN, smoothN, uHasNormTex > 0.5 ? nBlend : 0.0));
-          cWorldN = normalize(normalMat * nLoc);
-          cAo = (uAoInAlpha > 0) ? clamp((tex.a - 0.5) * 2.0, 0.0, 1.0) : na.a;
-        }
-        cBaseLin = srgbToLin(tex.rgb) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
-        cEmis = evalBlinkEmissive(cEmis, matId, cBaseLin);
-        cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, 0.0, 1.0, isLegacy, emisBoost);
-        cCell = cell;
-        cFace = hitFaceN;
-      }
-      accLin += cShadedLin;
-      accNorm += cWorldN;
-      accEmis += cEmis;
-      accBaseLin += cBaseLin;
-      accAo += cAo;
-      hits += 1.0;
-      if (tHit < minT) {
-        minT = tHit;
-        bestVoxHit = hitPos;
-        bestFaceN = hitFaceN;
-      }
-      rayActive = false;
-      chordActive = false;
-      if (sampleIdx >= spp) break;
-      continue;
+      outCell = cell;
+      outFaceN = hitFaceN;
+      outHitPos = hitPos;
+      outT = tHit;
+      outRgb = tex.rgb;
+      outAlpha = tex.a;
+      return true;
     }
 
     if (uMax.x <= uMax.y && uMax.x <= uMax.z) {
@@ -1304,85 +1255,66 @@ function buildVoxelEntityFs(isBent: boolean): string {
     chordSteps++;
     if (chordSteps >= maxChordSteps || uCur > uSpan || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
       chordActive = false;
-      if (seg >= K) {
-        rayActive = false;
-        if (sampleIdx >= spp) break;
-      }
+      if (seg >= K) return false;
     }
   }
+  return false;
+}
 `
     : `
-  vec3 bMin = vec3(0.0, 0.0, vSliceBend.x);
-  vec3 bMax = vec3(uVolSize.xy, vSliceBend.y);
-  if (bMax.z <= bMin.z + 1e-4) discard;
-  ivec3 volI = ivec3(uVolSize);
-  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
-  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
-  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;
+bool traceVoxelRay(
+  vec3 roV,
+  vec3 rdV,
+  vec3 bMin,
+  vec3 bMax,
+  ivec3 volI,
+  ivec3 cMin,
+  ivec3 cMax,
+  ivec3 mip2Max,
+  out ivec3 outCell,
+  out vec3 outFaceN,
+  out vec3 outHitPos,
+  out float outT,
+  out vec3 outRgb,
+  out float outAlpha
+) {
+  vec3 invD = vec3(
+    abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
+    abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
+    abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
+  );
+  vec3 t0 = (bMin - roV) * invD;
+  vec3 t1 = (bMax - roV) * invD;
+  vec3 tmin = min(t0, t1);
+  vec3 tmax = max(t0, t1);
+  float tEnter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+  float tExit = min(min(tmax.x, tmax.y), tmax.z);
+  if (tExit <= tEnter + 1e-4) return false;
 
-  int sampleIdx = 0;
-  bool rayActive = false;
-  int raySteps = 0;
-  vec3 rdV = vec3(0.0, 0.0, 1.0);
-  vec3 invD = vec3(1e20);
-  vec3 pos = vec3(0.0);
-  float te = 0.0;
-  float tCur = 0.0;
-  ivec3 cell = ivec3(0);
-  ivec3 stepDir = ivec3(0);
-  vec3 tDelta = vec3(0.0);
-  vec3 tMax = vec3(1e20);
+  float te = tEnter + 1e-4;
+  vec3 pos = roV + rdV * te;
+  ivec3 cell = clamp(ivec3(floor(pos)), cMin, cMax);
+  ivec3 stepDir = ivec3(
+    abs(rdV.x) > 1e-6 ? (rdV.x > 0.0 ? 1 : -1) : 0,
+    abs(rdV.y) > 1e-6 ? (rdV.y > 0.0 ? 1 : -1) : 0,
+    abs(rdV.z) > 1e-6 ? (rdV.z > 0.0 ? 1 : -1) : 0
+  );
+  vec3 tDelta = abs(invD);
+  vec3 nextB = vec3(cell) + max(vec3(stepDir), vec3(0.0));
+  vec3 tMax = (nextB - pos) * invD;
+  if (stepDir.x == 0) tMax.x = 1e20;
+  if (stepDir.y == 0) tMax.y = 1e20;
+  if (stepDir.z == 0) tMax.z = 1e20;
+
   vec3 faceN = vec3(0.0, 0.0, 1.0);
+  if (tmin.x >= tmin.y && tmin.x >= tmin.z) faceN = vec3(-float(stepDir.x), 0.0, 0.0);
+  else if (tmin.y >= tmin.x && tmin.y >= tmin.z) faceN = vec3(0.0, -float(stepDir.y), 0.0);
+  else faceN = vec3(0.0, 0.0, -float(stepDir.z));
+
+  float tCur = 0.0;
   ivec3 lastOccMacro = ivec3(-1);
 
-  for (int iter = 0; iter < 4104; iter++) {
-    if (!rayActive) {
-      if (sampleIdx >= spp) break;
-      vec2 off = getRgssOffset(sampleIdx, spp);
-      sampleIdx++;
-      vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
-      vec4 nearV = nearBase + delta; nearV /= nearV.w;
-      vec4 farV  = farBase  + delta; farV  /= farV.w;
-      vec3 roV = nearV.xyz;
-      rdV = normalize(farV.xyz - roV);
-      invD = vec3(
-        abs(rdV.x) > 1e-6 ? 1.0 / rdV.x : 1e20,
-        abs(rdV.y) > 1e-6 ? 1.0 / rdV.y : 1e20,
-        abs(rdV.z) > 1e-6 ? 1.0 / rdV.z : 1e20
-      );
-      vec3 t0 = (bMin - roV) * invD;
-      vec3 t1 = (bMax - roV) * invD;
-      vec3 tmin = min(t0, t1);
-      vec3 tmax = max(t0, t1);
-      float tEnter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
-      float tExit = min(min(tmax.x, tmax.y), tmax.z);
-      if (tExit <= tEnter + 1e-4) continue;
-
-      te = tEnter + 1e-4;
-      pos = roV + rdV * te;
-      cell = clamp(ivec3(floor(pos)), cMin, cMax);
-      stepDir = ivec3(
-        abs(rdV.x) > 1e-6 ? (rdV.x > 0.0 ? 1 : -1) : 0,
-        abs(rdV.y) > 1e-6 ? (rdV.y > 0.0 ? 1 : -1) : 0,
-        abs(rdV.z) > 1e-6 ? (rdV.z > 0.0 ? 1 : -1) : 0
-      );
-      tDelta = abs(invD);
-      vec3 nextB = vec3(cell) + max(vec3(stepDir), vec3(0.0));
-      tMax = (nextB - pos) * invD;
-      if (stepDir.x == 0) tMax.x = 1e20;
-      if (stepDir.y == 0) tMax.y = 1e20;
-      if (stepDir.z == 0) tMax.z = 1e20;
-
-      if (tmin.x >= tmin.y && tmin.x >= tmin.z) faceN = vec3(-float(stepDir.x), 0.0, 0.0);
-      else if (tmin.y >= tmin.x && tmin.y >= tmin.z) faceN = vec3(0.0, -float(stepDir.y), 0.0);
-      else faceN = vec3(0.0, 0.0, -float(stepDir.z));
-
-      tCur = 0.0;
-      lastOccMacro = ivec3(-1);
-      raySteps = 0;
-      rayActive = true;
-    }
-
+  for (int i = 0; i < 512; i++) {
     if (uHasOccMips > 0) {
       ivec3 macro = min(cell >> 2, mip2Max);
       if (macro != lastOccMacro) {
@@ -1431,18 +1363,13 @@ function buildVoxelEntityFs(isBent: boolean): string {
               stepDir.z > 0 ? mb1.z : mb0.z - 1
             );
           }
-          raySteps++;
-          if (raySteps >= 512 || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
-            rayActive = false;
-            if (sampleIdx >= spp) break;
-          } else {
-            tCur = max(tCur, tSkip);
-            vec3 nb = vec3(cell) + max(vec3(stepDir), vec3(0.0));
-            tMax = (nb - pos) * invD;
-            if (stepDir.x == 0) tMax.x = 1e20;
-            if (stepDir.y == 0) tMax.y = 1e20;
-            if (stepDir.z == 0) tMax.z = 1e20;
-          }
+          if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) return false;
+          tCur = max(tCur, tSkip);
+          vec3 nb = vec3(cell) + max(vec3(stepDir), vec3(0.0));
+          tMax = (nb - pos) * invD;
+          if (stepDir.x == 0) tMax.x = 1e20;
+          if (stepDir.y == 0) tMax.y = 1e20;
+          if (stepDir.z == 0) tMax.z = 1e20;
           continue;
         }
         lastOccMacro = macro;
@@ -1451,44 +1378,13 @@ function buildVoxelEntityFs(isBent: boolean): string {
 
     vec4 tex = texelFetch(uAlbedoTex, cell + uAtlasOrigin, 0);
     if (tex.a >= 0.5) {
-      float tHit = te + tCur;
-      vec3 hitPos = pos + rdV * tCur;
-      bool sameCell = (cell == cCell && all(equal(faceN, cFace)));
-      if (!sameCell) {
-        ivec3 atlasCell = cell + uAtlasOrigin;
-        vec2 emMat = texelFetch(uEmisTex, atlasCell, 0).rg;
-        cEmis = emMat.r;
-        int matId = int(floor(emMat.g * 255.0 + 0.5));
-        if (fastAlphaAo) {
-          cWorldN = normalize(normalMat * faceN);
-          cAo = clamp((tex.a - 0.5) * 2.0, 0.0, 1.0);
-        } else {
-          vec4 na = texelFetch(uNormalTex, atlasCell, 0);
-          vec3 smoothN = normalize(na.xyz * 2.0 - 1.0);
-          vec3 nLoc = normalize(mix(faceN, smoothN, uHasNormTex > 0.5 ? nBlend : 0.0));
-          cWorldN = normalize(normalMat * nLoc);
-          cAo = (uAoInAlpha > 0) ? clamp((tex.a - 0.5) * 2.0, 0.0, 1.0) : na.a;
-        }
-        cBaseLin = srgbToLin(tex.rgb) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
-        cEmis = evalBlinkEmissive(cEmis, matId, cBaseLin);
-        cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, 0.0, 1.0, isLegacy, emisBoost);
-        cCell = cell;
-        cFace = faceN;
-      }
-      accLin += cShadedLin;
-      accNorm += cWorldN;
-      accEmis += cEmis;
-      accBaseLin += cBaseLin;
-      accAo += cAo;
-      hits += 1.0;
-      if (tHit < minT) {
-        minT = tHit;
-        bestVoxHit = hitPos;
-        bestFaceN = faceN;
-      }
-      rayActive = false;
-      if (sampleIdx >= spp) break;
-      continue;
+      outCell = cell;
+      outFaceN = faceN;
+      outHitPos = pos + rdV * tCur;
+      outT = te + tCur;
+      outRgb = tex.rgb;
+      outAlpha = tex.a;
+      return true;
     }
 
     if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
@@ -1501,10 +1397,99 @@ function buildVoxelEntityFs(isBent: boolean): string {
       tCur = tMax.z; cell.z += stepDir.z; tMax.z += tDelta.z;
       faceN = vec3(0.0, 0.0, -float(stepDir.z));
     }
-    raySteps++;
-    if (raySteps >= 512 || any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) {
-      rayActive = false;
-      if (sampleIdx >= spp) break;
+    if (any(lessThan(cell, cMin)) || any(greaterThan(cell, cMax))) return false;
+  }
+  return false;
+}
+`;
+
+  const boundsSetup = isBent
+    ? `
+  vec2 bend = vSliceBend.zw;
+  bool hasBend = dot(bend, bend) > 1e-5;
+  int K = hasBend ? clamp(int(ceil(sqrt(2.0 * length(bend)))), 2, 6) : 1;
+  float invK = 1.0 / float(K);
+  int maxChordSteps = hasBend ? 160 : 512;
+  vec3 bMin = vec3(min(vec2(0.0), bend), vSliceBend.x);
+  vec3 bMax = vec3(uVolSize.xy + max(vec2(0.0), bend), vSliceBend.y);
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  vec3 ubMin = vec3(0.0, 0.0, bMin.z);
+  vec3 ubMax = vec3(uVolSize.x, uVolSize.y, bMax.z);
+  ivec3 volI = ivec3(uVolSize);
+  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
+  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
+  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;`
+    : `
+  vec3 bMin = vec3(0.0, 0.0, vSliceBend.x);
+  vec3 bMax = vec3(uVolSize.xy, vSliceBend.y);
+  if (bMax.z <= bMin.z + 1e-4) discard;
+  ivec3 volI = ivec3(uVolSize);
+  ivec3 cMin = ivec3(0, 0, clamp(int(floor(bMin.z + 1e-4)), 0, volI.z - 1));
+  ivec3 cMax = ivec3(volI.x - 1, volI.y - 1, clamp(int(ceil(bMax.z - 1e-4)) - 1, 0, volI.z - 1));
+  ivec3 mip2Max = max(volI >> 2, ivec3(1)) - 1;`;
+
+  const traceCall = isBent
+    ? `traceBentVoxelRay(
+        roV, rdV, bend, hasBend, K, invK, maxChordSteps, bMin, bMax, ubMin, ubMax,
+        volI, cMin, cMax, mip2Max, hitCell, hitFaceN, hitPos, tHit, hitRgb, hitAlpha
+      )`
+    : `traceVoxelRay(
+        roV, rdV, bMin, bMax, volI, cMin, cMax, mip2Max,
+        hitCell, hitFaceN, hitPos, tHit, hitRgb, hitAlpha
+      )`;
+
+  const loopBody = `${boundsSetup}
+
+  // Dynamic upper bound (spp in 1..8) keeps RGSS lanes in SIMD lockstep while preventing
+  // D3D11 FXC from attempting static 8x unrolling of the inner DDA raymarch loop.
+  for (int s = 0; s < spp; s++) {
+    vec2 off = getRgssOffset(s, spp);
+    vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
+    vec4 nearV = nearBase + delta; nearV /= nearV.w;
+    vec4 farV  = farBase  + delta; farV  /= farV.w;
+    vec3 roV = nearV.xyz;
+    vec3 rdV = normalize(farV.xyz - roV);
+
+    ivec3 hitCell;
+    vec3 hitFaceN;
+    vec3 hitPos;
+    float tHit;
+    vec3 hitRgb;
+    float hitAlpha;
+    if (${traceCall}) {
+      bool sameCell = (hitCell == cCell && all(equal(hitFaceN, cFace)));
+      if (!sameCell) {
+        ivec3 atlasCell = hitCell + uAtlasOrigin;
+        vec2 emMat = texelFetch(uEmisTex, atlasCell, 0).rg;
+        cEmis = emMat.r;
+        int matId = int(floor(emMat.g * 255.0 + 0.5));
+        if (fastAlphaAo) {
+          cWorldN = normalize(normalMat * hitFaceN);
+          cAo = clamp((hitAlpha - 0.5) * 2.0, 0.0, 1.0);
+        } else {
+          vec4 na = texelFetch(uNormalTex, atlasCell, 0);
+          vec3 smoothN = normalize(na.xyz * 2.0 - 1.0);
+          vec3 nLoc = normalize(mix(hitFaceN, smoothN, uHasNormTex > 0.5 ? nBlend : 0.0));
+          cWorldN = normalize(normalMat * nLoc);
+          cAo = (uAoInAlpha > 0) ? clamp((hitAlpha - 0.5) * 2.0, 0.0, 1.0) : na.a;
+        }
+        cBaseLin = srgbToLin(hitRgb) * instTintLin * mix(1.0, TREAD_SHADE, treadShade);
+        cEmis = evalBlinkEmissive(cEmis, matId, cBaseLin);
+        cShadedLin = shadeVoxel(cBaseLin, cWorldN, cAo, cEmis, 0.0, 1.0, isLegacy, emisBoost);
+        cCell = hitCell;
+        cFace = hitFaceN;
+      }
+      accLin += cShadedLin;
+      accNorm += cWorldN;
+      accEmis += cEmis;
+      accBaseLin += cBaseLin;
+      accAo += cAo;
+      hits += 1.0;
+      if (tHit < minT) {
+        minT = tHit;
+        bestVoxHit = hitPos;
+        bestFaceN = hitFaceN;
+      }
     }
   }
 `;
@@ -1513,6 +1498,7 @@ function buildVoxelEntityFs(isBent: boolean): string {
 ${ENTITY_COMMON_HELPERS_GLSL}
 ${isBent ? ENTITY_UNBEND_GLSL : ""}
 ${ENTITY_LOCAL_SHADOW_GLSL}
+${traceHelper}
 
 void main() {
   if (uDebugOverlay == 5) {
@@ -1538,7 +1524,7 @@ void main() {
 
   int mode = (uSplitX >= 0.0 && (gl_FragCoord.x / uResolution.x) < uSplitX) ? iModeA : iModeB;
   bool isLegacy = (mode == 0);
-  int spp = (isLegacy || uDebugOverlay >= 4) ? 1 : int(vMeta.w + 0.5);
+  int spp = (isLegacy || uDebugOverlay >= 4) ? 1 : clamp(int(vMeta.w + 0.5), 1, 8);
   float objIdNorm = vMeta.x;
   float emisBoost = vMeta.y;
   float normSmooth = vMeta.z;
@@ -1667,6 +1653,69 @@ ${ENTITY_COMMON_HELPERS_GLSL}
 ${ENTITY_UNBEND_GLSL}
 ${ENTITY_SDF_HELPERS_GLSL}
 
+bool traceSdfRay(
+  vec3 ro,
+  vec3 rd,
+  vec3 sdfBMin,
+  vec3 sdfBMax,
+  float sdfStepMul,
+  float nearThresh,
+  out float outT,
+  out vec3 outHp,
+  out float outMinD,
+  out bool outNearMiss
+) {
+  outMinD = 1e9;
+  outNearMiss = false;
+  vec3 invD = 1.0 / mix(rd, vec3(1e-6), lessThan(abs(rd), vec3(1e-6)));
+  vec3 t0v = (sdfBMin - ro) * invD;
+  vec3 t1v = (sdfBMax - ro) * invD;
+  float tEnter = max(max(min(t0v.x, t1v.x), min(t0v.y, t1v.y)), max(min(t0v.z, t1v.z), 0.0));
+  float tExit = min(min(max(t0v.x, t1v.x), max(t0v.y, t1v.y)), max(t0v.z, t1v.z));
+  if (tExit <= tEnter + 1e-4) return false;
+
+  float s = tEnter;
+  float sPrev = tEnter;
+  float dPrev = 1e9;
+  int bisectLeft = 0;
+  float bLo = tEnter;
+  float bHi = tEnter;
+
+  for (int iter = 0; iter < 104; iter++) {
+    if (bisectLeft > 0) {
+      float mid = 0.5 * (bLo + bHi);
+      if (sampleSdf(ro + rd * mid) <= 0.0) bHi = mid;
+      else bLo = mid;
+      bisectLeft--;
+      if (bisectLeft == 0) {
+        outT = bHi;
+        outHp = ro + rd * bHi;
+        return true;
+      }
+      continue;
+    }
+
+    float d = sampleSdf(ro + rd * s);
+    if (nearThresh > 0.0) {
+      outMinD = min(outMinD, d);
+      if (d > dPrev + 0.025 && dPrev < nearThresh) {
+        outNearMiss = true;
+      }
+    }
+    if (d <= 0.015) {
+      bLo = sPrev;
+      bHi = s;
+      bisectLeft = 4;
+      continue;
+    }
+    dPrev = d;
+    sPrev = s;
+    s += max(d * sdfStepMul, 0.08);
+    if (s > tExit) return false;
+  }
+  return false;
+}
+
 void main() {
   if (uDebugOverlay == 5) {
     outColor = vec4(0.0, uOverdrawUnit, 0.0, 1.0);
@@ -1687,7 +1736,7 @@ void main() {
   float instAlpha = clamp(vFlags.w, 0.0, 1.0);
   if (instAlpha <= 0.004) discard;
 
-  int spp = (uDebugOverlay >= 4) ? 1 : int(vMeta.w + 0.5);
+  int spp = (uDebugOverlay >= 4) ? 1 : clamp(int(vMeta.w + 0.5), 1, 8);
   float objIdNorm = vMeta.x;
   float emisBoost = vMeta.y;
   float treadShade = vNorm0.w;
@@ -1731,7 +1780,6 @@ void main() {
   vec3 bestVoxHit = vec3(0.0);
   vec3 farHp = vec3(0.0);
 
-  bool hit0 = false;
   float t0 = 1e20;
   vec3 hp0 = vec3(0.0);
   float minD0 = 1e9;
@@ -1740,148 +1788,72 @@ void main() {
   bool hasNLoc0 = false;
   float pxBest = pxVoxEst;
   bool usedFastCenter = false;
+  bool needSub = false;
 
-  int sampleIdx = -1;
-  bool rayActive = false;
-  int bisectLeft = 0;
-  float bLo = 0.0;
-  float bHi = 0.0;
-  vec3 rRo = ro0;
-  vec3 rRd = rd0;
-  float rNearThresh = 0.0;
-  float rS = 0.0;
-  float rSPrev = 0.0;
-  float rDPrev = 1e9;
-  float rExit = 0.0;
-  int rSteps = 0;
+  bool hit0 = traceSdfRay(
+    ro0, rd0, sdfBMin, sdfBMax, sdfStepMul, pxVoxEst * 2.1 + 0.55,
+    t0, hp0, minD0, nearMiss0
+  );
 
-  for (int iter = 0; iter < 900; iter++) {
-    if (bisectLeft > 0) {
-      float mid = 0.5 * (bLo + bHi);
-      if (sampleSdf(rRo + rRd * mid) <= 0.0) bHi = mid;
-      else bLo = mid;
-      bisectLeft--;
-      if (bisectLeft > 0) continue;
-
-      vec3 hpHit = rRo + rRd * bHi;
-      if (sampleIdx < 0) {
-        hit0 = true;
-        t0 = bHi;
-        hp0 = hpHit;
-        if (spp <= 1) {
-          hits = 1.0;
-          minT = t0;
-          bestVoxHit = hp0;
-          break;
-        }
-        vec3 dxAtT = (nX.xyz + rdX * t0) - hp0;
-        vec3 dyAtT = (nY.xyz + rdY * t0) - hp0;
-        pxBest = max(length(dxAtT), length(dyAtT));
-        nLoc0 = computeSdfNormal(hp0);
-        hasNLoc0 = true;
-        bool needSub = nearMiss0;
-        float ndr = dot(rd0, nLoc0);
-        if (abs(ndr) < 0.36) {
+  if (hit0) {
+    if (spp <= 1) {
+      hits = 1.0;
+      minT = t0;
+      bestVoxHit = hp0;
+      usedFastCenter = true;
+    } else {
+      vec3 dxAtT = (nX.xyz + rdX * t0) - hp0;
+      vec3 dyAtT = (nY.xyz + rdY * t0) - hp0;
+      pxBest = max(length(dxAtT), length(dyAtT));
+      nLoc0 = computeSdfNormal(hp0);
+      hasNLoc0 = true;
+      needSub = nearMiss0;
+      float ndr = dot(rd0, nLoc0);
+      if (abs(ndr) < 0.36) {
+        needSub = true;
+      } else if (!needSub) {
+        vec3 tStepX = (dxAtT - rd0 * (dot(dxAtT, nLoc0) / ndr)) * 0.62;
+        vec3 tStepY = (dyAtT - rd0 * (dot(dyAtT, nLoc0) / ndr)) * 0.62;
+        float edgeLim = pxBest * 0.14 + 0.08;
+        if (
+          abs(sampleSdf(hp0 + tStepX)) > edgeLim ||
+          abs(sampleSdf(hp0 - tStepX)) > edgeLim ||
+          abs(sampleSdf(hp0 + tStepY)) > edgeLim ||
+          abs(sampleSdf(hp0 - tStepY)) > edgeLim
+        ) {
           needSub = true;
-        } else if (!needSub) {
-          vec3 tStepX = (dxAtT - rd0 * (dot(dxAtT, nLoc0) / ndr)) * 0.62;
-          vec3 tStepY = (dyAtT - rd0 * (dot(dyAtT, nLoc0) / ndr)) * 0.62;
-          float edgeLim = pxBest * 0.14 + 0.08;
-          if (
-            abs(sampleSdf(hp0 + tStepX)) > edgeLim ||
-            abs(sampleSdf(hp0 - tStepX)) > edgeLim ||
-            abs(sampleSdf(hp0 + tStepY)) > edgeLim ||
-            abs(sampleSdf(hp0 - tStepY)) > edgeLim
-          ) {
-            needSub = true;
-          }
         }
-        if (!needSub) {
-          hits = float(spp);
-          minT = t0;
-          bestVoxHit = hp0;
-          usedFastCenter = true;
-          break;
-        }
-        sampleIdx = 0;
-        rayActive = false;
-        continue;
-      } else {
+      }
+      if (!needSub) {
+        hits = float(spp);
+        minT = t0;
+        bestVoxHit = hp0;
+        usedFastCenter = true;
+      }
+    }
+  } else if (spp > 1 && minD0 < pxVoxEst * 2.2 + 0.65) {
+    needSub = true;
+  }
+
+  if (needSub) {
+    for (int s = 0; s < spp; s++) {
+      vec2 off = getRgssOffset(s, spp);
+      vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
+      vec4 nearV = nearBase + delta; nearV /= nearV.w;
+      vec4 farV  = farBase  + delta; farV  /= farV.w;
+      vec3 rRo = nearV.xyz;
+      vec3 rRd = normalize(farV.xyz - rRo);
+      float rt; vec3 rhp; float rMinD; bool rNear;
+      if (traceSdfRay(rRo, rRd, sdfBMin, sdfBMax, sdfStepMul, 0.0, rt, rhp, rMinD, rNear)) {
         hits += 1.0;
-        if (bHi < minT) {
-          minT = bHi;
-          bestVoxHit = hpHit;
+        if (rt < minT) {
+          minT = rt;
+          bestVoxHit = rhp;
         }
-        if (bHi > maxT) {
-          maxT = bHi;
-          farHp = hpHit;
+        if (rt > maxT) {
+          maxT = rt;
+          farHp = rhp;
         }
-        sampleIdx++;
-        rayActive = false;
-        if (sampleIdx >= spp) break;
-        continue;
-      }
-    }
-
-    if (!rayActive) {
-      if (sampleIdx >= spp) break;
-      if (sampleIdx < 0) {
-        rRo = ro0;
-        rRd = rd0;
-        rNearThresh = pxVoxEst * 2.1 + 0.55;
-      } else {
-        vec2 off = getRgssOffset(sampleIdx, spp);
-        vec4 delta = dVoxDx * off.x + dVoxDy * off.y;
-        vec4 nearV = nearBase + delta; nearV /= nearV.w;
-        vec4 farV  = farBase  + delta; farV  /= farV.w;
-        rRo = nearV.xyz;
-        rRd = normalize(farV.xyz - rRo);
-        rNearThresh = 0.0;
-      }
-      vec3 invD = 1.0 / mix(rRd, vec3(1e-6), lessThan(abs(rRd), vec3(1e-6)));
-      vec3 t0v = (sdfBMin - rRo) * invD;
-      vec3 t1v = (sdfBMax - rRo) * invD;
-      float tEnter = max(max(min(t0v.x, t1v.x), min(t0v.y, t1v.y)), max(min(t0v.z, t1v.z), 0.0));
-      rExit = min(min(max(t0v.x, t1v.x), max(t0v.y, t1v.y)), max(t0v.z, t1v.z));
-      if (rExit <= tEnter + 1e-4) {
-        if (sampleIdx < 0) break;
-        sampleIdx++;
-        if (sampleIdx >= spp) break;
-        continue;
-      }
-      rS = tEnter;
-      rSPrev = tEnter;
-      rDPrev = 1e9;
-      rSteps = 0;
-      rayActive = true;
-    }
-
-    float d = sampleSdf(rRo + rRd * rS);
-    if (sampleIdx < 0) {
-      minD0 = min(minD0, d);
-      if (d > rDPrev + 0.025 && rDPrev < rNearThresh) {
-        nearMiss0 = true;
-      }
-    }
-    if (d <= 0.015) {
-      bLo = rSPrev;
-      bHi = rS;
-      bisectLeft = 4;
-      continue;
-    }
-    rDPrev = d;
-    rSPrev = rS;
-    rS += max(d * sdfStepMul, 0.08);
-    rSteps++;
-    if (rSteps >= 96 || rS > rExit) {
-      if (sampleIdx < 0) {
-        if (spp <= 1 || minD0 >= pxVoxEst * 2.2 + 0.65) break;
-        sampleIdx = 0;
-        rayActive = false;
-      } else {
-        sampleIdx++;
-        rayActive = false;
-        if (sampleIdx >= spp) break;
       }
     }
   }
