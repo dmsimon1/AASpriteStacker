@@ -1,6 +1,6 @@
 {
   "name": "@aastack/geofield",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Blender Geometry Nodes-inspired procedural Field, exact continuous SDF, wrapped surface UV, context-aware scattering, and Simulation Zone engine for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -36,7 +36,7 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "^0.3.0"
+    "@aastack/core": "^0.4.0"
   },
   "scripts": {
     "build": "tsc -b"

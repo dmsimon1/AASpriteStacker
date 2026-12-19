@@ -1981,7 +1981,7 @@ export function renderViewportAppHtml(): string {
 
       sendRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "AASprite Live Viewport", version: "0.3.0" },
+        appInfo: { name: "AASprite Live Viewport", version: "0.4.0" },
         appCapabilities: {}
       }).then(function (initResult) {
         if (initResult && initResult.hostContext) {

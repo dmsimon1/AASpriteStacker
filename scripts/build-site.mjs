@@ -448,7 +448,7 @@ const fieldMeta = renderSocialMeta({
   title: "The Field | AASpriteStacker WebGL2 Showcase",
   description: "Playable WebGL2 samurai combat diorama in a twilight susuki reed meadow with 34,000+ GPU foliage tufts, Pass 0.5 PCF shadows, 255 tiled lights, 8x RGSS anti-aliasing, and procedural gust-synced audio.",
   url: "https://aasprite.com/field/",
-  image: "https://aasprite.com/assets/og-card.png",
+  image: "https://aasprite.com/assets/og-field.jpg",
   width: 1200,
   height: 630,
   alt: "The Field twilight susuki reed meadow samurai showcase rendered with AASpriteStacker WebGL2",
@@ -675,7 +675,7 @@ for (const page of DOC_PAGES) {
   const docUrl = page.slug ? `https://aasprite.com/docs/${page.slug}/` : "https://aasprite.com/docs/";
   const docMeta = renderSocialMeta({
     title: `${page.title} | AASpriteStacker Docs`,
-    description: `Documentation for AASpriteStacker v0.3.0 (${page.title}): zero-dependency WebGL2 anti-aliased sprite-stacking game engine, physics kernel, frontier AI codecs, and live MCP App.`,
+    description: `Documentation for AASpriteStacker v0.4.0 (${page.title}): zero-dependency WebGL2 anti-aliased sprite-stacking game engine, 34K GPU foliage, combat & physics kernel, frontier AI codecs, and live MCP App.`,
     url: docUrl,
     image: "https://aasprite.com/assets/og-card.png",
     width: 1200,

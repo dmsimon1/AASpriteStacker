@@ -274,7 +274,7 @@ test("@aastack/mcp v0.3: resources, SEP-1865 Live Viewport MCP App, headless pla
   assert.ok(uris.includes(VIEWPORT_APP_URI));
 
   const readDocs = await handleMcpJsonRpc({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "aastack://docs/llms-full" } });
-  assert.ok(readDocs.result.contents[0].text.includes("v0.3.0"));
+  assert.ok(readDocs.result.contents[0].text.includes("v0.4.0"));
 
   const toolsRes = await handleMcpJsonRpc({ jsonrpc: "2.0", id: 4, method: "tools/list" });
   const viewportTool = toolsRes.result.tools.find((t) => t.name === "aastack_live_viewport");
@@ -399,7 +399,7 @@ test("Google Antigravity native plugin bundle passes strict manifest, asset, MCP
     assert.equal(allowedKeys.has(key), true, `Unexpected top-level plugin.json field: ${key}`);
   }
   assert.equal(manifest.name, "aasprite");
-  assert.equal(manifest.version, "0.3.0");
+  assert.equal(manifest.version, "0.4.0");
   assert.equal(manifest.suggestedPrompts.length, 3);
   assert.equal(existsSync(join(dir, manifest.logo)), true);
 

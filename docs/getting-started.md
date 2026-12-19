@@ -1,4 +1,4 @@
-# Getting Started with AASpriteStacker (`v0.3.0`)
+# Getting Started with AASpriteStacker (`v0.4.0`)
 
 This guide walks you through scaffolding a new game with `create-aastack`, running the full production runtime (`createGameApp` + `@aastack/kernel`), layering 2.5D isometric overlays, creating assets across all supported pipelines, and connecting frontier coding agents live.
 
@@ -42,7 +42,7 @@ Useful root scripts:
 | `npm run build` | Builds all 10 workspaces (`@aastack/{core,kernel,blueprint,geofield,devtools,bridge,ai,mcp,bench}` + `create-aastack`) and bundles all demos |
 | `npm run build:site` | Builds the full static `aasprite.com` website into `site/dist/` |
 | `npm run typecheck` | Strict TypeScript project-reference check across all 10 workspaces + zero-DOM `tsconfig.headless.json` |
-| `npm test` | Rebuilds and runs the Node test suite (`45/45` tests across `tests/*.test.mjs`) |
+| `npm test` | Rebuilds and runs the Node test suite (`73/73` tests across `tests/*.test.mjs`) |
 | `npm run bench` | Runs `AASprite-Bench` Stage-1 deterministic headless benchmarks (`6/6` benchmarks, `50` assertions) |
 | `npm run test:py` | Runs the Python 4-view carving & AA quality suite (`.venv/bin/python tests/test_aa_stacker.py`) |
 | `npm run test:all` | Runs both TypeScript and Python test suites |

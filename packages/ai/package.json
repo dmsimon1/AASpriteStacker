@@ -1,6 +1,6 @@
 {
   "name": "@aastack/ai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency multi-provider frontier AI codecs (Gemini Interactions API, OpenAI Responses API, Anthropic Messages API, Ollama/vLLM/llama.cpp), ASCII spatial radar, and unified agent driver for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -56,8 +56,8 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "^0.3.0",
-    "@aastack/bridge": "^0.3.0"
+    "@aastack/core": "^0.4.0",
+    "@aastack/bridge": "^0.4.0"
   },
   "scripts": {
     "build": "tsc -b"

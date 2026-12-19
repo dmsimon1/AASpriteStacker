@@ -1,6 +1,6 @@
 {
   "name": "@aastack/kernel",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency deterministic game runtime kernel for AASpriteStacker (fixed-step sim, scene stack, 3D physics + unstack/forceFields, animation rigs, and GameApp).",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -64,7 +64,7 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "^0.3.0"
+    "@aastack/core": "^0.4.0"
   },
   "scripts": {
     "build": "tsc -b"

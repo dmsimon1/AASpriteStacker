@@ -1,6 +1,6 @@
 # AASpriteStacker Roadmap
 
-This document tracks completed milestones through **`v0.3.0`** and the upcoming **`v0.4.0`** roadmap.
+This document tracks completed milestones through **`v0.4.0`** and the upcoming **`v0.5.0+`** roadmap.
 
 ---
 
@@ -42,7 +42,17 @@ This document tracks completed milestones through **`v0.3.0`** and the upcoming 
 
 ---
 
-## Milestone 4: Multi-Target Commercial Exporters & Next-Gen Backend (`v0.4.0+`, Planned)
+## Milestone 4: 34K Living Worlds, Combat Kernel, Gust-Synced Audio & D3D11 Fast Shaders (`v0.4.0`, Completed)
+
+- [x] **96B GPU TRS, Immutable Static Chunks & Spatial CSR (`@aastack/core`, `@aastack/core/spatial`):** `StaticPointGridXZ` & `CsrAabbGridXZ`, `releaseCpuVolume()`, `STATIC_DRAW` static chunks (0 B/frame upload), `packVolumeAtlas()`, 2-level `4x4x4` occupancy mip DDA, and Piecewise-Linear Chord bent DDA
+- [x] **34K Living Foliage, PCF Shadows, 255 Tiled Lights & Dual-Kawase Bloom (`@aastack/core`):** `WindState` + 16 3D entity pushers, 1-draw-call Early-Z `GpuFoliagePass`, `GpuBillboardPass`, Pass 0.5 `DEPTH_COMPONENT16` PCF shadows, 16x16 `RGBA16UI` tiled light grid, 3-mip bloom pyramid, and `FocusCutoutState` Bayer/smooth occluder cutouts
+- [x] **120 Hz Combat Kernel, Rotated OBBs & Gust-Synced Audio (`@aastack/kernel`, `@aastack/core/audio`, `@aastack/blueprint`):** Rotated `obb2d` colliders, `querySector`, `moveCircle2D`, `separateCircles`, `FixedLoop.freezeSim` hit-stop, `@aastack/kernel/combat`, 120 Hz `BakedPartCurve`, `TptSvf` + `WeatherSynth` + modal foley + offline stereo WAV export, `VoxelCanvas` + `PALETTES` + `scaleVolumeAssetScale2x`, 2-bone IK baker (`@aastack/blueprint/rig`), and pure-ES2022 PNG turntable (`@aastack/blueprint/preview`)
+- [x] **Closed-Loop Agent QA & Flagship Showcase (`examples/the-field/` & `/field/`):** Deterministic `GamePilot`, MCP `previewPng` + 3,600-tick playtest + `Voxel Slices` viewport mode, `AASprite-Bench` 8/8 suite + `--compare`, and **The Field** (34,660 interactive GPU Susuki reeds, 16 tiled lanterns, 120 Hz samurai combat, MIT port of Baylel Games' *Susuki: The Field*)
+- [x] **Windows ANGLE/D3D11 Fast Shader Pipeline (`#21` / `#23`):** Specialized `voxel` / `voxelBent` / `sdf` + shadow shader variants (~48.5% smaller default voxel shader), zero implicit-gradient 3D `texture()`, zero `dcl_indexableTemp` arrays, dynamic-bound lockstep RGSS loops, post-loop `traceLocalShadow`, and `KHR_parallel_shader_compile` + `warmupShaders()`
+
+---
+
+## Milestone 5: Multi-Target Commercial Exporters & Next-Gen Backend (`v0.5.0+`, Planned)
 
 - [ ] **Commercial Build Exporters (`aastack build --target ...`):** Zero-config targets for standalone single-file HTML, itch.io ZIP, offline installable PWA, Desktop (Tauri / Electron), and Mobile (Capacitor iOS/Android)
 - [ ] **Pre-Baked Hydraulic & Thermal Erosion Terrain:** Deterministic eroded heightfield baking + chunk streaming for large outdoor worlds

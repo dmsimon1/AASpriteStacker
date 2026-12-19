@@ -1,6 +1,6 @@
 # AASpriteStacker Engine Plugin (`aasprite`)
 
-Official Google Antigravity plugin and cross-agent MCP configuration bundle for **AASpriteStacker v0.3.0** (`@aastack/*`).
+Official Google Antigravity plugin and cross-agent MCP configuration bundle for **AASpriteStacker v0.4.0** (`@aastack/*`).
 
 This bundle packages:
 - `plugin.json`: Native Google Antigravity plugin manifest with suggested prompts.

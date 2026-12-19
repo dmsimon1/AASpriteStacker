@@ -1,6 +1,6 @@
 {
   "name": "@aastack/mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Model Context Protocol (MCP) stdio + Streamable HTTP daemon (aastackd), Ollama CORS proxy, headless playtest/scaffold tools, and Antigravity MCP App viewport for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -50,11 +50,11 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "^0.3.0",
-    "@aastack/blueprint": "^0.3.0",
-    "@aastack/bridge": "^0.3.0",
-    "@aastack/kernel": "^0.3.0",
-    "create-aastack": "^0.3.0"
+    "@aastack/core": "^0.4.0",
+    "@aastack/blueprint": "^0.4.0",
+    "@aastack/bridge": "^0.4.0",
+    "@aastack/kernel": "^0.4.0",
+    "create-aastack": "^0.4.0"
   },
   "scripts": {
     "build": "tsc -b && node -e \"import('node:fs').then(fs => fs.copyFileSync('../../llms-full.txt', './dist/llms-full.txt'))\""
