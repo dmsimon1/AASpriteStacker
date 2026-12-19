@@ -3144,6 +3144,10 @@ export class AASpriteRenderer {
         shadowBias: doc.shadows?.bias,
         lightGrid: this.lightGrid,
         treadCutHeight: DEFAULT_TREAD_CUT_HEIGHT,
+        resolution: [cw, ch],
+        splitX,
+        leftLegacy: leftMode === "legacy",
+        rightLegacy: rightMode === "legacy",
         resolveAsset: (assetId) => {
           const a = world.getAsset(assetId);
           if (!a) return null;

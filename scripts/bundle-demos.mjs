@@ -115,3 +115,36 @@ await build({
 });
 
 console.log("Bundled examples/unstack-city/bundle.js");
+
+const FIELD_DIR = resolve(ROOT, "examples/the-field");
+await build({
+  entryPoints: [resolve(FIELD_DIR, "src/main.ts")],
+  outfile: resolve(FIELD_DIR, "bundle.js"),
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  minify: true,
+  sourcemap: true,
+  alias: {
+    "@aastack/core/terrain": resolve(ROOT, "packages/core/dist/terrain-shader.js"),
+    "@aastack/core/sim": resolve(ROOT, "packages/core/dist/sim.js"),
+    "@aastack/core/spatial": resolve(ROOT, "packages/core/dist/spatial.js"),
+    "@aastack/core/audio": resolve(ROOT, "packages/core/dist/audio.js"),
+    "@aastack/core/input": resolve(ROOT, "packages/core/dist/input.js"),
+    "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
+    "@aastack/blueprint/canvas": resolve(ROOT, "packages/blueprint/dist/canvas.js"),
+    "@aastack/blueprint/rig": resolve(ROOT, "packages/blueprint/dist/rig.js"),
+    "@aastack/blueprint/preview": resolve(ROOT, "packages/blueprint/dist/preview.js"),
+    "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
+    "@aastack/kernel/sim": resolve(ROOT, "packages/kernel/dist/sim.js"),
+    "@aastack/kernel/scene": resolve(ROOT, "packages/kernel/dist/scene.js"),
+    "@aastack/kernel/anim": resolve(ROOT, "packages/kernel/dist/anim.js"),
+    "@aastack/kernel/combat": resolve(ROOT, "packages/kernel/dist/combat.js"),
+    "@aastack/kernel/physics": resolve(ROOT, "packages/kernel/dist/physics.js"),
+    "@aastack/kernel/nav": resolve(ROOT, "packages/kernel/dist/nav.js"),
+    "@aastack/kernel/pilot": resolve(ROOT, "packages/kernel/dist/pilot.js"),
+    "@aastack/kernel": resolve(ROOT, "packages/kernel/dist/index.js"),
+  },
+});
+
+console.log("Bundled examples/the-field/bundle.js");
