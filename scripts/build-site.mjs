@@ -26,6 +26,7 @@ mkdirSync(resolve(DIST, "geofield"), { recursive: true });
 mkdirSync(resolve(DIST, "heli"), { recursive: true });
 mkdirSync(resolve(DIST, "xmas"), { recursive: true });
 mkdirSync(resolve(DIST, "unstack"), { recursive: true });
+mkdirSync(resolve(DIST, "field"), { recursive: true });
 mkdirSync(resolve(DIST, "normandy"), { recursive: true });
 mkdirSync(resolve(DIST, "studio"), { recursive: true });
 mkdirSync(resolve(DIST, "docs"), { recursive: true });
@@ -33,6 +34,7 @@ mkdirSync(resolve(DIST, "docs"), { recursive: true });
 const ALIASES = {
   "@aastack/core/terrain": resolve(ROOT, "packages/core/dist/terrain-shader.js"),
   "@aastack/core/sim": resolve(ROOT, "packages/core/dist/sim.js"),
+  "@aastack/core/spatial": resolve(ROOT, "packages/core/dist/spatial.js"),
   "@aastack/core/input": resolve(ROOT, "packages/core/dist/input.js"),
   "@aastack/core/audio": resolve(ROOT, "packages/core/dist/audio.js"),
   "@aastack/core/save": resolve(ROOT, "packages/core/dist/save.js"),
@@ -40,10 +42,18 @@ const ALIASES = {
   "@aastack/core/assets": resolve(ROOT, "packages/core/dist/assets.js"),
   "@aastack/core/ui": resolve(ROOT, "packages/core/dist/ui.js"),
   "@aastack/core": resolve(ROOT, "packages/core/dist/index.js"),
+  "@aastack/kernel/sim": resolve(ROOT, "packages/kernel/dist/sim.js"),
+  "@aastack/kernel/scene": resolve(ROOT, "packages/kernel/dist/scene.js"),
+  "@aastack/kernel/anim": resolve(ROOT, "packages/kernel/dist/anim.js"),
+  "@aastack/kernel/combat": resolve(ROOT, "packages/kernel/dist/combat.js"),
+  "@aastack/kernel/pilot": resolve(ROOT, "packages/kernel/dist/pilot.js"),
   "@aastack/kernel/physics": resolve(ROOT, "packages/kernel/dist/physics.js"),
   "@aastack/kernel/nav": resolve(ROOT, "packages/kernel/dist/nav.js"),
   "@aastack/kernel": resolve(ROOT, "packages/kernel/dist/index.js"),
   "@aastack/geofield": resolve(ROOT, "packages/geofield/dist/index.js"),
+  "@aastack/blueprint/canvas": resolve(ROOT, "packages/blueprint/dist/canvas.js"),
+  "@aastack/blueprint/rig": resolve(ROOT, "packages/blueprint/dist/rig.js"),
+  "@aastack/blueprint/preview": resolve(ROOT, "packages/blueprint/dist/preview.js"),
   "@aastack/blueprint": resolve(ROOT, "packages/blueprint/dist/index.js"),
   "@aastack/bridge/client": resolve(ROOT, "packages/bridge/dist/client.js"),
   "@aastack/bridge": resolve(ROOT, "packages/bridge/dist/index.js"),
@@ -142,6 +152,7 @@ function renderGlobalNav(active, fullbleed = false) {
     <div class="aa-glinks">
       <a class="aa-glink aa-ghide-sm" href="/"${cur("home")}>Home</a>
       <a class="aa-glink" href="/unstack/"${cur("unstack")}>Un-Stack</a>
+      <a class="aa-glink" href="/field/"${cur("field")}>The Field</a>
       <a class="aa-glink" href="/primer/"${cur("primer")}>Primer</a>
       <a class="aa-glink" href="/geofield/"${cur("geofield")}>GeoField</a>
       <a class="aa-glink aa-ghide-sm" href="/iso/"${cur("iso")}>2.5D Iso</a>
@@ -418,6 +429,46 @@ await build({
   alias: ALIASES,
 });
 
+// 3a4. Bundle playable The Field (34k GPU Foliage + PCF Shadows + 255 Tiled Lights) into /field/
+cpSync(resolve(ROOT, "examples/the-field/LICENSE-baylel.txt"), resolve(DIST, "field/LICENSE-baylel.txt"));
+let fieldHtml = readFileSync(resolve(ROOT, "examples/the-field/index.html"), "utf-8");
+const fieldLayoutPatch = `${GLOBAL_NAV_CSS}
+<style>
+  body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  body.nohud .aa-gnav { display: none !important; }
+  canvas#c { flex: 1 1 auto; width: 100%; height: auto !important; min-height: 0; }
+  #toolbar, #hudVitals { top: 68px !important; }
+  #splitBar { top: 56px; }
+  #splitTags { top: 116px; }
+  #titleOverlay, #gameOverOverlay { top: 56px; }
+  body.nohud #splitBar, body.nohud #titleOverlay, body.nohud #gameOverOverlay { top: 0; }
+  body.nohud #splitTags { top: 60px; }
+</style>`;
+const fieldMeta = renderSocialMeta({
+  title: "The Field | AASpriteStacker WebGL2 Showcase",
+  description: "Playable WebGL2 samurai combat diorama in a twilight susuki reed meadow with 34,000+ GPU foliage tufts, Pass 0.5 PCF shadows, 255 tiled lights, 8x RGSS anti-aliasing, and procedural gust-synced audio.",
+  url: "https://aasprite.com/field/",
+  image: "https://aasprite.com/assets/og-card.png",
+  width: 1200,
+  height: 630,
+  alt: "The Field twilight susuki reed meadow samurai showcase rendered with AASpriteStacker WebGL2",
+});
+fieldHtml = fieldHtml
+  .replace("</title>", `</title>\n${fieldMeta}`)
+  .replace("</head>", `${FAVICON_LINK}\n${fieldLayoutPatch}\n</head>`)
+  .replace("<body>", `<body>\n${renderGlobalNav("field", true)}`);
+writeFileSync(resolve(DIST, "field/index.html"), fieldHtml, "utf-8");
+
+await build({
+  entryPoints: [resolve(ROOT, "examples/the-field/src/main.ts")],
+  outfile: resolve(DIST, "field/bundle.js"),
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  minify: true,
+  alias: ALIASES,
+});
+
 // 3b. Copy Normandy 1944 Deferred AA + 6-DOF Showcase (MIT attribution to @loktar00) into /normandy/
 cpSync(resolve(ROOT, "examples/normandy-aa/js"), resolve(DIST, "normandy/js"), { recursive: true });
 cpSync(resolve(ROOT, "examples/normandy-aa/LICENSE-loktar00.txt"), resolve(DIST, "normandy/LICENSE-loktar00.txt"));
@@ -662,6 +713,7 @@ ${docMeta}
     <div class="container footer-inner">
       <div><strong>AASpriteStacker</strong> · MIT License · <a href="/">aasprite.com</a></div>
       <div class="footer-links">
+        <a href="/field/">The Field</a>
         <a href="/unstack/">Tokyo Un-Stacking</a>
         <a href="/geofield/">AA-GeoField</a>
         <a href="/play/">Play Demo</a>

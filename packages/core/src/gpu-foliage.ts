@@ -43,6 +43,10 @@ export interface FoliageRenderContext {
   shadowBias?: number;
   lightGrid?: GpuLightTileGrid | null;
   treadCutHeight?: number;
+  resolution?: [number, number];
+  splitX?: number;
+  leftLegacy?: boolean;
+  rightLegacy?: boolean;
   resolveAsset: (assetId: string) => FoliageAssetBinding | null;
 }
 
@@ -321,6 +325,10 @@ uniform float uTimeOfDay;
 uniform float uFogDensity;
 uniform int uStyle;
 uniform int uShadeStyle;
+uniform vec2 uResolution;
+uniform float uSplitX;
+uniform int uLeftLegacy;
+uniform int uRightLegacy;
 
 ${SHADOW_MAP_SAMPLE_GLSL}
 ${TILED_LIGHTS_GLSL}
@@ -346,12 +354,26 @@ vec3 linToSrgb(vec3 c) {
 }
 
 void main() {
-  vec4 tex = textureLod(uAlbedoTex, vTexUv, 0.0);
+  bool isLegacy = (uSplitX >= 0.0 && (gl_FragCoord.x / max(uResolution.x, 1.0)) < uSplitX)
+    ? (uLeftLegacy == 1)
+    : (uRightLegacy == 1);
+  vec3 sampleUv = vTexUv;
+  if (isLegacy) {
+    vec3 texDim = vec3(textureSize(uAlbedoTex, 0));
+    sampleUv = (floor(vTexUv * texDim) + 0.5) / max(texDim, vec3(1.0));
+  }
+  vec4 tex = textureLod(uAlbedoTex, sampleUv, 0.0);
   float rawA = tex.a;
-  // Derivative-based analytical edge AA + Early-Z cutout discard (no gl_FragDepth write!)
-  float fw = max(fwidth(rawA), 0.001);
-  float aaAlpha = smoothstep(0.5 - fw * 0.75, 0.5 + fw * 0.75, rawA);
-  if (aaAlpha < 0.35) discard;
+  float aaAlpha;
+  if (isLegacy) {
+    if (rawA < 0.5) discard;
+    aaAlpha = 1.0;
+  } else {
+    // Derivative-based analytical edge AA + Early-Z cutout discard (no gl_FragDepth write!)
+    float fw = max(fwidth(rawA), 0.001);
+    aaAlpha = smoothstep(0.5 - fw * 0.75, 0.5 + fw * 0.75, rawA);
+    if (aaAlpha < 0.45) discard;
+  }
 
   vec3 baseLin = srgbToLin(clamp(tex.rgb, 0.0, 1.0)) * vTintLin;
   // Apply 55% TREAD_SHADE to trodden walk-through grass
@@ -425,8 +447,10 @@ void main() {
     : clamp(1.0 - exp(-pow(max(0.0, worldDist - fogStart) * (arcade ? 0.0040 : 0.0046) * uFogDensity, 1.6)), 0.0, 0.92);
 
   vec3 finalSrgb = mix(linToSrgb(shadedLin), horCol, fogT);
-  outColor = vec4(finalSrgb, aaAlpha);
-  outAux = vec4(0.0, 0.0, 0.0, aaAlpha);
+  // Subtle analytical edge softening at cutout boundary without corrupting MRT outAux object IDs
+  finalSrgb *= mix(0.88, 1.0, aaAlpha);
+  outColor = vec4(finalSrgb, 1.0);
+  outAux = vec4(0.0, 0.0, isLegacy ? 1.0 : 0.0, 1.0);
 }`;
 
 export const FOLIAGE_SHADOW_VS = `#version 300 es
@@ -817,8 +841,7 @@ export class GpuFoliagePass {
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
     gl.disable(gl.CULL_FACE);
-    gl.enable(gl.BLEND);
-    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.BLEND);
 
     gl.useProgram(prog.program);
     gl.uniformMatrix4fv(prog.u.uViewProj, false, ctx.viewProj);
@@ -828,6 +851,14 @@ export class GpuFoliagePass {
     gl.uniform1f(prog.u.uFogDensity, ctx.fogDensity);
     gl.uniform1i(prog.u.uStyle, ctx.style);
     gl.uniform1i(prog.u.uShadeStyle, ctx.shadeStyle);
+    if (prog.u.uResolution) {
+      const rw = ctx.resolution ? ctx.resolution[0] : 1;
+      const rh = ctx.resolution ? ctx.resolution[1] : 1;
+      gl.uniform2f(prog.u.uResolution, rw, rh);
+    }
+    if (prog.u.uSplitX) gl.uniform1f(prog.u.uSplitX, ctx.splitX ?? -1.0);
+    if (prog.u.uLeftLegacy) gl.uniform1i(prog.u.uLeftLegacy, ctx.leftLegacy ? 1 : 0);
+    if (prog.u.uRightLegacy) gl.uniform1i(prog.u.uRightLegacy, ctx.rightLegacy ? 1 : 0);
     gl.uniform1f(prog.u.uTreadCutHeight, ctx.treadCutHeight ?? DEFAULT_TREAD_CUT_HEIGHT);
 
     this.uploadWindUniforms(gl, prog, ctx.wind, ctx.time, ctx.pushers);

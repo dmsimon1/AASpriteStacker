@@ -129,6 +129,14 @@ try {
       waitReady: true,
       label: "Tokyo Un-Stacking Micro-Voxel City Showcase (@aastack/kernel)",
     },
+    {
+      path: "/field/?quality=eco&hold=1",
+      canvas: "#c",
+      minColors: 8,
+      waitReady: true,
+      readyFlag: "__FIELD_READY__",
+      label: "The Field (34k Foliage + PCF Shadows + 255 Tiled Lights)",
+    },
     { path: "/studio/", canvas: "#view", minColors: 5, label: "Browser Studio (viewer.html)" },
   ];
 
@@ -149,6 +157,9 @@ try {
     await page.waitForSelector(c.canvas, { state: "attached", timeout: waitMs });
     if (c.waitReady) {
       await page.waitForSelector("body.ready", { state: "attached", timeout: waitMs });
+      if (c.readyFlag) {
+        await page.waitForFunction((flag) => Boolean(window[flag]), c.readyFlag, { timeout: waitMs });
+      }
     }
     await page.waitForTimeout(350);
 

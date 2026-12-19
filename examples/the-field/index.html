@@ -1,0 +1,961 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<title>The Field | AASpriteStacker v0.4.0 WebGL2 Showcase</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d111a'/%3E%3Ccircle cx='32' cy='26' r='13' fill='%23d94330'/%3E%3Cpath d='M14 50c4-11 8-19 13-24M24 52c2-13 5-22 9-29M36 52c2-12 5-20 10-27M46 50c1-9 3-16 7-22' stroke='%23e8c682' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
+<style>
+  :root {
+    --ink-bg: #0a0d14;
+    --ink-panel: rgba(12, 16, 25, 0.78);
+    --ink-panel-strong: rgba(10, 13, 21, 0.90);
+    --ink-border: rgba(232, 212, 178, 0.22);
+    --ink-border-strong: rgba(232, 212, 178, 0.42);
+    --washi: #f5efe2;
+    --washi-muted: #c2b8a5;
+    --vermilion: #df4430;
+    --vermilion-deep: #b82d1c;
+    --vermilion-glow: rgba(223, 68, 48, 0.42);
+    --gold: #e7bc6a;
+    --gold-bright: #f7d996;
+    --spirit: #5ce1d6;
+    --spirit-glow: rgba(92, 225, 214, 0.36);
+    --serif: "Hiragino Mincho ProN", "Yu Mincho", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+    --split-x: 50%;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--ink-bg);
+    color: var(--washi);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  canvas#c {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  canvas#c.orbiting { cursor: grabbing; }
+
+  /* Brief boot veil */
+  #wait {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 42%, #151b2a, #080b12);
+    color: var(--gold);
+    font: 600 13px/1.4 var(--mono);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  body.ready #wait { display: none; }
+
+  body.nohud #hud { display: none !important; }
+
+  /* Title Overlay (visible on load, lets live twilight reed field breathe behind it) */
+  #titleOverlay {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    display: grid;
+    place-items: center;
+    padding: 24px 18px;
+    background:
+      radial-gradient(circle at 50% 46%, rgba(11, 15, 25, 0.34) 0%, rgba(8, 10, 18, 0.72) 72%, rgba(6, 8, 14, 0.86) 100%);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #titleOverlay {
+      transition: opacity 420ms ease, visibility 420ms ease;
+    }
+  }
+  #titleOverlay.hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .title-card {
+    position: relative;
+    width: min(640px, 100%);
+    padding: clamp(26px, 4.5vw, 42px) clamp(22px, 4.5vw, 44px) clamp(22px, 3.6vw, 32px);
+    text-align: center;
+    background: linear-gradient(180deg, rgba(13, 17, 27, 0.78), rgba(9, 12, 20, 0.86));
+    border: 1px solid rgba(232, 212, 178, 0.28);
+    border-radius: 10px;
+    box-shadow:
+      0 24px 64px rgba(0, 0, 0, 0.56),
+      inset 0 1px 0 rgba(247, 217, 150, 0.16),
+      inset 0 0 0 5px rgba(10, 13, 21, 0.45),
+      inset 0 0 0 6px rgba(232, 212, 178, 0.10);
+  }
+
+  .hanko-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .hanko-seal {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1.5px solid var(--vermilion);
+    border-radius: 4px;
+    background: rgba(223, 68, 48, 0.14);
+    color: #ff7c68;
+    font: 700 15px/1 var(--serif);
+    box-shadow: 0 0 14px rgba(223, 68, 48, 0.25);
+  }
+  .kicker {
+    font: 700 11px/1.2 var(--mono);
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+
+  .title-heading {
+    margin: 4px 0 10px;
+    font: 700 clamp(38px, 7.2vw, 64px)/1.04 var(--serif);
+    letter-spacing: 0.22em;
+    text-indent: 0.22em;
+    color: var(--washi);
+    text-shadow:
+      0 2px 24px rgba(0, 0, 0, 0.75),
+      0 0 36px rgba(223, 68, 48, 0.22);
+  }
+
+  .title-rule {
+    width: 112px;
+    height: 2px;
+    margin: 0 auto 14px;
+    background: linear-gradient(90deg, transparent, var(--vermilion), var(--gold), var(--vermilion), transparent);
+  }
+
+  .title-sub {
+    margin: 0 0 18px;
+    font: 500 clamp(12px, 1.8vw, 13.5px)/1.5 var(--mono);
+    color: #e4dac7;
+    letter-spacing: 0.03em;
+  }
+
+  .feature-pills {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 7px;
+    margin: 0 0 24px;
+    padding: 0;
+    list-style: none;
+  }
+  .feature-pills li {
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(245, 239, 226, 0.06);
+    border: 1px solid rgba(232, 212, 178, 0.24);
+    color: #dfd4be;
+    font: 600 11px/1.2 var(--mono);
+    letter-spacing: 0.02em;
+  }
+  .feature-pills li:first-child {
+    border-color: rgba(92, 225, 214, 0.42);
+    color: #aaf2ec;
+    background: rgba(92, 225, 214, 0.10);
+  }
+
+  .cta-primary {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    min-width: 224px;
+    min-height: 48px;
+    padding: 12px 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(247, 217, 150, 0.68);
+    background: linear-gradient(135deg, var(--vermilion), var(--vermilion-deep));
+    color: #fff8ee;
+    font: 700 15px/1.1 var(--serif);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    cursor: pointer;
+    box-shadow:
+      0 8px 28px var(--vermilion-glow),
+      inset 0 1px 0 rgba(255, 236, 198, 0.40);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .cta-primary { transition: transform 120ms ease, box-shadow 160ms ease, filter 160ms ease; }
+  }
+  @media (hover: hover) {
+    .cta-primary:hover {
+      filter: brightness(1.09);
+      box-shadow: 0 10px 34px rgba(223, 68, 48, 0.58), inset 0 1px 0 rgba(255, 240, 210, 0.55);
+      transform: translateY(-1px);
+    }
+  }
+  .cta-primary:active { transform: translateY(1px) scale(0.99); }
+  .cta-primary:focus-visible {
+    outline: 2px solid var(--gold-bright);
+    outline-offset: 3px;
+  }
+
+  .enter-hint {
+    margin: 11px 0 18px;
+    font: 500 11.5px/1.35 var(--mono);
+    color: var(--washi-muted);
+  }
+
+  .mit-line {
+    padding-top: 14px;
+    border-top: 1px solid rgba(232, 212, 178, 0.16);
+    font: 500 11px/1.45 var(--sans);
+    color: rgba(212, 202, 184, 0.78);
+  }
+  .mit-line a {
+    color: var(--gold);
+    text-decoration: none;
+    border-bottom: 1px solid rgba(231, 188, 106, 0.42);
+  }
+  .mit-line a:hover {
+    color: var(--gold-bright);
+    border-bottom-color: var(--gold-bright);
+  }
+
+  /* In-Play HUD Layer */
+  #hud {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  /* Top-Left Vitals (hidden while title overlay is open) */
+  #hudVitals {
+    position: fixed;
+    top: max(12px, env(safe-area-inset-top));
+    left: max(12px, env(safe-area-inset-left));
+    min-width: 206px;
+    padding: 9px 12px 10px;
+    background: var(--ink-panel);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--ink-border);
+    border-left: 3px solid var(--vermilion);
+    border-radius: 7px;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.38);
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+  }
+  body.playing #hudVitals { display: flex; }
+
+  .vital-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .vital-label {
+    font: 700 10px/1 var(--mono);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--washi-muted);
+    min-width: 44px;
+  }
+
+  #hpPips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 1;
+  }
+  .hp-pip {
+    flex: 1;
+    height: 10px;
+    min-width: 14px;
+    border-radius: 2px;
+    background: rgba(245, 239, 226, 0.09);
+    border: 1px solid rgba(232, 212, 178, 0.24);
+  }
+  .hp-pip.filled {
+    background: linear-gradient(180deg, #f15a44, var(--vermilion-deep));
+    border-color: rgba(255, 198, 174, 0.72);
+    box-shadow: 0 0 8px rgba(223, 68, 48, 0.45);
+  }
+
+  #spiritBar {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    flex: 1;
+  }
+  .spirit-seg {
+    height: 8px;
+    border-radius: 2px;
+    background: rgba(245, 239, 226, 0.09);
+    border: 1px solid rgba(232, 212, 178, 0.20);
+    overflow: hidden;
+  }
+  .spirit-seg-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--gold), var(--spirit));
+    box-shadow: 0 0 8px var(--spirit-glow);
+  }
+  .spirit-seg.full .spirit-seg-fill {
+    background: linear-gradient(90deg, #f7d996, #72f2e8);
+  }
+
+  #statsLine {
+    font: 600 11px/1.2 var(--mono);
+    color: #ebe2d2;
+    letter-spacing: 0.02em;
+    padding-top: 2px;
+    border-top: 1px solid rgba(232, 212, 178, 0.14);
+    white-space: nowrap;
+  }
+
+  /* Top-Right Compact Toolbar (always accessible, respects top: 68px under site nav) */
+  #toolbar {
+    position: fixed;
+    top: max(12px, env(safe-area-inset-top));
+    right: max(12px, env(safe-area-inset-right));
+    z-index: 35;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    max-width: calc(100vw - 24px);
+    padding: 5px 6px;
+    background: var(--ink-panel);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--ink-border);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+    pointer-events: auto;
+  }
+  #toolbar [role="group"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  #toolbar .tb-sep {
+    width: 1px;
+    height: 18px;
+    background: rgba(232, 212, 178, 0.20);
+    margin: 0 2px;
+  }
+  #toolbar button {
+    appearance: none;
+    min-height: 28px;
+    padding: 4px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(232, 212, 178, 0.22);
+    background: rgba(245, 239, 226, 0.06);
+    color: var(--washi);
+    font: 600 11px/1.15 var(--mono);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #toolbar button { transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease; }
+  }
+  @media (hover: hover) {
+    #toolbar button:hover {
+      background: rgba(231, 188, 106, 0.16);
+      border-color: rgba(231, 188, 106, 0.56);
+    }
+  }
+  #toolbar button:focus-visible {
+    outline: 2px solid var(--gold-bright);
+    outline-offset: 2px;
+  }
+  #toolbar button[aria-pressed="true"] {
+    background: rgba(231, 188, 106, 0.24);
+    border-color: var(--gold);
+    color: var(--gold-bright);
+  }
+  #toolbar button#btnSplit[aria-pressed="true"] {
+    background: linear-gradient(135deg, rgba(223, 68, 48, 0.38), rgba(92, 225, 214, 0.32));
+    border-color: var(--spirit);
+    color: #ffffff;
+    box-shadow: 0 0 14px rgba(92, 225, 214, 0.35), 0 0 10px rgba(223, 68, 48, 0.28);
+  }
+  #toolbar button#perfChip {
+    color: #b7ebe5;
+    border-color: rgba(92, 225, 214, 0.30);
+    background: rgba(92, 225, 214, 0.08);
+  }
+  @media (pointer: coarse) {
+    #toolbar button {
+      min-height: 34px;
+      padding: 6px 9px;
+    }
+  }
+
+  /* Bottom-Left Non-Intrusive Keybind Strip */
+  #keyStrip {
+    position: fixed;
+    left: max(12px, env(safe-area-inset-left));
+    bottom: max(12px, env(safe-area-inset-bottom));
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: rgba(10, 14, 22, 0.68);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(232, 212, 178, 0.18);
+    font: 500 10.5px/1.35 var(--mono);
+    color: rgba(236, 227, 212, 0.84);
+    max-width: calc(100vw - 24px);
+    display: none;
+    pointer-events: auto;
+  }
+  body.playing #keyStrip { display: block; }
+  #keyStrip b {
+    color: var(--gold-bright);
+    font-weight: 700;
+  }
+  @media (pointer: coarse), (max-width: 820px) {
+    #keyStrip { display: none !important; }
+  }
+
+  /* Draggable A/B Split Curtain */
+  #splitBar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: var(--split-x);
+    width: 24px;
+    margin-left: -12px;
+    z-index: 26;
+    display: none;
+    cursor: ew-resize;
+    pointer-events: auto;
+    touch-action: none;
+  }
+  #splitBar.active { display: block; }
+  #splitBar::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    margin-left: -1px;
+    background: linear-gradient(180deg, var(--vermilion), var(--gold-bright), var(--spirit));
+    box-shadow: 0 0 12px rgba(92, 225, 214, 0.72), 0 0 8px rgba(223, 68, 48, 0.55);
+  }
+  #splitHandle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 40px;
+    height: 40px;
+    border-radius: 999px;
+    border: 1.5px solid var(--gold-bright);
+    background: linear-gradient(135deg, rgba(16, 20, 32, 0.94), rgba(28, 22, 30, 0.94));
+    color: var(--washi);
+    display: grid;
+    place-items: center;
+    font: 700 12px/1 var(--mono);
+    letter-spacing: -0.04em;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.62), 0 0 16px rgba(92, 225, 214, 0.34);
+    cursor: ew-resize;
+  }
+  #splitHandle:focus-visible {
+    outline: 2px solid var(--spirit);
+    outline-offset: 3px;
+  }
+
+  #splitTags {
+    position: fixed;
+    top: 60px;
+    left: 0;
+    right: 0;
+    z-index: 25;
+    display: none;
+    pointer-events: none;
+  }
+  #splitTags.active { display: block; }
+  .split-tag {
+    position: absolute;
+    top: 0;
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: rgba(10, 13, 21, 0.86);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+    font: 700 10.5px/1.15 var(--mono);
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  }
+  .split-tag.left {
+    right: max(12px, calc(100% - var(--split-x) + 14px));
+    border: 1px solid rgba(231, 188, 106, 0.48);
+    color: var(--gold-bright);
+  }
+  .split-tag.right {
+    left: max(12px, calc(var(--split-x) + 14px));
+    border: 1px solid rgba(92, 225, 214, 0.56);
+    color: #b4f7f1;
+  }
+  @media (max-width: 720px) {
+    #splitTags { top: 108px; }
+    .split-tag { font-size: 9.5px; padding: 4px 7px; }
+  }
+
+  /* Center Event Banner (WAVE 1 / PARRY! / WAVE CLEARED) */
+  #bannerMsg {
+    position: fixed;
+    left: 50%;
+    top: 17%;
+    transform: translate(-50%, -8px) scale(0.96);
+    z-index: 24;
+    padding: 6px 22px 8px;
+    text-align: center;
+    pointer-events: none;
+    opacity: 0;
+    font: 700 clamp(17px, 2.3vw, 26px)/1.15 var(--serif);
+    letter-spacing: 0.20em;
+    text-indent: 0.20em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    color: #fff6e6;
+    text-shadow:
+      0 2px 18px rgba(0, 0, 0, 0.90),
+      0 0 28px rgba(223, 68, 48, 0.52);
+  }
+  #bannerMsg::after {
+    content: "";
+    display: block;
+    width: 68%;
+    height: 2px;
+    margin: 7px auto 0;
+    background: linear-gradient(90deg, transparent, var(--vermilion), var(--gold-bright), var(--vermilion), transparent);
+  }
+  #bannerMsg.show {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #bannerMsg { transition: opacity 220ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1); }
+  }
+
+  /* Defeat Overlay */
+  #gameOverOverlay {
+    position: fixed;
+    inset: 0;
+    z-index: 32;
+    display: none;
+    place-items: center;
+    padding: 20px;
+    background: rgba(7, 9, 15, 0.72);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    pointer-events: auto;
+  }
+  #gameOverOverlay.visible { display: grid; }
+  .gameover-card {
+    width: min(440px, 100%);
+    padding: 30px 28px 26px;
+    text-align: center;
+    background: var(--ink-panel-strong);
+    border: 1px solid rgba(223, 68, 48, 0.45);
+    border-radius: 10px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  }
+  .gameover-card h2 {
+    margin: 0 0 8px;
+    font: 700 clamp(24px, 4vw, 32px)/1.15 var(--serif);
+    letter-spacing: 0.16em;
+    color: #ff9a8a;
+  }
+  #gameOverStats {
+    margin: 0 0 22px;
+    font: 600 13px/1.6 var(--mono);
+    color: #e6dcc8;
+  }
+  .gameover-hint {
+    margin: 10px 0 0;
+    font: 500 11px/1.3 var(--mono);
+    color: var(--washi-muted);
+  }
+
+  /* Native Top-Layer About & MIT Credits Modal (Modern Web Guidance) */
+  dialog#aboutModal {
+    width: min(560px, calc(100vw - 28px));
+    max-height: min(82dvh, 680px);
+    padding: 0;
+    border: 1px solid var(--ink-border-strong);
+    border-radius: 10px;
+    background: #0e131e;
+    color: var(--washi);
+    box-shadow: 0 28px 72px rgba(0, 0, 0, 0.72);
+  }
+  dialog#aboutModal:modal {
+    overscroll-behavior: contain;
+  }
+  dialog#aboutModal::backdrop {
+    background: rgba(5, 7, 12, 0.70);
+    -webkit-backdrop-filter: blur(5px);
+    backdrop-filter: blur(5px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+  .about-body {
+    padding: 22px 24px 20px;
+    overflow-y: auto;
+    max-height: min(82dvh, 680px);
+  }
+  .about-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid rgba(232, 212, 178, 0.18);
+  }
+  .about-head h1 {
+    margin: 0;
+    font: 700 22px/1.15 var(--serif);
+    letter-spacing: 0.12em;
+    color: var(--washi);
+  }
+  .about-close-x {
+    appearance: none;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 6px;
+    border: 1px solid var(--ink-border);
+    background: rgba(245, 239, 226, 0.08);
+    color: var(--washi);
+    font: 700 14px/1 var(--mono);
+    cursor: pointer;
+  }
+  .about-close-x:hover {
+    border-color: var(--gold);
+    background: rgba(231, 188, 106, 0.18);
+  }
+  .about-section {
+    margin: 0 0 14px;
+  }
+  .about-section h2 {
+    margin: 0 0 6px;
+    font: 700 11px/1.2 var(--mono);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+  .about-section p {
+    margin: 0 0 8px;
+    font: 400 13px/1.55 var(--sans);
+    color: #ded5c4;
+  }
+  .about-controls {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 6px 12px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font: 500 11.5px/1.4 var(--mono);
+    color: #d8cebc;
+  }
+  .about-controls b { color: var(--gold-bright); }
+  .about-section a {
+    color: var(--gold);
+    text-decoration: none;
+    border-bottom: 1px solid rgba(231, 188, 106, 0.42);
+  }
+  .about-section a:hover { color: var(--gold-bright); }
+  .about-foot {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 10px;
+    border-top: 1px solid rgba(232, 212, 178, 0.16);
+  }
+  .about-foot button {
+    appearance: none;
+    min-height: 36px;
+    padding: 8px 18px;
+    border-radius: 6px;
+    border: 1px solid rgba(231, 188, 106, 0.56);
+    background: rgba(223, 68, 48, 0.24);
+    color: var(--washi);
+    font: 700 12px/1 var(--mono);
+    letter-spacing: 0.06em;
+    cursor: pointer;
+  }
+  .about-foot button:hover {
+    background: rgba(223, 68, 48, 0.40);
+  }
+
+  /* Mobile Touch Controls (coarse pointer or narrow viewport while playing) */
+  #touchControls {
+    position: fixed;
+    inset: 0;
+    z-index: 22;
+    display: none;
+    pointer-events: none;
+  }
+  @media (pointer: coarse), (max-width: 820px) {
+    body.playing:not(.gameover) #touchControls { display: block; }
+  }
+  #touchPad {
+    position: fixed;
+    left: max(18px, env(safe-area-inset-left));
+    bottom: max(22px, env(safe-area-inset-bottom));
+    width: 112px;
+    height: 112px;
+    border-radius: 999px;
+    background: rgba(12, 16, 25, 0.46);
+    border: 1.5px solid rgba(232, 212, 178, 0.36);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    pointer-events: auto;
+    touch-action: none;
+    display: grid;
+    place-items: center;
+  }
+  #touchKnob {
+    width: 44px;
+    height: 44px;
+    border-radius: 999px;
+    background: radial-gradient(circle at 35% 35%, rgba(247, 217, 150, 0.92), rgba(223, 68, 48, 0.85));
+    border: 1.5px solid rgba(255, 245, 224, 0.80);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+  }
+  .touch-actions {
+    position: fixed;
+    right: max(16px, env(safe-area-inset-right));
+    bottom: max(20px, env(safe-area-inset-bottom));
+    display: grid;
+    grid-template-columns: repeat(2, 62px);
+    gap: 10px;
+    pointer-events: auto;
+  }
+  .touch-btn {
+    appearance: none;
+    width: 62px;
+    height: 62px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(232, 212, 178, 0.44);
+    background: rgba(14, 19, 30, 0.72);
+    color: var(--washi);
+    font: 700 11px/1.1 var(--mono);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  .touch-btn:active { transform: scale(0.93); }
+  .touch-btn.primary {
+    background: linear-gradient(135deg, rgba(223, 68, 48, 0.88), rgba(168, 36, 22, 0.90));
+    border-color: rgba(247, 217, 150, 0.72);
+  }
+  .touch-btn.spirit {
+    border-color: rgba(92, 225, 214, 0.56);
+    color: #c2faf4;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="The Field: WebGL2 anti-aliased sprite-stacked twilight reed meadow"></canvas>
+<div id="wait">Preparing The Field (34,000+ GPU Foliage Tufts)...</div>
+
+<!-- Draggable Retro 1x vs 8x RGSS AA Split Curtain -->
+<div id="splitBar" title="Drag to compare Susuki Retro 1x (Nearest) vs AASprite 8x RGSS AA">
+  <div id="splitHandle" role="slider" tabindex="0" aria-label="Retro 1x vs 8x RGSS AA split position" aria-valuemin="8" aria-valuemax="92" aria-valuenow="50">&lt;|&gt;</div>
+</div>
+<div id="splitTags" aria-hidden="true">
+  <span class="split-tag left">SUSUKI RETRO 1x (NEAREST)</span>
+  <span class="split-tag right">AASPRITE 8x RGSS AA</span>
+</div>
+
+<!-- Title Overlay (visible by default on load; combat starts when user clicks Enter) -->
+<div id="titleOverlay" role="region" aria-label="The Field title screen">
+  <div class="title-card">
+    <div class="hanko-row">
+      <span class="hanko-seal" aria-hidden="true">野</span>
+      <span class="kicker">Twilight Reed Meadow &middot; WebGL2</span>
+    </div>
+    <h1 class="title-heading">THE FIELD</h1>
+    <div class="title-rule" aria-hidden="true"></div>
+    <p class="title-sub">AASpriteStacker v0.4.0 Showcase &middot; 34,000+ GPU Foliage Tufts &middot; 120 Hz Samurai Combat</p>
+    <ul class="feature-pills" aria-label="Engine highlights">
+      <li>WebGL2 8x RGSS AA</li>
+      <li>34k Trodden Reeds</li>
+      <li>255 Tiled Lights</li>
+      <li>Pass 0.5 PCF Shadows</li>
+      <li>Gust-Synced Audio</li>
+    </ul>
+    <button id="btnEnter" class="cta-primary" type="button">Enter the Field</button>
+    <p class="enter-hint">Click to unlock procedural wind audio &amp; enter combat</p>
+    <div class="mit-line">
+      Ported from Baylel Games' Susuki (MIT) onto AASpriteStacker WebGL2 &middot;
+      <a href="LICENSE-baylel.txt" target="_blank" rel="noopener">LICENSE-baylel.txt</a>
+    </div>
+  </div>
+</div>
+
+<!-- Minimal In-Play HUD & Always-Accessible Toolbar -->
+<div id="hud">
+  <div id="hudVitals" aria-label="Ronin vitals">
+    <div class="vital-row">
+      <span class="vital-label">Vital</span>
+      <div id="hpPips" aria-label="Health"></div>
+    </div>
+    <div class="vital-row">
+      <span class="vital-label">Spirit</span>
+      <div id="spiritBar" aria-label="Spirit gauge">
+        <div class="spirit-seg"><div class="spirit-seg-fill"></div></div>
+        <div class="spirit-seg"><div class="spirit-seg-fill"></div></div>
+        <div class="spirit-seg"><div class="spirit-seg-fill"></div></div>
+      </div>
+    </div>
+    <div id="statsLine">Wave 1 &middot; 0 Defeated &middot; 0 Parries</div>
+  </div>
+
+  <div id="toolbar" role="toolbar" aria-label="Field showcase controls" aria-controls="c">
+    <button id="btnSplit" type="button" aria-pressed="false" title="Toggle Retro 1x vs 8x RGSS AA split curtain (X)">Split: Retro 1x vs 8x AA</button>
+    <span class="tb-sep" aria-hidden="true"></span>
+    <div role="group" aria-label="Weather preset">
+      <button type="button" data-weather="dusk" aria-pressed="true" title="Twilight dusk preset (T to cycle)">Dusk</button>
+      <button type="button" data-weather="moon" aria-pressed="false" title="Moonlit night preset (T to cycle)">Moon</button>
+      <button type="button" data-weather="rain" aria-pressed="false" title="Storm rain preset (T to cycle)">Rain</button>
+    </div>
+    <span class="tb-sep" aria-hidden="true"></span>
+    <button id="btnCamReset" type="button" title="Reset 360-deg camera orbit and tilt (R)">Reset Cam</button>
+    <button id="btnMute" type="button" aria-pressed="false" title="Toggle procedural wind and combat audio (M)">Sound On</button>
+    <button id="perfChip" type="button" title="Click to cycle AA quality tier: Ultra 8x / Bal 4x / Eco 2x">Ultra 8x</button>
+    <button id="btnAbout" type="button" title="Controls, engine features, and MIT attribution">About</button>
+  </div>
+
+  <div id="bannerMsg" aria-hidden="true"></div>
+
+  <div id="keyStrip">
+    <b>WASD</b> Move &middot; <b>J/Space/Click</b> Slash &middot; <b>K/Shift</b> Dash &middot; <b>1/Q</b> Whirl &middot; <b>2/E</b> Gale &middot; <b>3/F</b> Parry &middot; <b>Drag</b> Orbit &middot; <b>X</b> Split AA
+  </div>
+
+  <div id="touchControls" aria-label="Touch combat controls">
+    <div id="touchPad" aria-label="Movement thumbpad">
+      <div id="touchKnob"></div>
+    </div>
+    <div class="touch-actions">
+      <button id="btnTouchWhirl" class="touch-btn spirit" type="button">Whirl</button>
+      <button id="btnTouchParry" class="touch-btn spirit" type="button">Parry</button>
+      <button id="btnTouchDash" class="touch-btn" type="button">Dash</button>
+      <button id="btnTouchSlash" class="touch-btn primary" type="button">Slash</button>
+    </div>
+  </div>
+</div>
+
+<!-- Defeat Overlay -->
+<div id="gameOverOverlay" role="region" aria-label="Defeat summary">
+  <div class="gameover-card">
+    <h2>FALLEN IN THE REEDS</h2>
+    <p id="gameOverStats">Wave 1 &middot; 0 Defeated &middot; 0 Parries</p>
+    <button id="btnRestart" class="cta-primary" type="button">Rise Again</button>
+    <p class="gameover-hint">Press Enter to rise again</p>
+  </div>
+</div>
+
+<!-- About & MIT Credits Modal (Native <dialog>) -->
+<dialog id="aboutModal" closedby="any" aria-labelledby="aboutTitle">
+  <div class="about-body">
+    <div class="about-head">
+      <h1 id="aboutTitle">THE FIELD</h1>
+      <form method="dialog">
+        <button class="about-close-x" type="submit" aria-label="Close About dialog">x</button>
+      </form>
+    </div>
+
+    <div class="about-section">
+      <h2>AASpriteStacker v0.4.0 Showcase</h2>
+      <p>
+        A zero-dependency WebGL2 samurai combat diorama demonstrating GPU-instanced
+        FoliageField rendering (34,000+ wind-swept, trodden susuki reed tufts), Pass 0.5
+        directional PCF shadows, 255 tiled point lights, Dual-Kawase bloom, 8x RGSS
+        anti-aliased sprite-stacking, and gust-synced procedural WebAudio wind and foley.
+      </p>
+    </div>
+
+    <div class="about-section">
+      <h2>Controls</h2>
+      <ul class="about-controls">
+        <li><b>WASD / Arrows</b> Move ronin</li>
+        <li><b>J / Space / Click</b> Katana slash</li>
+        <li><b>K / Shift / R-Click</b> Shadow dash</li>
+        <li><b>1 / Q</b> Spirit Whirl</li>
+        <li><b>2 / E</b> Spirit Gale</li>
+        <li><b>3 / F</b> Deflect Parry</li>
+        <li><b>Drag / Wheel / Z C</b> 360-deg Orbit &amp; Zoom</li>
+        <li><b>R</b> Reset camera</li>
+        <li><b>X</b> Retro 1x vs 8x AA split</li>
+        <li><b>T</b> Cycle Dusk / Moon / Rain</li>
+        <li><b>M</b> Mute / unmute audio</li>
+        <li><b>H</b> Toggle minimal HUD</li>
+      </ul>
+    </div>
+
+    <div class="about-section">
+      <h2>Attribution &amp; MIT License</h2>
+      <p>
+        Inspired by and ported from Baylel Games' open-source Godot showcase
+        <a href="https://github.com/Baylel-Games/susuki" target="_blank" rel="noopener">Susuki: The Field</a>
+        (MIT License) onto the AASpriteStacker WebGL2 engine. Full upstream copyright and
+        license notice is preserved in
+        <a href="LICENSE-baylel.txt" target="_blank" rel="noopener">LICENSE-baylel.txt</a>.
+      </p>
+    </div>
+
+    <div class="about-foot">
+      <form method="dialog">
+        <button type="submit" autofocus>Return to Field</button>
+      </form>
+    </div>
+  </div>
+</dialog>
+
+<p id="a11yStatus" class="sr-only" role="status"></p>
+<script type="module" src="./bundle.js"></script>
+</body>
+</html>

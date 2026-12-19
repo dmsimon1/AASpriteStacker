@@ -2295,10 +2295,16 @@ float vnoise2c(vec2 p) {
 }
 
 void main() {
-  vec4 sceneCol = texture(uColorTex, vUv);
   vec4 aux = texture(uAuxTex, vUv);
   vec2 px = 1.0 / uResolution;
   bool isLegacy = aux.b > 0.5;
+  vec2 sampleUv = vUv;
+  if (isLegacy) {
+    float blk = max(3.0, floor(min(uResolution.x, uResolution.y) / 145.0));
+    sampleUv = (floor(gl_FragCoord.xy / blk) + 0.5) * blk * px;
+    aux = texture(uAuxTex, sampleUv);
+  }
+  vec4 sceneCol = texture(uColorTex, sampleUv);
 
   float olAlpha = 0.0;
   if (uOutlinePx > 0.1) {
@@ -2317,7 +2323,17 @@ void main() {
         vec2 seedUv = decodeSeed(seed);
         float distPx = length((seedUv - vUv) * uResolution);
         if (aux.r <= 0.002) {
-          olAlpha = 1.0 - smoothstep(uOutlinePx - 0.65, uOutlinePx + 0.65, distPx);
+          // Only draw exterior outline on ground/sky (aux.a <= 0.20) or un-outlined surfaces BEHIND the seed
+          // (never paint a background entity's outline onto foreground foliage blades!)
+          if (aux.a <= 0.20) {
+            olAlpha = 1.0 - smoothstep(uOutlinePx - 0.65, uOutlinePx + 0.65, distPx);
+          } else {
+            float myD = linearizeDepth(texture(uDepthTex, vUv).r);
+            float sdD = linearizeDepth(texture(uDepthTex, seedUv).r);
+            if (myD >= sdD - 0.04) {
+              olAlpha = 1.0 - smoothstep(uOutlinePx - 0.65, uOutlinePx + 0.65, distPx);
+            }
+          }
         } else if (distPx < uOutlinePx + 0.75) {
           float myD = linearizeDepth(texture(uDepthTex, vUv).r);
           float sdD = linearizeDepth(texture(uDepthTex, seedUv).r);
