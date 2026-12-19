@@ -1,6 +1,6 @@
 {
   "name": "@aastack/bench",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "AASprite-Bench: deterministic headless simulation, micro-voxel craft, physics, navigation, and AI-interface benchmark suite for AASpriteStacker.",
   "license": "MIT",
   "homepage": "https://aasprite.com",
@@ -41,12 +41,12 @@
     }
   },
   "dependencies": {
-    "@aastack/core": "^0.3.0",
-    "@aastack/blueprint": "^0.3.0",
-    "@aastack/bridge": "^0.3.0",
-    "@aastack/kernel": "^0.3.0",
-    "@aastack/devtools": "^0.3.0",
-    "create-aastack": "^0.3.0"
+    "@aastack/core": "^0.4.0",
+    "@aastack/blueprint": "^0.4.0",
+    "@aastack/bridge": "^0.4.0",
+    "@aastack/kernel": "^0.4.0",
+    "@aastack/devtools": "^0.4.0",
+    "create-aastack": "^0.4.0"
   },
   "scripts": {
     "build": "tsc -b"

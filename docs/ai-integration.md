@@ -1,4 +1,4 @@
-# Frontier AI Integration Guide (`v0.3.0`)
+# Frontier AI Integration Guide (`v0.4.0`)
 
 **AASpriteStacker** is designed from first principles for iterative, verifiable AI-assisted game development across frontier cloud models, native IDE coding agents, and local open-weights models, while keeping `@aastack/core`, `@aastack/kernel`, `@aastack/bridge`, `@aastack/ai`, `@aastack/mcp`, and `@aastack/bench` 100% pure ES2022 with zero runtime dependencies.
 
@@ -35,7 +35,7 @@ AASpriteStacker ships an official publishable Google Antigravity plugin bundle i
 
 ```text
 plugins/antigravity-aasprite/
-  plugin.json                       # Antigravity manifest (name: "aasprite", v0.3.0, suggestedPrompts)
+  plugin.json                       # Antigravity manifest (name: "aasprite", v0.4.0, suggestedPrompts)
   mcp_config.json                   # Launches npx -y @aastack/mcp
   assets/logo.svg                   # High-contrast 128x128 isometric sprite-stack icon
   rules/AGENTS.md                   # Always-on v0.3 zero-dep, micro-voxel, playtest, and Gemini 4 rules

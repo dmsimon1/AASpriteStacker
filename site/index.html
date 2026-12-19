@@ -38,7 +38,8 @@
             Just ~36 KB gzipped, 12 triangles per volume, and 1 instanced draw call per asset at 60 fps.
           </p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="/unstack/">Play Tokyo Un-Stacking →</a>
+            <a class="btn btn-primary" href="/field/">Play The Field (34K Foliage) →</a>
+            <a class="btn" href="/unstack/">Tokyo Un-Stacking</a>
             <a class="btn" href="/play/">6-DOF Flight Demo</a>
             <a class="btn" href="/studio/">4-View Studio</a>
             <a class="btn btn-gh" href="https://github.com/dmsimon1/AASpriteStacker" target="_blank" rel="noopener">
@@ -46,7 +47,7 @@
               GitHub
             </a>
             <span class="proof-inline">
-              <strong>v0.3.0 MIT</strong> · <strong>−58%</strong> shimmer · <strong>0</strong> runtime deps
+              <strong>v0.4.0 MIT</strong> · <strong>34K</strong> GPU foliage · <strong>−58%</strong> shimmer · <strong>0</strong> runtime deps
             </span>
           </div>
         </header>
@@ -181,26 +182,41 @@
         </div>
 
         <div class="demo-card demo-card-featured">
-          <a class="demo-thumb" href="/unstack/">
+          <a class="demo-thumb" href="/field/">
             <picture>
-              <source srcset="/assets/unstack-preview.webp" type="image/webp" />
-              <img src="/assets/unstack-preview.png" width="1024" height="640" alt="Tokyo Un-Stacking sunlit micro-voxel Japanese city diorama with circular saw mech slicing buildings into cascading thin sprite layers" loading="lazy" />
+              <source srcset="/assets/field-preview.webp" type="image/webp" />
+              <img src="/assets/field-preview.png" width="1024" height="640" alt="The Field twilight Susuki reed meadow samurai showcase with 34,660 interactive GPU foliage tufts, glowing stone lanterns, crossing stream, and 8x RGSS anti-aliasing" loading="lazy" />
             </picture>
           </a>
           <div class="demo-body">
-            <span class="compare-badge cyan">v0.3.0 Flagship Showcase · miniature-daylight</span>
-            <h3>Tokyo Un-Stacking Micro-Voxel City</h3>
+            <span class="compare-badge cyan">v0.4.0 Flagship Showcase · 34K Living Foliage</span>
+            <h3>The Field: Twilight Susuki Meadow &amp; Samurai Combat</h3>
             <p>
-              Drive a circular-saw mech through a sunlit Japanese district built from 27 micro-voxel assets (up to <code>52×44×92</code>). Powered by <code>@aastack/kernel</code> with exact OBB collision recoil, golden spark bursts, reactive braking traffic, Rescue Helicopter GPU downwash (<code>aSliceBend</code>), and 1-draw-call Center-of-Mass thin-sheet building un-stacking.
+              Step into a wind-swept twilight reed meadow ported from <a href="https://github.com/Baylel-Games/susuki" target="_blank" rel="noopener">Baylel Games' Susuki</a> (MIT): <strong>34,660</strong> interactive trodden GPU grass &amp; Susuki tufts in 1 draw call, Pass 0.5 PCF shadows, 16 glowing tiled stone lanterns, 120 Hz katana combat with hit-stop, gust-synced procedural audio, and a live <strong>Retro 1× vs. 8× RGSS AA</strong> split curtain.
             </p>
             <div class="demo-card-actions">
-              <a class="btn btn-primary btn-sm" href="/unstack/">Play Tokyo Un-Stacking →</a>
-              <a class="btn btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/tree/main/examples/unstack-city" target="_blank" rel="noopener">Source ↗</a>
+              <a class="btn btn-primary btn-sm" href="/field/">Enter The Field →</a>
+              <a class="btn btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/tree/main/examples/the-field" target="_blank" rel="noopener">Source ↗</a>
             </div>
           </div>
         </div>
 
         <div class="grid-2 demo-grid">
+          <div class="demo-card">
+            <a class="demo-thumb" href="/unstack/">
+              <picture>
+                <source srcset="/assets/unstack-preview.webp" type="image/webp" />
+                <img src="/assets/unstack-preview.png" width="1024" height="640" alt="Tokyo Un-Stacking sunlit micro-voxel Japanese city diorama with circular saw mech slicing buildings into cascading thin sprite layers" loading="lazy" />
+              </picture>
+            </a>
+            <div class="demo-body">
+              <h3>Tokyo Un-Stacking Micro-Voxel City</h3>
+              <p>
+                Drive a circular-saw mech through 27 micro-voxel Japanese city assets (up to <code>52×44×92</code>) with exact OBB collision recoil, golden sparks, reactive traffic, Rescue Helicopter GPU downwash (<code>aSliceBend</code>), and 1-draw-call Center-of-Mass thin-sheet building un-stacking.
+              </p>
+              <a class="btn btn-primary btn-sm" href="/unstack/">Play Tokyo Un-Stacking →</a>
+            </div>
+          </div>
           <div class="demo-card">
             <a class="demo-thumb" href="/geofield/">
               <picture>
@@ -304,41 +320,41 @@
       </div>
     </section>
 
-    <!-- 4. v0.3.0 AI-NATIVE PRODUCTION GAME ENGINE -->
+    <!-- 4. v0.4.0 LIVING WORLDS & AI-NATIVE PRODUCTION ENGINE -->
     <section class="band" id="ai-native">
       <div class="container">
         <div class="section-head">
-          <div class="section-kicker">New in v0.3.0 · AI-Native Production Engine</div>
+          <div class="section-kicker">New in v0.4.0 · 34K Living Worlds &amp; AI-Native Engine</div>
           <h2>Built for game developers, coding agents, and frontier models.</h2>
           <p>
-            Every runtime package stays pure ES2022 with zero external dependencies, separating deterministic headless simulation from WebGL2 rendering so games run identically in browsers, tests, and AI playtest loops.
+            Every runtime package stays pure ES2022 with zero external dependencies, pairing 96 B GPU TRS instancing, 34K GPU foliage, PCF shadows, 255 tiled lights, and Windows D3D11 fast shader variants with deterministic headless simulation.
           </p>
         </div>
 
         <div class="grid-3">
           <article class="card">
-            <h3>Headless Runtime &amp; Physics Kernel</h3>
+            <h3>34K Foliage, Shadows &amp; Fast Shaders</h3>
             <p>
-              Fixed-timestep <code>createGameApp()</code>, swept CCD <code>PhysicsWorld</code>, 1-draw-call Center-of-Mass <code>unstackEntity()</code>, zero-GC A* &amp; <code>FlowField</code> nav (<code>@aastack/kernel</code>), auto-recovering <code>SaveSystem</code>, spatial WebAudio synth, and opt-in <code>F3</code> <code>@aastack/devtools</code> (<code>0 KB</code> in prod).
+              Compact 96 B GPU TRS stream, immutable static chunks, 1-draw-call <code>GpuFoliagePass</code> + <code>WindState</code> pushers, Pass 0.5 PCF shadows, 255-light <code>RGBA16UI</code> tile grid, Dual-Kawase bloom, and specialized D3D11-safe shader variants with <code>KHR_parallel_shader_compile</code>.
             </p>
           </article>
           <article class="card">
-            <h3>Frontier AI Codecs &amp; Antigravity Plugin</h3>
+            <h3>120 Hz Combat, Gust Audio &amp; IK Craft</h3>
             <p>
-              Native zero-dep <code>@aastack/ai</code> codecs for <strong>Gemini 4 Interactions</strong>, <strong>OpenAI Responses strict</strong>, <strong>Anthropic cached</strong>, and <strong>Ollama + ASCII Radar</strong>, paired with the official <strong>Google Antigravity Plugin</strong> and SEP-1865 Live Viewport MCP App (<code>ui://aastack/viewport.html</code>).
+              Rotated <code>obb2d</code> colliders, <code>@aastack/kernel/combat</code> &amp; <code>FixedLoop.freezeSim</code> hit-stop, zero-DOM <code>TptSvf</code> + <code>WeatherSynth</code> + stereo WAV export, <code>VoxelCanvas</code> + zero-mixel <code>Scale2x</code>, 2-bone IK baker, and pure-Node PNG turntables.
             </p>
           </article>
           <article class="card">
-            <h3>1-Command Scaffold &amp; AASprite-Bench</h3>
+            <h3>Frontier AI, Antigravity &amp; AASprite-Bench</h3>
             <p>
-              Scaffold a Vite + TypeScript game with <code>npm create aastack@latest</code> across 4 templates, eject scenes cleanly from browsers, and verify simulation invariants with <code>@aastack/bench</code> running at <strong>~2,657× realtime</strong> (<code>100/100</code> score, <code>50/50</code> assertions).
+              Native zero-dep <code>@aastack/ai</code> codecs (Gemini 4, OpenAI, Anthropic, Ollama), official <strong>Google Antigravity Plugin</strong> + SEP-1865 Live Viewport MCP App, <code>GamePilot</code> playtests, and <strong>8/8</strong> <code>@aastack/bench</code> tasks at <strong>~1,369× realtime</strong> (<code>100/100</code>).
             </p>
           </article>
         </div>
 
         <div class="oss-bar" style="justify-content: flex-start; margin-top: 20px;">
           <a class="btn btn-primary btn-sm" href="/docs/ai-integration/">Frontier AI &amp; Antigravity Guide →</a>
-          <a class="btn btn-sm" href="/docs/api-reference/">v0.3.0 API Reference →</a>
+          <a class="btn btn-sm" href="/docs/api-reference/">v0.4.0 API Reference →</a>
           <a class="btn btn-sm" href="/llms-full.txt">llms-full.txt (Agent Spec)</a>
         </div>
       </div>
@@ -348,7 +364,7 @@
     <section class="band" id="sdk">
       <div class="container">
         <div class="section-head">
-          <div class="section-kicker">Open Source · MIT License · v0.3.0</div>
+          <div class="section-kicker">Open Source · MIT License · v0.4.0</div>
           <h2>Scaffold a full game or drop in the SDK in 15 lines.</h2>
           <p>Zero runtime dependencies across all 10 workspaces. Works directly in WebGL2, headless Node.js, Godot 4, Unity URP, and coding agents.</p>
         </div>
@@ -424,7 +440,8 @@ await driver.run("Sculpt a sunlit Japanese bakery, lint it, and capture a 2x2 tu
         </div>
 
         <div class="oss-bar">
-          <a class="btn btn-primary btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/releases/tag/v0.3.0" target="_blank" rel="noopener">v0.3.0 Release &amp; Tarballs ↗</a>
+          <a class="btn btn-primary btn-sm" href="https://github.com/dmsimon1/AASpriteStacker/releases/tag/v0.4.0" target="_blank" rel="noopener">v0.4.0 Release &amp; Tarballs ↗</a>
+          <a class="btn btn-sm" href="/field/">Enter The Field →</a>
           <a class="btn btn-sm" href="/unstack/">Play Tokyo Un-Stacking →</a>
           <a class="btn btn-sm" href="/iso/">2.5D Iso + 64× Instanced →</a>
           <a class="btn btn-sm" href="/shaders/godot4/aa_sprite_stack.gdshader">Godot 4 Shader</a>
@@ -440,8 +457,9 @@ await driver.run("Sculpt a sunlit Japanese bakery, lint it, and capture a 2x2 tu
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div><strong>AASpriteStacker</strong> · v0.3.0 · MIT License · Zero Runtime Dependencies</div>
+      <div><strong>AASpriteStacker</strong> · v0.4.0 · MIT License · Zero Runtime Dependencies</div>
       <div class="footer-links">
+        <a href="/field/">The Field</a>
         <a href="/unstack/">Tokyo Un-Stacking</a>
         <a href="/primer/">Primer</a>
         <a href="/geofield/">AA-GeoField</a>

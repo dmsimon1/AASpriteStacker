@@ -1,7 +1,7 @@
 {
   "name": "aasprite",
   "displayName": "AASpriteStacker Engine",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Build, sculpt, headless-playtest, and benchmark anti-aliased 2.5D and 6-DOF sprite-stacking games with @aastack/core, @aastack/kernel, and live MCP viewport inspection.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

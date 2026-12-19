@@ -1,4 +1,4 @@
-# API Reference (`v0.3.0`)
+# API Reference (`v0.4.0`)
 
 Concise, exact TypeScript and MCP API reference across all 10 zero-dependency `@aastack/*` packages.
 

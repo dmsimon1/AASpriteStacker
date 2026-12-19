@@ -150,3 +150,13 @@ Mobile browsers are treated as a primary target, not an afterthought:
 2. **Dynamic Resolution Scaling (DRS) Governor:** Tracks rolling CPU/submit frame time (`rollingMs`). If frame time exceeds `15.5 ms` on mobile, `drsScale` steps gently down (floor `0.68`); when headroom returns below `8.5 ms`, it climbs back to `1.0`.
 3. **Power & Tab Conservation:** Demos pair `visibilitychange` with `content-visibility: auto` + `contentvisibilityautostatechange` (with `IntersectionObserver` fallback) so off-screen or backgrounded canvases burn `0%` GPU.
 4. **Multi-Touch Ergonomics (`packages/core/src/mobile.ts`):** `createTouchController` tracks independent `pointerId`s so a floating left-hand virtual thumbstick operates concurrently with right-hand `BOOST` / `ROLL` buttons (`≥ 44×44 px` touch targets, `touch-action: none`, `env(safe-area-inset-*)` notch clearance).
+
+---
+
+## 8. Living 34K Worlds, Tiled Lighting & Fast D3D11 Shader Variants (`v0.4.0`)
+
+`v0.4.0` extends the WebGL2 pipeline for dense outdoor worlds and instant cold-start compilation across Windows ANGLE/D3D11, Metal, and Vulkan:
+
+1. **Compact 96 B GPU TRS & Immutable Static Chunks:** Per-instance TRS payloads fit in 6 `vec4` attributes (`96 B`), while `static: true` scenery packs into immutable `STATIC_DRAW` spatial chunks (`0 B/frame` CPU upload) paired with flat CSR spatial grids (`@aastack/core/spatial`: `StaticPointGridXZ`, `CsrAabbGridXZ`) and 2-level `4x4x4` occupancy mip empty-space skipping (`buildOccupancyMips3D`).
+2. **Pass 0.5 PCF Shadows, 255 Tiled Lights & 34K GPU Foliage:** `ShadowMapPass` renders texel-snapped `DEPTH_COMPONENT16` 4-tap PCF shadows, `TiledLightGrid` bins up to 255 live point/spot lights into a 16x16 `RGBA16UI` tile grid, `GpuFoliagePass` renders 34,000+ wind-swept and entity-parted grass/reed tufts in 1 opaque Early-Z cutout draw call, and `BloomPyramid` drives 3-mip Dual-Kawase glow.
+3. **Specialized Shader Variants & Non-Blocking Parallel Compilation (`#21`):** `buildEntityObbFs("voxel" | "voxelBent" | "sdf")` and `buildShadowObbFs(...)` split the former 54 KB uber-shader into compact specialized programs (`voxel` ~27.9 KB, `-48.5%`) with zero depth-3 nested loops, dynamic-bound SIMD-lockstep `for (int s = 0; s < spp; s++)` RGSS loops, post-loop `traceLocalShadow`, explicit `textureLod(..., 0.0)`, zero `dcl_indexableTemp` const arrays, lazy variant compilation, and `KHR_parallel_shader_compile` (`async renderer.warmupShaders()`).

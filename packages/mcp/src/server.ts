@@ -56,7 +56,7 @@ const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HERE, "..", "..", "..");
 
-export const MCP_SERVER_VERSION = "0.3.0";
+export const MCP_SERVER_VERSION = "0.4.0";
 
 /** Resolve active workspace root (explicit override -> AASTACK_WORKSPACE_ROOT -> process.cwd()). */
 export function getWorkspaceRoot(explicitRoot?: string): string {
